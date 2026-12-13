@@ -209,8 +209,7 @@ object Media3CompatibilityAdvisor {
             ProcessingMode.WHATSAPP_100MB,
             ProcessingMode.GMAIL_25MB,
             ProcessingMode.CUSTOM_SIZE,
-            ProcessingMode.VIDEO_AND_AUDIO_CRF,
-            ProcessingMode.AUDIO_EXTRACT -> true
+            ProcessingMode.VIDEO_AND_AUDIO_CRF -> true
             ProcessingMode.TRIM_VIDEO -> config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC
             else -> false
         }
