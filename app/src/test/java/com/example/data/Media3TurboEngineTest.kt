@@ -123,6 +123,8 @@ class Media3TurboEngineTest {
         assertEquals(160_000, aacCaps.clampBitrateForChannels(256_000, channelCount = 1))
         // 5.1 surround 448k request is preserved below 510k hardware ceiling
         assertEquals(448_000, aacCaps.clampBitrateForChannels(448_000, channelCount = 6))
+        // 5.1 surround low bitrate floors cleanly to 144k (24k/ch) so FDK-AAC never throws AACENC_INVALID_CONFIG
+        assertEquals(144_000, aacCaps.clampBitrateForChannels(96_000, channelCount = 6))
         // Very low request clamps up to minBitrateBps
         assertEquals(32_000, aacCaps.clampBitrateForChannels(8_000, channelCount = 2))
     }

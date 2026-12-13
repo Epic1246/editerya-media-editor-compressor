@@ -40,7 +40,8 @@ data class Media3CompatibilityReport(
     val audioIssueTag: String? = null,
     val containerIssueTag: String? = null,
     val recommendedAudioBitrateKbps: Int = 256,
-    val canUseVideoOnlyPrep: Boolean = false
+    val canUseVideoOnlyPrep: Boolean = false,
+    val selectedAudioBitrateKbps: Int = recommendedAudioBitrateKbps
 )
 
 /**
@@ -190,16 +191,84 @@ object Media3CompatibilityAdvisor {
     }
 
     /**
+     * Resolves the pre-selected audio bitrate for the Turbo "Convert Audio" prompt:
+     * - When the user's active FFmpeg/mode configuration already defines an audio bitrate
+     *   (Discord/WhatsApp/Gmail/Custom MB, Video+Audio CRF, or Trim+AAC), pre-selects that
+     *   exact configured bitrate so the user doesn't have to re-pick it.
+     * - When the active mode uses audio stream copy (Video-Only CRF, Subtitles, Lossless/Copy Trim),
+     *   falls back to [recommendedSourceKbps] to preserve source fidelity.
+     */
+    fun resolvePreferredAudioRecoveryBitrateKbps(
+        media: MediaInfo,
+        config: ModeConfigState,
+        recommendedSourceKbps: Int = recommendHighQualityAudioBitrateKbps(media)
+    ): Int {
+        if (!media.hasAudio) return recommendedSourceKbps.coerceIn(32, 768)
+        val hasExplicitAudioSetting = when (config.mode) {
+            ProcessingMode.DISCORD_20MB,
+            ProcessingMode.WHATSAPP_100MB,
+            ProcessingMode.GMAIL_25MB,
+            ProcessingMode.CUSTOM_SIZE,
+            ProcessingMode.VIDEO_AND_AUDIO_CRF,
+            ProcessingMode.AUDIO_EXTRACT -> true
+            ProcessingMode.TRIM_VIDEO -> config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC
+            else -> false
+        }
+        if (!hasExplicitAudioSetting) {
+            return recommendedSourceKbps.coerceIn(32, 768)
+        }
+        val modeDefault = when (config.mode) {
+            ProcessingMode.DISCORD_20MB -> FfmpegMath.defaultAudioBitrateForTwoPass(20.0)
+            ProcessingMode.WHATSAPP_100MB -> FfmpegMath.defaultAudioBitrateForTwoPass(100.0)
+            ProcessingMode.GMAIL_25MB -> FfmpegMath.defaultAudioBitrateForTwoPass(25.0)
+            ProcessingMode.CUSTOM_SIZE -> FfmpegMath.defaultAudioBitrateForTwoPass(
+                FfmpegMath.parsePositiveDouble(config.targetMbInput) ?: 10.0
+            )
+            ProcessingMode.TRIM_VIDEO -> 192
+            else -> 256
+        }
+        return FfmpegMath.normalizeAudioBitrate(
+            raw = config.audioBitrateInput,
+            defaultKbps = modeDefault,
+            maxKbps = 768
+        )
+    }
+
+    /**
+     * Resolves a safe target channel count for FFmpeg AAC audio pre-conversion before MediaCodec Turbo:
+     * - Multichannel (> 2ch, e.g. 5.1/7.1) at compact bitrates (<= 192k, e.g. 64k/96k/128k/192k) is
+     *   cleanly downmixed to stereo (`2`) so FFmpeg's native AAC encoder and Android's `c2.android.aac`
+     *   never starve or reject 6–8 channels crammed into low per-channel bitrates.
+     * - 7.1+ (> 6ch) at high bitrates (> 192k) is capped to 5.1 (`6`) because Android's platform AAC
+     *   decoder/encoder maxes out at 6 channels.
+     * - Returns `null` when the original channel layout should be kept untouched.
+     */
+    fun resolveSafeAudioConvertChannels(
+        sourceChannels: Int?,
+        targetBitrateKbps: Int
+    ): Int? {
+        val ch = sourceChannels ?: return null
+        if (ch <= 2) return null
+        return when {
+            targetBitrateKbps <= 192 -> 2
+            ch > 6 -> 6
+            else -> null
+        }
+    }
+
+    /**
      * Quick chip choices offered in the Turbo Audio-Only recovery picker, mirroring
-     * [FfmpegMath.resolveAudioBitrateQuickOptions] up to 768 kbps so high-bitrate 5.1 / DTS /
-     * E-AC-3 / lossless tracks expose every faithful tier (up to 640k / 768k).
+     * [FfmpegMath.resolveAudioBitrateQuickOptions] from 64k / 96k all the way up to 768 kbps
+     * (capped to source quality for lossy tracks) so users can pick compact (64k/96k/128k) or
+     * full-fidelity surround tiers seamlessly.
      */
     fun audioRecoveryBitrateChoices(
         sourceKbps: Int?,
         isLosslessSource: Boolean,
         recommendedKbps: Int,
         maxKbps: Int = 768,
-        sourceCodec: String? = null
+        sourceCodec: String? = null,
+        selectedKbps: Int? = null
     ): List<Int> {
         val rawOptions = FfmpegMath.resolveAudioBitrateQuickOptions(
             sourceKbps = sourceKbps,
@@ -207,21 +276,23 @@ object Media3CompatibilityAdvisor {
             maxKbps = maxKbps,
             sourceCodec = sourceCodec
         )
-        val trimmed = if (sourceKbps == null || sourceKbps >= 128) {
-            rawOptions.filter { it >= 128 }.ifEmpty { rawOptions }
-        } else {
-            rawOptions
-        }
-        return (trimmed + recommendedKbps.coerceIn(32, maxKbps)).distinct().sorted()
+        return buildList {
+            addAll(rawOptions)
+            add(recommendedKbps.coerceIn(32, maxKbps))
+            if (selectedKbps != null && selectedKbps in 32..maxKbps) {
+                add(selectedKbps)
+            }
+        }.distinct().sorted()
     }
 
-    fun audioRecoveryBitrateChoices(media: MediaInfo): List<Int> =
+    fun audioRecoveryBitrateChoices(media: MediaInfo, selectedKbps: Int? = null): List<Int> =
         audioRecoveryBitrateChoices(
             sourceKbps = media.audioBitrateKbps,
             isLosslessSource = media.isLosslessAudio,
             recommendedKbps = recommendHighQualityAudioBitrateKbps(media),
             maxKbps = 768,
-            sourceCodec = media.audioCodec
+            sourceCodec = media.audioCodec,
+            selectedKbps = selectedKbps
         )
 
     /**
@@ -334,6 +405,8 @@ object Media3CompatibilityAdvisor {
             else -> false
         }
 
+        val selectedAudio = resolvePreferredAudioRecoveryBitrateKbps(media, config, recommendedAudio)
+
         return Media3CompatibilityReport(
             issueKind = kind,
             requiresImmediateRecovery = kind != Media3IssueKind.COMPATIBLE,
@@ -344,7 +417,8 @@ object Media3CompatibilityAdvisor {
             audioIssueTag = audioIssue,
             containerIssueTag = containerIssue,
             recommendedAudioBitrateKbps = recommendedAudio,
-            canUseVideoOnlyPrep = audioSafeForVideoOnlyMp4Copy
+            canUseVideoOnlyPrep = audioSafeForVideoOnlyMp4Copy,
+            selectedAudioBitrateKbps = selectedAudio
         )
     }
 

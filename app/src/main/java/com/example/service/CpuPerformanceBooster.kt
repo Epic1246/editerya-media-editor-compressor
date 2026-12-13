@@ -31,10 +31,12 @@ import java.util.Locale
  *   `/proc/<tid>/stat` and only restores a worker thread back to `0` if an OEM background
  *   scheduler demotes it to `> 0` (e.g., `+10` `THREAD_PRIORITY_BACKGROUND`).
  *
- * - **[BoostMode.TURBO_MEDIACODEC] (Low-Latency Hardware VPU Feeder Profile):**
- *   Hardware MediaCodec/Surface transcoding uses bursty feeder threads rather than full-CPU
- *   saturation, so it keeps `URGENT_DISPLAY`/`DISPLAY` priorities and a balanced ADPF hint
- *   session (`setPreferPowerEfficiency(false)`, `16ms/17ms`) to prevent VPU pipeline stalls.
+ * - **[BoostMode.TURBO_MEDIACODEC] (Neutral VPU-Friendly Affinity Guard):**
+ *   Hardware MediaCodec/Surface transcoding executes on the dedicated VPU/GPU rather than
+ *   saturating the CPU. Keeping neutral Linux `nice 0` (NO `URGENT_DISPLAY` priority escalation
+ *   and NO ADPF fake-deadline session spamming) prevents OEM/Honor PowerHAL from repeatedly
+ *   clamping `:turbo` threads into restricted cpusets (`4-6` / `0-3`), keeping all physical cores
+ *   smoothly unlocked (`8/8`) with zero scheduler tug-of-war.
  */
 class CpuPerformanceBooster(private val context: Context) {
 
@@ -177,7 +179,14 @@ class CpuPerformanceBooster(private val context: Context) {
                 return
             }
 
-            // TURBO_MEDIACODEC: release any cached software-FFmpeg pages before MediaCodec init
+            // TURBO_MEDIACODEC: release any cached software-FFmpeg pages & close any ADPF session
+            // so OEM/Honor PowerHAL treats `:turbo` neutrally (preventing 8/8 <-> restricted cpuset
+            // ping-pong and watchdog pressure during heavy 4K 10-bit VPU/EGL transcodes).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { perfHintSession?.close() }
+            }
+            perfHintSession = null
+            lastRegisteredTids = IntArray(0)
             if (allocatorEncodingModeActive) {
                 allocatorEncodingModeActive = false
                 isScudoLazyDecayActive = false
@@ -185,25 +194,29 @@ class CpuPerformanceBooster(private val context: Context) {
             } else {
                 isScudoLazyDecayActive = false
             }
-            // Unlock all physical cores (0..N-1) + uclamp.max=1024 + SCHED_OTHER before setting
-            // low-latency feeder priority + balanced ADPF hint session (prevents OEM 4-6 clamping)
             val totalCpus = resolveTotalPhysicalCpus()
             if (NativeCpuAffinity.isLoaded) {
                 NativeCpuAffinity.normalizeThreadForCompute(0, totalCpus)
+            } else {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
             }
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
-            lastSampledCpuTicks = readProcessThreadSamples().associate { it.tid to it.ticks }
-            refreshTurboLocked(force = true)
+            guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg = false)
 
             tickerJob = scope?.launch(Dispatchers.Default) {
+                var tick = 0
                 while (isActive && active) {
-                    delay(TURBO_TICKER_INTERVAL_MS)
+                    delay(SOFTWARE_FAST_CHECK_INTERVAL_MS)
                     if (!active) break
-                    synchronized(lock) {
-                        if (!active || currentMode != BoostMode.TURBO_MEDIACODEC) return@synchronized
-                        val now = SystemClock.elapsedRealtime()
-                        val shouldForceSession = (now - lastSessionReassertElapsedMs) >= SESSION_REASSERT_INTERVAL_MS
-                        refreshTurboLocked(force = shouldForceSession)
+                    tick++
+                    val fullSweepDue = (tick % SOFTWARE_FULL_SWEEP_TICK_MODULO) == 0
+                    val fastTriggered = !fullSweepDue &&
+                        NativeCpuAffinity.isLoaded &&
+                        NativeCpuAffinity.needsComputeNormalization(0, totalCpus)
+                    if (fullSweepDue || fastTriggered) {
+                        synchronized(lock) {
+                            if (!active || currentMode != BoostMode.TURBO_MEDIACODEC) return@synchronized
+                            guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg = false)
+                        }
                     }
                 }
             }
@@ -246,12 +259,17 @@ class CpuPerformanceBooster(private val context: Context) {
                 delay(EARLY_DISCOVERY_DELAY_MS)
                 synchronized(lock) {
                     if (!active || currentMode != BoostMode.TURBO_MEDIACODEC) return@synchronized
-                    refreshTurboLocked(force = true)
+                    guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg = false)
                 }
                 delay(EARLY_SOFTWARE_SECOND_PASS_DELTA_MS)
                 synchronized(lock) {
                     if (!active || currentMode != BoostMode.TURBO_MEDIACODEC) return@synchronized
-                    refreshTurboLocked(force = true)
+                    guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg = false)
+                }
+                delay(EARLY_SOFTWARE_THIRD_PASS_DELTA_MS)
+                synchronized(lock) {
+                    if (!active || currentMode != BoostMode.TURBO_MEDIACODEC) return@synchronized
+                    guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg = false)
                 }
             }
         }
@@ -265,8 +283,8 @@ class CpuPerformanceBooster(private val context: Context) {
                 if (!active || currentMode != BoostMode.TURBO_MEDIACODEC) return
                 val checkNow = SystemClock.elapsedRealtime()
                 if (checkNow - lastBoostPulseElapsedMs >= TURBO_PULSE_MIN_INTERVAL_MS) {
-                    val shouldForceSession = (checkNow - lastSessionReassertElapsedMs) >= SESSION_REASSERT_INTERVAL_MS
-                    refreshTurboLocked(force = shouldForceSession)
+                    lastBoostPulseElapsedMs = checkNow
+                    guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg = false)
                 }
             }
         }
@@ -374,7 +392,7 @@ class CpuPerformanceBooster(private val context: Context) {
      * device's physical core count, lazily checks `comm` (skipping ignored system threads) and
      * restores neutral `nice 0` + full online CPU affinity via a single native call.
      */
-    private fun guardAgainstBackgroundDemotionLocked() {
+    private fun guardAgainstBackgroundDemotionLocked(isSoftwareFfmpeg: Boolean = true) {
         if (!active) return
         val mainPid = Process.myPid()
         val totalCpus = resolveTotalPhysicalCpus()
@@ -383,7 +401,7 @@ class CpuPerformanceBooster(private val context: Context) {
             val tidNames = File("/proc/self/task").list() ?: return
             for (tidName in tidNames) {
                 val tid = tidName.toIntOrNull() ?: continue
-                if (tid == mainPid && !includeMainThreadInSoftwareGuard) continue
+                if (tid == mainPid && !includeMainThreadInSoftwareGuard && isSoftwareFfmpeg) continue
                 val needsFix = if (hasNativeAffinity) {
                     NativeCpuAffinity.needsComputeNormalization(tid, totalCpus)
                 } else {
@@ -394,7 +412,7 @@ class CpuPerformanceBooster(private val context: Context) {
                     val comm = runCatching { File("/proc/self/task/$tid/comm").readText().trim() }
                         .getOrNull()
                         .orEmpty()
-                    if (!isIgnoredComm(comm, isSoftwareFfmpeg = true)) {
+                    if (!isIgnoredComm(comm, isSoftwareFfmpeg = isSoftwareFfmpeg)) {
                         if (hasNativeAffinity) {
                             val flags = NativeCpuAffinity.normalizeThreadForCompute(tid, totalCpus)
                             recordNormalizationFlagsLocked(flags)

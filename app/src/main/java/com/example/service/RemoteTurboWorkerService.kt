@@ -709,6 +709,7 @@ class RemoteTurboWorkerService : Service() {
                         }
                         lastProgressEmitMs = now
                         lastEmittedPct = pct
+                        runCatching { ensureCurrentThreadUnlocked() }
                         val liveCpu = runCatching { cpuBooster.sampleLiveCpuStatusCached(now) }.getOrNull()
                         val progressMsg = Message.obtain(null, MSG_PROGRESS, requestId, 0).apply {
                             data = Bundle().apply {

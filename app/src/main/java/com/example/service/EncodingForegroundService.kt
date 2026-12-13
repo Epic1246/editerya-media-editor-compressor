@@ -2255,6 +2255,7 @@ class EncodingForegroundService : Service() {
                         recoveryStep = nextStep,
                         diagnosisSummary = formatDiagnosisSummary(report, curS),
                         recommendedAudioBitrateKbps = report.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = report.selectedAudioBitrateKbps,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -2308,6 +2309,7 @@ class EncodingForegroundService : Service() {
                         recoveryStep = nextStep,
                         diagnosisSummary = formatDiagnosisSummary(report, curS),
                         recommendedAudioBitrateKbps = report.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = report.selectedAudioBitrateKbps,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -2386,6 +2388,10 @@ class EncodingForegroundService : Service() {
                 ?: preCut?.bracket?.expectedSpanSec
                 ?: media.durationSec
 
+            val safeTargetChannels = Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(
+                sourceChannels = media.audioChannels,
+                targetBitrateKbps = safeAb
+            )
             val audioArgs = buildList {
                 addAll(
                     listOf(
@@ -2402,10 +2408,18 @@ class EncodingForegroundService : Service() {
                 addAll(
                     listOf(
                         "-c:a", "aac",
-                        "-b:a", "${safeAb}k",
+                        "-b:a", "${safeAb}k"
+                    )
+                )
+                if (safeTargetChannels != null) {
+                    addAll(listOf("-ac", safeTargetChannels.toString()))
+                }
+                addAll(
+                    listOf(
                         "-af", "aresample=async=1:first_pts=0",
                         "-sn", "-dn",
                         "-avoid_negative_ts", "make_zero",
+                        "-use_editlist", "0",
                         "-max_muxing_queue_size", "1024",
                         "-movflags", "+faststart",
                         audioPrepFile.absolutePath
@@ -2505,11 +2519,16 @@ class EncodingForegroundService : Service() {
             if (!stepResult.success || !audioPrepFile.exists() || audioPrepFile.length() == 0L) {
                 val curS = AppLanguageController.currentStrings()
                 val report = Media3CompatibilityAdvisor.diagnose(media, config, DeviceCodecInventory.queryCurrentDevice())
+                val rawErrDetail = stepResult.logs
+                    .lastOrNull { it.isNotBlank() }
+                    ?.take(180)
+                    ?: "rc=${stepResult.returnCode}"
+                val failBody = "${curS.turboVideoAudioPromptBody(true)}\n(FFmpeg AAC ${safeAb}k: $rawErrDetail)"
                 EncodingJobController.updateStateIfActive(
                     runId,
                     EncodingState.Failed(
                         modeTitle = modeTitle,
-                        errorMessage = curS.turboVideoAudioPromptBody(true),
+                        errorMessage = failBody,
                         hint = curS.turboAfterRemuxFastHint,
                         logs = emptyList(),
                         wasCancelled = false,
@@ -2518,7 +2537,8 @@ class EncodingForegroundService : Service() {
                         hasTriedRemux = true,
                         recoveryStep = TurboRecoveryStep.OFFER_VIDEO_AND_AUDIO,
                         diagnosisSummary = formatDiagnosisSummary(report, curS),
-                        recommendedAudioBitrateKbps = safeAb,
+                        recommendedAudioBitrateKbps = report.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = safeAb,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -2531,12 +2551,16 @@ class EncodingForegroundService : Service() {
             }
 
             var finalTargetConfig = config
+            val configuredKbps = Media3CompatibilityAdvisor.resolvePreferredAudioRecoveryBitrateKbps(media, config)
+            if (safeAb < configuredKbps) {
+                finalTargetConfig = finalTargetConfig.copy(audioBitrateInput = safeAb.toString())
+            }
             var finalDur = media.durationSec
             if (preCut != null) {
                 val finalTiming = FfmpegEngine.probeClipTiming(audioPrepFile)
                 finalDur = finalTiming.durationSec ?: preCut.preCutTiming.durationSec ?: media.durationSec
                 finalTargetConfig = FfmpegMath.computeAdjustedTrimConfigAfterPreCut(
-                    originalTargetConfig = config,
+                    originalTargetConfig = finalTargetConfig,
                     bracket = preCut.bracket,
                     preparedDurationSec = finalTiming.durationSec,
                     preparedFirstVideoPtsSec = finalTiming.firstVideoPtsSec
@@ -2550,6 +2574,7 @@ class EncodingForegroundService : Service() {
                     extension = "mp4",
                     audioCodec = "aac",
                     audioBitrateKbps = safeAb,
+                    audioChannels = safeTargetChannels ?: media.audioChannels,
                     durationSec = finalDur
                 ),
                 config = finalTargetConfig,
@@ -2577,6 +2602,7 @@ class EncodingForegroundService : Service() {
                         hasTriedRemux = true,
                         recoveryStep = TurboRecoveryStep.OFFER_VIDEO_AND_AUDIO,
                         recommendedAudioBitrateKbps = safeAb,
+                        selectedAudioBitrateKbps = safeAb,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -3220,6 +3246,7 @@ class EncodingForegroundService : Service() {
                         recoveryStep = immediateStep,
                         diagnosisSummary = initialDiagSummary,
                         recommendedAudioBitrateKbps = compatReport.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = compatReport.selectedAudioBitrateKbps,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -3519,6 +3546,7 @@ class EncodingForegroundService : Service() {
                         recoveryStep = nextStep,
                         diagnosisSummary = if (isTenBitBlocked) curS.turbo10BitNotPreservedTitle else curDiag,
                         recommendedAudioBitrateKbps = compatReport.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = compatReport.selectedAudioBitrateKbps,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -3556,6 +3584,7 @@ class EncodingForegroundService : Service() {
                         recoveryStep = nextStep,
                         diagnosisSummary = formatDiagnosisSummary(compatReport, curS),
                         recommendedAudioBitrateKbps = compatReport.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = compatReport.selectedAudioBitrateKbps,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,
@@ -3619,6 +3648,7 @@ class EncodingForegroundService : Service() {
                                 recoveryStep = nextStep,
                                 diagnosisSummary = failS.turboDiagAudioIncompatible(media.audioCodec?.uppercase(Locale.US) ?: "AUDIO"),
                                 recommendedAudioBitrateKbps = compatReport.recommendedAudioBitrateKbps,
+                                selectedAudioBitrateKbps = compatReport.selectedAudioBitrateKbps,
                                 sourceAudioBitrateKbps = media.audioBitrateKbps,
                                 sourceAudioCodec = media.audioCodec,
                                 isLosslessSourceAudio = media.isLosslessAudio,
@@ -3715,6 +3745,7 @@ class EncodingForegroundService : Service() {
                         recoveryStep = nextStep,
                         diagnosisSummary = formatDiagnosisSummary(compatReport, curS),
                         recommendedAudioBitrateKbps = compatReport.recommendedAudioBitrateKbps,
+                        selectedAudioBitrateKbps = compatReport.selectedAudioBitrateKbps,
                         sourceAudioBitrateKbps = media.audioBitrateKbps,
                         sourceAudioCodec = media.audioCodec,
                         isLosslessSourceAudio = media.isLosslessAudio,

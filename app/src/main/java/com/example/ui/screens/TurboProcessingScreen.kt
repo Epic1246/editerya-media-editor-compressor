@@ -203,15 +203,20 @@ fun TurboProcessingScreen(
     var showAudioConvertDialog by remember(state) { mutableStateOf(canOfferAudioConvert) }
     var showVideoOnlyDialog by remember(state) { mutableStateOf(canOfferVideoOnly) }
     var showVideoAudioDialog by remember(state) { mutableStateOf(canOfferVideoAndAudio) }
+    val initialRecoveryAudioKbps = failedState?.selectedAudioBitrateKbps
+        ?: failedState?.recommendedAudioBitrateKbps
+        ?: 128
     var recoveryAudioInput by remember(state) {
-        mutableStateOf((failedState?.recommendedAudioBitrateKbps ?: 256).toString())
+        mutableStateOf(initialRecoveryAudioKbps.toString())
     }
     val audioRecoveryChoices = remember(failedState) {
         Media3CompatibilityAdvisor.audioRecoveryBitrateChoices(
             sourceKbps = failedState?.sourceAudioBitrateKbps,
             isLosslessSource = failedState?.isLosslessSourceAudio == true,
             recommendedKbps = failedState?.recommendedAudioBitrateKbps ?: 256,
-            maxKbps = 768
+            maxKbps = 768,
+            sourceCodec = failedState?.sourceAudioCodec,
+            selectedKbps = failedState?.selectedAudioBitrateKbps
         )
     }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
@@ -564,7 +569,7 @@ fun TurboProcessingScreen(
     if (showAudioConvertDialog && canOfferAudioConvert && failedState != null && isActiveStage) {
         val normalizedRecoveryKbps = FfmpegMath.normalizeAudioBitrate(
             raw = recoveryAudioInput,
-            defaultKbps = failedState.recommendedAudioBitrateKbps,
+            defaultKbps = initialRecoveryAudioKbps,
             maxKbps = 768
         )
         val typedRecoveryKbps = FfmpegMath.parseAudioBitrateInput(recoveryAudioInput)

@@ -223,7 +223,7 @@ internal object DirectMediaCodecTranscoder {
         onProgress: (percent: Int, elapsedSec: Double, effectiveDurationSec: Double) -> Unit
     ): Media3TurboResult {
         val startUptimeMs = SystemClock.elapsedRealtime()
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
         var videoPfd: ParcelFileDescriptor? = null
         var audioPfd: ParcelFileDescriptor? = null
         var videoExtractor: MediaExtractor? = null
@@ -1030,9 +1030,12 @@ internal object DirectMediaCodecTranscoder {
                 encoder?.let { return it }
                 encSampleRate = sr.coerceIn(8_000, 48_000)
                 encChannels = ch.coerceIn(1, 6)
+                val safeFloorBps = if (encChannels > 2) encChannels * 24_000 else 32_000
+                val safeCeilBps = (encChannels * 160_000).coerceAtLeast(160_000)
+                val safeAudioBps = targetBitrateBps.coerceIn(safeFloorBps, safeCeilBps)
                 val outFmt = MediaFormat.createAudioFormat("audio/mp4a-latm", encSampleRate, encChannels).apply {
                     setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                    setInteger(MediaFormat.KEY_BIT_RATE, targetBitrateBps)
+                    setInteger(MediaFormat.KEY_BIT_RATE, safeAudioBps)
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 256 * 1024)
                 }
                 val enc = MediaCodec.createEncoderByType("audio/mp4a-latm")

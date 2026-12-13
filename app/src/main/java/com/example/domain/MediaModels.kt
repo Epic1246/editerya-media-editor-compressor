@@ -605,6 +605,7 @@ sealed interface EncodingState {
         val recoveryStep: TurboRecoveryStep = TurboRecoveryStep.NONE,
         val diagnosisSummary: String? = null,
         val recommendedAudioBitrateKbps: Int = 256,
+        val selectedAudioBitrateKbps: Int? = null,
         val sourceAudioBitrateKbps: Int? = null,
         val sourceAudioCodec: String? = null,
         val isLosslessSourceAudio: Boolean = false,

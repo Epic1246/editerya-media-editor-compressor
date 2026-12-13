@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.4.6
+- **MediaCodec Audio Pre-Convert & Multichannel Recovery Fixes:**
+  - Pre-selected the active FFmpeg step's configured audio bitrate in the Turbo "Convert Audio" prompt (instead of forcing source bitrate), while keeping the full quick-chip ladder from **64k & 96k** up to source quality (768k).
+  - Fixed false "video incompatible" fallbacks into the CRF menu after converting incompatible surround/MKV audio at compact bitrates (`64k`–`192k`) by downmixing multichannel (`> 2ch`) to stereo at `<= 192k`, capping `7.1` (`> 6ch`) to `5.1`, disabling FFmpeg MP4 AAC priming edit-lists (`-use_editlist 0`), enforcing safe 5.1 FDK-AAC minimum bitrate floors, and automatically re-encoding AAC on Tier 2/3 if Tier 1 AAC pass-through fails.
+- **4K 10-Bit `:turbo` Stability & Steady 8/8 Core Scheduling:**
+  - Verified 10-bit HEVC hardware outputs inside `:turbo` via zero-JNI `MediaExtractor` (avoiding loading 40 MB of FFmpegKit/FFprobeKit JNI while 4K 10-bit EGL/DMA-BUF buffers are active).
+  - Switched `:turbo`'s `CpuPerformanceBooster` to the neutral non-ADPF `nice 0` all-thread affinity guard (matching software FFmpeg), eliminating Honor/Snapdragon PowerHAL `8/8` ↔ `restricted` core-mask ping-pong during MediaCodec encodes.
+- **Public Repository & Permanent Signing Hardening:** Removed release keystore caching from GitHub Actions (`build-apk.yml`), strictly requiring permanent GitHub Secrets on release builds.
+
 ## v2.4.5
 - **Hardware Turbo (MediaCodec) Visual Quality Overhaul:** Fixed target-size / 2-pass ABR pixelation in hardware MediaCodec encodes without touching software FFmpeg speed, Trim/Subtitle previews, or existing workflows:
   - Synchronized encoder `KEY_FRAME_RATE` with post-`FrameDropEffect` output FPS (`30 fps`) and stopped overriding FFprobe's true VFR average FPS with `MediaExtractor`'s nominal ceiling, preventing 60/120 → 30 FPS and VFR per-frame bitrate halving.

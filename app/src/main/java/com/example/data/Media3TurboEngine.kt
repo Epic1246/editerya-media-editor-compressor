@@ -49,6 +49,8 @@ import com.example.domain.ResolutionOption
 import com.example.domain.SubtitleEmbedMode
 import com.example.domain.TrimSubMode
 import com.example.domain.VideoCodecOption
+import com.example.service.CpuPerformanceBooster
+import com.example.service.NativeCpuAffinity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -133,11 +135,16 @@ internal data class HardwareAudioEncoderCaps(
 ) {
     fun clampBitrateForChannels(requestedBps: Int, channelCount: Int): Int {
         val safeChannels = channelCount.coerceIn(1, maxChannelCount.coerceAtLeast(2))
-        // Android's platform AAC encoder reliably supports up to ~160 kbps per channel
-        // (320 kbps for stereo, up to maxBitrateBps for 5.1 surround) without init failure.
+        // Android's platform FDK-AAC encoder requires >= ~24 kbps/channel on multichannel (5.1)
+        // streams and reliably supports up to ~160 kbps/channel (320 kbps stereo, maxBitrateBps 5.1).
+        val perChannelFloor = if (safeChannels > 2) {
+            maxOf(minBitrateBps, safeChannels * 24_000)
+        } else {
+            minBitrateBps
+        }
         val perChannelCeiling = (safeChannels * 160_000).coerceAtLeast(160_000)
-        val upper = minOf(maxBitrateBps, perChannelCeiling).coerceAtLeast(minBitrateBps)
-        return requestedBps.coerceIn(minBitrateBps, upper)
+        val upper = minOf(maxBitrateBps, perChannelCeiling).coerceAtLeast(perChannelFloor)
+        return requestedBps.coerceIn(perChannelFloor, upper)
     }
 
     fun clampSampleRate(sampleRateHz: Int): Int {
@@ -641,10 +648,65 @@ object Media3TurboEngine {
             )
         }
 
+        /**
+         * Pure-Android zero-JNI 10-bit HEVC verification via MediaExtractor so the isolated `:turbo`
+         * process never has to load 40 MB of FFmpegKit/FFprobeKit JNI while 4K 10-bit EGL/DMA-BUF
+         * buffers are still settling. Returns `null` only if the container lacks profile/color tags.
+         */
+        fun probeTenBitViaExtractor(file: File): Boolean? {
+            if (!file.exists() || file.length() == 0L) return null
+            val extractor = MediaExtractor()
+            return try {
+                extractor.setDataSource(file.absolutePath)
+                for (i in 0 until extractor.trackCount) {
+                    val fmt = extractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (!mime.startsWith("video/")) continue
+                    val profile = if (fmt.containsKey(MediaFormat.KEY_PROFILE)) {
+                        runCatching { fmt.getInteger(MediaFormat.KEY_PROFILE) }.getOrNull()
+                    } else null
+                    if (mime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) && profile != null) {
+                        val isMain10 = profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                            profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+                        return isMain10
+                    }
+                    if (DirectTranscodeMath.isMediaFormatHdr(fmt)) {
+                        return true
+                    }
+                }
+                null
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { extractor.release() }
+            }
+        }
+
         suspend fun verifyTenBitSatisfied(attempt: Media3TurboResult): Media3TurboResult {
             if (!attempt.success || !wants10BitHevc) return attempt
+            if (attempt.outputIs10Bit == true) {
+                return attempt
+            }
+            val extractor10Bit = probeTenBitViaExtractor(outputFile)
+            if (extractor10Bit != null) {
+                return if (extractor10Bit) {
+                    attempt.copy(outputIs10Bit = true)
+                } else {
+                    Media3TurboResult(
+                        success = false,
+                        cancelled = false,
+                        isUnsupportedFormat = false,
+                        errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
+                        errorDetail = "Hardware encoder silently output 8-bit instead of 10-bit HEVC",
+                        elapsedSec = attempt.elapsedSec,
+                        outputIs10Bit = false
+                    )
+                }
+            }
             val probed = runCatching { FfmpegEngine.probeEncodedOutput(outputFile) }.getOrNull()
-            val actually10Bit = probed?.is10Bit ?: (attempt.outputIs10Bit == true)
+            val actually10Bit = probed?.is10Bit ?: false
             return if (actually10Bit) {
                 attempt.copy(
                     outputIs10Bit = true,
@@ -695,6 +757,15 @@ object Media3TurboEngine {
         runCatching { if (outputFile.exists()) outputFile.delete() }
         delay(450L)
 
+        // If Tier 1 attempted AAC pass-through/transmux (e.g. on an FFmpeg-preconverted AAC MP4
+        // matching the target bitrate) and failed, force clean audio re-encoding on fallback tiers
+        // so any MP4 edit-list / muxer transmux incompatibility never falsely fails the video track!
+        val fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
+            plan.copy(forceAudioReencode = true)
+        } else {
+            plan
+        }
+
         // Tier 2: Direct native Android MediaExtractor -> MediaCodec HW Decoder -> OpenGL ES 2.0/3.0 Surface ->
         // MediaCodec HW Encoder -> MediaMuxer. Skipped for Hardsub overlay jobs so subtitles are NEVER dropped.
         val attempt2 = if (!hasHardsubOverlay) {
@@ -704,11 +775,11 @@ object Media3TurboEngine {
                 sourceUri = sourceUri,
                 probe = probe,
                 hwCaps = hwCaps,
-                plan = plan,
+                plan = fallbackPlan,
                 config = config,
                 videoMime = videoMime,
                 outputFile = outputFile,
-                useCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
+                useCbr = fallbackPlan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
                 dropTo30Fps = false,
                 onProgress = onProgress
             )
@@ -737,7 +808,7 @@ object Media3TurboEngine {
             (outPixels > 1920L * 1080L || srcFps > 61.0 || !hwCaps.areSizeAndRateSupported(outW, outH, srcFps))
 
         if (!hasHardsubOverlay) {
-            onProgress(-1, 0.0, plan.effectiveDurationSec)
+            onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
             runCatching { if (outputFile.exists()) outputFile.delete() }
             delay(if (needsOpenGlHdrPipeline) 200L else 450L)
         }
@@ -749,7 +820,7 @@ object Media3TurboEngine {
                 sourceUri = sourceUri,
                 probe = probe,
                 hwCaps = hwCaps,
-                plan = plan,
+                plan = fallbackPlan,
                 config = config,
                 videoMime = videoMime,
                 outputFile = outputFile,
@@ -761,7 +832,7 @@ object Media3TurboEngine {
             if (attempt3Direct30.success || attempt3Direct30.cancelled) {
                 return attempt3Direct30
             }
-            onProgress(-1, 0.0, plan.effectiveDurationSec)
+            onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
             runCatching { if (outputFile.exists()) outputFile.delete() }
             delay(400L)
         }
@@ -773,7 +844,7 @@ object Media3TurboEngine {
             probe = probe,
             hwCaps = hwCaps,
             aacCaps = aacCaps,
-            plan = plan,
+            plan = fallbackPlan,
             config = config,
             outputFile = outputFile,
             attemptMode = if (canTryFpsFallback) EncoderAttemptMode.SAFE_FPS_FALLBACK else EncoderAttemptMode.CLEAN_MINIMAL_HW,
@@ -931,7 +1002,8 @@ object Media3TurboEngine {
         val finished = AtomicBoolean(false)
         val cancelledFlag = AtomicBoolean(false)
         val startUptimeMs = SystemClock.elapsedRealtime()
-        val turboThread = HandlerThread("FFmpegMedia3Turbo", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+        // Keep neutral Linux priority (nice 0) so OEM/Honor PowerHAL never restricts this Looper's cpuset.
+        val turboThread = HandlerThread("FFmpegMedia3Turbo", Process.THREAD_PRIORITY_DEFAULT).apply {
             start()
         }
         val turboLooper = turboThread.looper
@@ -951,6 +1023,11 @@ object Media3TurboEngine {
             if (finished.get() || cancelledFlag.get()) {
                 completeOnce(Media3TurboResult(success = false, cancelled = true))
                 return@Runnable
+            }
+            if (NativeCpuAffinity.isLoaded) {
+                runCatching {
+                    NativeCpuAffinity.normalizeThreadForCompute(0, CpuPerformanceBooster.resolveTotalPhysicalCpus())
+                }
             }
 
             try {
@@ -1042,9 +1119,13 @@ object Media3TurboEngine {
                 }
 
                 // Attach unity AudioProcessor ONLY when source is ALREADY AAC and we must re-encode it
-                // to the user's exact target bitrate. Non-AAC tracks (Opus/MP3/FLAC/Vorbis) are already
-                // re-encoded by setAudioMimeType(AUDIO_AAC) with zero extra buffer copy!
-                val audioProcessors: List<AudioProcessor> = if (media.hasAudio && plan.sourceIsAac && plan.forceAudioReencode) {
+                // to the user's exact target bitrate (or when recovering from a Tier 1 failure so any
+                // FFmpeg-muxed AAC edit-list/transmux incompatibility is cleanly re-encoded).
+                val audioProcessors: List<AudioProcessor> = if (
+                    media.hasAudio &&
+                    plan.sourceIsAac &&
+                    (plan.forceAudioReencode || attemptMode != EncoderAttemptMode.OPTIMIZED_HW)
+                ) {
                     listOf(ForceAudioEncodeProcessor())
                 } else {
                     emptyList()

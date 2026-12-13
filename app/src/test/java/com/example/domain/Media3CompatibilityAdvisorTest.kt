@@ -384,9 +384,41 @@ class Media3CompatibilityAdvisorTest {
         assertTrue(choices768.containsAll(listOf(384, 512, 640, 768)))
         assertEquals(choices768.sorted(), choices768)
 
-        // Recovery choices always contain the recommended default and stay sorted
+        // Recovery choices always contain 64k & 96k plus source-matched options and stay sorted
         val choices51 = Media3CompatibilityAdvisor.audioRecoveryBitrateChoices(media(aCodec = "dts", aChannels = 6))
-        assertTrue(choices51.contains(384))
+        assertTrue(choices51.containsAll(listOf(64, 96, 128, 384)))
         assertEquals(choices51.sorted(), choices51)
+    }
+
+    @Test
+    fun audioRecoveryPreselectsFfmpegConfiguredBitrateIncludesLowTiersAndDownmixesSurround() {
+        val dts51 = media(aCodec = "dts", aBitrate = 754, aChannels = 6)
+
+        // Discord 20 MB with 128k configured -> pre-selects 128k while keeping full 64k..768k ladder
+        val discordCfg = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "128")
+        val reportDiscord = Media3CompatibilityAdvisor.diagnose(dts51, discordCfg)
+        assertEquals(768, reportDiscord.recommendedAudioBitrateKbps)
+        assertEquals(128, reportDiscord.selectedAudioBitrateKbps)
+        val choices = Media3CompatibilityAdvisor.audioRecoveryBitrateChoices(dts51, selectedKbps = 96)
+        assertTrue("Must expose 64k and 96k tiers alongside source tiers: $choices", choices.containsAll(listOf(64, 96, 128, 384, 768)))
+        assertEquals(choices.sorted(), choices)
+
+        // Custom 96k configured -> pre-selects 96k
+        val custom96Cfg = ModeConfigState(mode = ProcessingMode.CUSTOM_SIZE, targetMbInput = "8", audioBitrateInput = "96")
+        assertEquals(96, Media3CompatibilityAdvisor.diagnose(dts51, custom96Cfg).selectedAudioBitrateKbps)
+
+        // Audio-copy mode (VIDEO_ONLY_CRF) -> falls back to source-matched recommendation (768k)
+        val copyCfg = ModeConfigState(mode = ProcessingMode.VIDEO_ONLY_CRF)
+        assertEquals(768, Media3CompatibilityAdvisor.diagnose(dts51, copyCfg).selectedAudioBitrateKbps)
+
+        // Safe channel mapping: 5.1/7.1 at <=192k downmixes to stereo; 7.1 at >192k caps to 5.1; stereo stays untouched
+        assertEquals(2, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(6, 64))
+        assertEquals(2, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(6, 96))
+        assertEquals(2, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(6, 128))
+        assertEquals(2, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(6, 192))
+        assertEquals(null, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(6, 384))
+        assertEquals(6, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(8, 640))
+        assertEquals(2, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(8, 128))
+        assertEquals(null, Media3CompatibilityAdvisor.resolveSafeAudioConvertChannels(2, 64))
     }
 }
