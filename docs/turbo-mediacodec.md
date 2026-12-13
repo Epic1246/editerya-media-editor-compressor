@@ -15,11 +15,11 @@ Separating `:turbo` from both the UI process and `:encoder` prevents:
 
 1. **`DirectMediaCodecTranscoder` (Fast Zero-Copy Surface Path):**
    - Drives `MediaExtractor -> MediaCodec (decoder) -> EGL Surface -> MediaCodec (encoder) -> MediaMuxer` directly for supported MP4/MKV streams.
-   - Preserves 10-bit HEVC Main10 and HDR signaling where supported by the device encoder.
+   - Configures non-realtime `KEY_PRIORITY = 1`, explicit `AVCProfileHigh` (CABAC + 8×8 DCT) for 8-bit H.264 and `HEVCProfileMain` for 8-bit H.265 (with clean fallback), preserves SDR color metadata and 10-bit HEVC Main10 / HDR signaling where supported by the device encoder.
    - Enforces clean codec stop/release ordering and explicit `MediaMuxer.stop()` verification so truncated files never report success.
 2. **`Media3TurboEngine` (Media3 Transformer Path):**
-   - Uses `CleanHardwareEncoderFactory` to select hardware AVC/HEVC encoders cleanly, supports Bitmap/Canvas hardsub overlays (`SubtitleOverlayEffect`), frame-rate conversion, scaling, and HDR-to-SDR tone-mapping fallback when required by 8-bit targets.
-   - Includes a 3-tier recovery chain (CBR/VBR adjustments, profile downgrade, audio transcode fallback) and enforces a brief VPU cooldown window when handing off between codecs.
+   - Uses `TurboEncoderFactory` wrapping `DefaultEncoderFactory` across all resolutions (including 1440p and 4K) with non-realtime `KEY_PRIORITY = 1`, chip-validated finite `KEY_OPERATING_RATE`, exact post-`FrameDropEffect` `KEY_FRAME_RATE` synchronization (preventing 60/120 → 30 FPS and VFR per-frame bitrate halving), `AVCProfileHigh` (H.264), MediaTek VBR routing, and in-place CBR → VBR → `CleanHardwareEncoderFactory` fallback.
+   - Supports Bitmap/Canvas hardsub overlays (`SubtitleOverlayEffect`), frame-rate conversion, scaling, and HDR-to-SDR tone-mapping fallback when required by 8-bit targets, with a 3-tier recovery chain and brief VPU cooldown window between tiers.
 
 ## Upfront Diagnostics & Progressive Recovery
 

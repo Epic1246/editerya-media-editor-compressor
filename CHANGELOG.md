@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.4.5
+- **Hardware Turbo (MediaCodec) Visual Quality Overhaul:** Fixed target-size / 2-pass ABR pixelation in hardware MediaCodec encodes without touching software FFmpeg speed, Trim/Subtitle previews, or existing workflows:
+  - Synchronized encoder `KEY_FRAME_RATE` with post-`FrameDropEffect` output FPS (`30 fps`) and stopped overriding FFprobe's true VFR average FPS with `MediaExtractor`'s nominal ceiling, preventing 60/120 → 30 FPS and VFR per-frame bitrate halving.
+  - Switched hardware encoder `KEY_PRIORITY` from realtime (`0`) to non-realtime (`1`) across all tiers while keeping finite chip-validated `KEY_OPERATING_RATE`, avoiding low-latency realtime rate-control macroblocking on Qualcomm C2 / Venus drivers.
+  - Enabled Media3 `DefaultEncoderFactory` with `AVCProfileHigh` (CABAC + 8×8 DCT) across all 8-bit resolutions (including 1440p and 4K) and explicitly requested `AVCProfileHigh` / `HEVCProfileMain` + SDR color metadata in `CleanHardwareEncoderFactory` and `DirectMediaCodecTranscoder` instead of falling back to H.264 Baseline Profile.
+  - Reclaimed 4%–12% real video bitrate by removing stacked over-conservative mux/margin/stress deductions while staying strictly under decimal MB limits, added automatic MediaTek VBR routing (`c2.mtk.*` / Dimensity / Helio), filtered `.cq`/`low_latency`/alias encoders, and added in-place Tier 1 CBR → VBR → CleanHardware fallback.
+
 ## v2.4.4
 - **Build & Packaging Hygiene:** Removed unused Gradle plugins and template dependencies from the build configuration, renamed the base app theme to `Theme.Editerya`, and standardized release packaging metadata with zero runtime or performance changes.
 

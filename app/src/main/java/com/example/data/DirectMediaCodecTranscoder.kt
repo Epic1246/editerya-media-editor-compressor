@@ -189,7 +189,10 @@ data class DirectTranscodeRequest(
     val requestSdrToneMap: Boolean,
     val wants10BitHevc: Boolean = false,
     val supportsAbgr2101010: Boolean = false,
-    val hdrEncoderName: String? = null
+    val hdrEncoderName: String? = null,
+    val highestAvcHighLevel: Int = -1,
+    val highestHevcMainLevel: Int = -1,
+    val vbrFallbackBitrateBps: Int = videoBitrateBps
 )
 
 /**
@@ -433,7 +436,10 @@ internal object DirectMediaCodecTranscoder {
                 wants10BitHevc = wants10BitHevc,
                 allow10BitSurface = canUse10BitSurface,
                 sourceFormat = inVideoFormat,
-                inputIsHdr = inputIsHdr
+                inputIsHdr = inputIsHdr,
+                highestAvcHighLevel = request.highestAvcHighLevel,
+                highestHevcMainLevel = request.highestHevcMainLevel,
+                vbrFallbackBitrateBps = request.vbrFallbackBitrateBps
             )
             videoEncoder = encoder
 
@@ -799,9 +805,12 @@ internal object DirectMediaCodecTranscoder {
         wants10BitHevc: Boolean,
         allow10BitSurface: Boolean,
         sourceFormat: MediaFormat,
-        inputIsHdr: Boolean
+        inputIsHdr: Boolean,
+        highestAvcHighLevel: Int = -1,
+        highestHevcMainLevel: Int = -1,
+        vbrFallbackBitrateBps: Int = bitrateBps
     ): Pair<MediaCodec, Boolean> {
-        fun copyColorMetadata(target: MediaFormat) {
+        fun copyColorMetadata(target: MediaFormat, includeHdrStaticInfo: Boolean) {
             for (intKey in listOf(
                 MediaFormat.KEY_COLOR_STANDARD,
                 MediaFormat.KEY_COLOR_TRANSFER,
@@ -811,7 +820,7 @@ internal object DirectMediaCodecTranscoder {
                     runCatching { target.setInteger(intKey, sourceFormat.getInteger(intKey)) }
                 }
             }
-            if (sourceFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+            if (includeHdrStaticInfo && sourceFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
                 runCatching {
                     sourceFormat.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.let { srcBuf ->
                         val dup = srcBuf.duplicate()
@@ -822,21 +831,36 @@ internal object DirectMediaCodecTranscoder {
             }
         }
 
-        fun buildFormat(withCbr: Boolean, profile: Int?, use10BitSurface: Boolean): MediaFormat =
+        fun buildFormat(
+            withCbr: Boolean,
+            profile: Int?,
+            level: Int?,
+            use10BitSurface: Boolean
+        ): MediaFormat =
             MediaFormat.createVideoFormat(videoMime, width, height).apply {
                 setInteger(
                     MediaFormat.KEY_COLOR_FORMAT,
                     if (use10BitSurface) COLOR_FORMAT_32BIT_ABGR2101010
                     else MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                 )
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(
+                    MediaFormat.KEY_BIT_RATE,
+                    if (withCbr || !useCbr) bitrateBps else vbrFallbackBitrateBps
+                )
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                // Non-realtime (1) keeps offline transcoding quality instead of low-latency realtime RC.
+                setInteger(MediaFormat.KEY_PRIORITY, 1)
                 if (profile != null) {
                     setInteger(MediaFormat.KEY_PROFILE, profile)
+                    if (level != null && level > 0) {
+                        setInteger(MediaFormat.KEY_LEVEL, level)
+                    }
                 }
                 if (wants10BitHevc) {
-                    copyColorMetadata(this)
+                    copyColorMetadata(this, includeHdrStaticInfo = true)
+                } else if (!inputIsHdr) {
+                    copyColorMetadata(this, includeHdrStaticInfo = false)
                 }
                 if (withCbr) {
                     setInteger(
@@ -880,7 +904,7 @@ internal object DirectMediaCodecTranscoder {
             for ((cbr, prof, surf10) in attempts) {
                 val codec = openCodec()
                 try {
-                    codec.configure(buildFormat(cbr, prof, surf10), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec.configure(buildFormat(cbr, prof, null, surf10), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     return codec to surf10
                 } catch (t: Throwable) {
                     lastErr = t
@@ -890,24 +914,47 @@ internal object DirectMediaCodecTranscoder {
             throw lastErr ?: IllegalStateException("10-bit HEVC hardware encoder configuration failed")
         }
 
-        if (useCbr) {
-            val cbrCodec = openCodec()
-            try {
-                cbrCodec.configure(buildFormat(withCbr = true, profile = null, use10BitSurface = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                return cbrCodec to false
-            } catch (_: Throwable) {
-                runCatching { cbrCodec.release() }
-            }
+        // For 8-bit H.264, explicitly request AVCProfileHigh (CABAC + 8x8 DCT) so hardware
+        // encoders never silently fall back to Baseline (CAVLC 4x4, noticeably blockier).
+        // For 8-bit H.265, explicitly request HEVCProfileMain when level is known.
+        val preferredProfileLevel: Pair<Int, Int>? = when {
+            videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) && highestAvcHighLevel > 0 ->
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to highestAvcHighLevel
+            videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) && highestHevcMainLevel > 0 ->
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain to highestHevcMainLevel
+            else -> null
         }
 
-        val vbrCodec = openCodec()
-        try {
-            vbrCodec.configure(buildFormat(withCbr = false, profile = null, use10BitSurface = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return vbrCodec to false
-        } catch (t: Throwable) {
-            runCatching { vbrCodec.release() }
-            throw t
+        val sdrAttempts = buildList<Triple<Boolean, Int?, Int?>> {
+            if (useCbr) {
+                if (preferredProfileLevel != null) {
+                    add(Triple(true, preferredProfileLevel.first, preferredProfileLevel.second))
+                }
+                add(Triple(true, null, null))
+            }
+            if (preferredProfileLevel != null) {
+                add(Triple(false, preferredProfileLevel.first, preferredProfileLevel.second))
+            }
+            add(Triple(false, null, null))
         }
+
+        var lastSdrErr: Throwable? = null
+        for ((cbr, prof, lvl) in sdrAttempts) {
+            val codec = openCodec()
+            try {
+                codec.configure(
+                    buildFormat(withCbr = cbr, profile = prof, level = lvl, use10BitSurface = false),
+                    null,
+                    null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE
+                )
+                return codec to false
+            } catch (t: Throwable) {
+                lastSdrErr = t
+                runCatching { codec.release() }
+            }
+        }
+        throw lastSdrErr ?: IllegalStateException("8-bit hardware video encoder configuration failed")
     }
 
     /**

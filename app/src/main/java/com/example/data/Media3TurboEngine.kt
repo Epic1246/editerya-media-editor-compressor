@@ -99,7 +99,10 @@ internal data class HardwareVideoEncoderCaps(
     val hdrCodecName: String? = null,
     val supportsHdrEditing: Boolean = false,
     val supportsAbgr2101010: Boolean = false,
-    val highestHevc10Level: Int = -1
+    val highestHevc10Level: Int = -1,
+    val isMediaTekEncoder: Boolean = false,
+    val highestAvcHighLevel: Int = -1,
+    val highestHevcMainLevel: Int = -1
 ) {
     fun maxFpsForSize(width: Int, height: Int): Double? {
         val vc = videoCapabilities ?: return null
@@ -182,11 +185,88 @@ private enum class EncoderAttemptMode {
 @OptIn(UnstableApi::class)
 object Media3TurboEngine {
 
+    private const val CODEC_PRIORITY_NON_REALTIME = 1
+
     private val activeCancelAction = AtomicReference<(() -> Unit)?>(null)
     private val videoCapsCache = ConcurrentHashMap<String, HardwareVideoEncoderCaps>()
 
     @Volatile
     private var cachedAacCaps: HardwareAudioEncoderCaps? = null
+
+    /**
+     * Pure-Kotlin MediaTek SoC / hardware encoder detector (zero Regex allocations, Android ICU4C safe).
+     * MediaTek hardware CBR encoders (`c2.mtk.*` / `OMX.MTK.*`) frequently degrade visual quality or
+     * fail muxing in CBR mode, so MediaTek devices cleanly use hardware VBR instead.
+     */
+    internal fun isMediaTekHardware(
+        hardware: String,
+        board: String,
+        manufacturer: String,
+        socModel: String,
+        codecName: String?
+    ): Boolean {
+        val hw = hardware.lowercase(Locale.US)
+        val brd = board.lowercase(Locale.US)
+        val mfr = manufacturer.lowercase(Locale.US)
+        val soc = socModel.lowercase(Locale.US)
+        val codec = codecName?.lowercase(Locale.US).orEmpty()
+        if (codec.contains("mtk") || codec.contains("mediatek")) return true
+        if (hw.contains("mediatek") || brd.contains("mediatek") || mfr.contains("mediatek") ||
+            soc.contains("mediatek") || soc.contains("dimensity") || soc.contains("helio")
+        ) {
+            return true
+        }
+        return containsMtChipCode(hw) || containsMtChipCode(brd) || containsMtChipCode(soc)
+    }
+
+    private fun containsMtChipCode(value: String): Boolean {
+        if (value.length < 6) return false
+        for (i in 0..(value.length - 6)) {
+            if (value[i] == 'm' && value[i + 1] == 't' &&
+                value[i + 2].isDigit() && value[i + 3].isDigit() &&
+                value[i + 4].isDigit() && value[i + 5].isDigit()
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Resolves the exact frame rate entering the hardware encoder after optional 30 FPS dropping.
+     * Matching `KEY_FRAME_RATE` to actual delivered frames prevents hardware CBR/VBR rate controllers
+     * from halving per-frame bit allocation when 60/120 FPS sources are dropped to 30 FPS.
+     */
+    internal fun resolveEffectiveEncoderFrameRate(
+        sourceFps: Double?,
+        dropTo30Fps: Boolean
+    ): Float {
+        val raw = sourceFps?.takeIf { it.isFinite() && it >= 1.0 }
+        val effective = if (dropTo30Fps) {
+            if (raw != null && raw < 30.0) raw else 30.0
+        } else {
+            raw ?: 30.0
+        }
+        return effective.coerceIn(15.0, 120.0).toFloat()
+    }
+
+    internal fun resolvePreferredSdrProfileLevel(
+        videoMime: String,
+        highestAvcHighLevel: Int,
+        highestHevcMainLevel: Int
+    ): Pair<Int, Int>? = when {
+        videoMime.equals(MimeTypes.VIDEO_H264, ignoreCase = true) && highestAvcHighLevel > 0 ->
+            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to highestAvcHighLevel
+        videoMime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) && highestHevcMainLevel > 0 ->
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain to highestHevcMainLevel
+        else -> null
+    }
+
+    internal fun computeVbrFallbackBitrateBps(plan: TurboBitratePlan): Int {
+        if (!plan.isTargetSizeMode || !plan.useCbr) return plan.videoBitrateBps
+        val vbrFactor = if (plan.stressTier >= 2) 0.93 else 0.95
+        return (plan.videoBitrateBps * vbrFactor).roundToInt().coerceAtLeast(64_000)
+    }
 
     fun cancelActive() {
         val action = activeCancelAction.getAndSet(null) ?: return
@@ -296,9 +376,11 @@ object Media3TurboEngine {
             }
 
             // Strict decimal MB target (20 MB = 20,000,000 bytes = 19.07 MiB) satisfies Discord, Gmail,
-            // WhatsApp, and Android file managers without ever crossing the MB threshold.
+            // WhatsApp, and Android file managers without ever crossing the MB threshold, while using
+            // realistic MP4 mux overhead (1.2% + 48 KB) and tight CBR/VBR rate-control margins so
+            // hardware encodes do not needlessly sacrifice 10–20% of their visual bitrate budget.
             val strictTargetBytes = targetMb * 1_000_000.0
-            val muxOverheadBytes = strictTargetBytes * 0.018 + 64_000.0
+            val muxOverheadBytes = strictTargetBytes * 0.012 + 48_000.0
 
             // Evaluate bitrate stress against actual encoded resolution & FPS so ONLY high-res
             // ignored-warning or extreme low-bitrate encodes receive 1–3 extra margin notches.
@@ -349,18 +431,24 @@ object Media3TurboEngine {
                 baseAvailableVideoBytes.coerceAtLeast(effectiveDurationSec * 12_500.0)
             }
 
-            // Hardware 1-pass CBR holds tightly within ~2-3%; VBR overshoots more on complex scenes.
-            // Tiny 1-2 MB targets and starved high-res/extreme-low-bitrate scenarios get targeted
-            // extra headroom without changing normal > 2 MB calculations.
-            val useCbr = hwCaps.supportsCbr
-            val baseMargin = if (useCbr) 0.955 else 0.885
+            // Hardware 1-pass CBR tracks target bitrate tightly (~1–2%); VBR needs a slightly wider
+            // cushion on complex scenes and is also forced on MediaTek where hardware CBR is unreliable.
+            // Tiny 1–2 MB targets and starved high-res scenarios keep targeted headroom without
+            // over-slashing bitrate on already tight low-BPP videos.
+            val useCbr = hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
+            val baseMargin = if (useCbr) 0.980 else 0.925
             val smallTargetNotch = when {
-                targetMb <= 1.0 + 1e-6 -> 0.025
+                targetMb <= 1.0 + 1e-6 -> 0.030
                 targetMb <= 2.0 + 1e-6 -> 0.015
                 else -> 0.0
             }
-            val hwRateControlMargin = (baseMargin - smallTargetNotch - stress.turboExtraMarginDrop)
-                .coerceAtLeast(0.72)
+            val effectiveStressDrop = if (useCbr) {
+                stress.turboExtraMarginDrop * 0.55
+            } else {
+                stress.turboExtraMarginDrop * 0.75
+            }
+            val hwRateControlMargin = (baseMargin - smallTargetNotch - effectiveStressDrop)
+                .coerceAtLeast(0.78)
             val rawVideoBps = ((availableVideoBytes * hwRateControlMargin * 8.0) / effectiveDurationSec).roundToInt()
 
             // Protect Qualcomm/Exynos/MTK encoders (e.g. AVC Level 5.1) from extreme bitrates on short clips
@@ -620,7 +708,7 @@ object Media3TurboEngine {
                 config = config,
                 videoMime = videoMime,
                 outputFile = outputFile,
-                useCbr = plan.useCbr && hwCaps.supportsCbr,
+                useCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
                 dropTo30Fps = false,
                 onProgress = onProgress
             )
@@ -745,13 +833,7 @@ object Media3TurboEngine {
             val srcFps = probe.sourceVideoFps ?: media.fps ?: 30.0
             val wants30Drop = dropTo30Fps ||
                 (supportsScalingAndFps && config.fps == FpsOption.FPS_30 && srcFps > 30.5)
-            val targetFps = if (wants30Drop) {
-                30
-            } else {
-                val maxChip = hwCaps.maxFpsForSize(outW, outH)
-                val bounded = if (maxChip != null && maxChip >= 15.0) minOf(srcFps, maxChip) else srcFps
-                bounded.roundToInt().coerceIn(15, 120)
-            }
+            val targetFps = resolveEffectiveEncoderFrameRate(srcFps, wants30Drop).roundToInt().coerceIn(15, 120)
 
             var clipStartUs: Long? = null
             var clipEndUs: Long? = null
@@ -767,9 +849,8 @@ object Media3TurboEngine {
 
             // If VBR fallback is used in target-size mode, apply the safety margin so
             // hardware VBR stays strictly below the user's MB limit (e.g. <20 MB).
-            val vbrFactor = if (plan.stressTier >= 2) 0.90 else 0.93
             val effectiveVideoBps = if (plan.isTargetSizeMode && plan.useCbr && !useCbr) {
-                (plan.videoBitrateBps * vbrFactor).roundToInt().coerceAtLeast(64_000)
+                computeVbrFallbackBitrateBps(plan)
             } else {
                 plan.videoBitrateBps
             }
@@ -800,7 +881,10 @@ object Media3TurboEngine {
                 requestSdrToneMap = wantsSdrToneMap,
                 wants10BitHevc = wants10BitHevc,
                 supportsAbgr2101010 = hwCaps.supportsAbgr2101010,
-                hdrEncoderName = hwCaps.hdrCodecName
+                hdrEncoderName = hwCaps.hdrCodecName,
+                highestAvcHighLevel = hwCaps.highestAvcHighLevel,
+                highestHevcMainLevel = hwCaps.highestHevcMainLevel,
+                vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan)
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -1013,122 +1097,123 @@ object Media3TurboEngine {
                     resolveTargetDimensions(media, config)
                 }
                 val outPixels = outW.toLong() * outH.toLong()
-                val effectiveFps = if (needsFpsDrop) 30.0 else (srcFps ?: 30.0).coerceIn(15.0, 120.0)
-
+                val targetFrameRate = resolveEffectiveEncoderFrameRate(srcFps, needsFpsDrop)
+                val effectiveFps = targetFrameRate.toDouble()
                 val isHighResStream = outPixels > 1920L * 1080L
+                val canUseCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
+                val vbrFallbackBps = computeVbrFallbackBitrateBps(plan)
+
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
                         if (wants10BitHevc) {
                             // 10-bit HEVC (4K or <=1080p, HDR or 10-bit SDR):
-                            // Always use Media3's DefaultEncoderFactory with a finite operatingRate so
-                            // COLOR_Format32bitABGR2101010, FEATURE_HdrEditing, KEY_COLOR_*, KEY_HDR_STATIC_INFO,
-                            // and HEVCProfileMain10/Main10HDR10 are preserved cleanly (never stripped to 8-bit!).
+                            // Always use Media3's DefaultEncoderFactory with non-realtime priority (1)
+                            // and a finite operatingRate so COLOR_Format32bitABGR2101010, FEATURE_HdrEditing,
+                            // KEY_COLOR_*, KEY_HDR_STATIC_INFO, and HEVCProfileMain10/Main10HDR10 are
+                            // preserved cleanly without triggering low-latency realtime RC degradation.
                             val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
                             val safeOpRate = (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
-                            val settingsBuilder = VideoEncoderSettings.Builder()
-                                .setBitrate(plan.videoBitrateBps)
-                                .setiFrameIntervalSeconds(2f)
-                                .setEncoderPerformanceParameters(safeOpRate, 0)
-                            if (plan.useCbr && hwCaps.supportsCbr) {
-                                settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                            } else if (hwCaps.supportsVbr) {
-                                settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                            fun build10BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
+                                val settingsBuilder = VideoEncoderSettings.Builder()
+                                    .setBitrate(bitrateBps)
+                                    .setiFrameIntervalSeconds(2f)
+                                    .setEncoderPerformanceParameters(safeOpRate, CODEC_PRIORITY_NON_REALTIME)
+                                if (useCbrMode) {
+                                    settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                                } else if (hwCaps.supportsVbr) {
+                                    settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                }
+                                // For 10-bit SDR sources (or 8-bit sources targeting 10-bit HEVC), explicitly
+                                // request HEVCProfileMain10 so DefaultEncoderFactory does not stay on 8-bit Main.
+                                // For HDR sources, let DefaultEncoderFactory select Main10HDR10 (PQ) / Main10 (HLG)
+                                // automatically alongside COLOR_Format32bitABGR2101010.
+                                if (!sourceIsHdr && hwCaps.highestHevc10Level > 0) {
+                                    settingsBuilder.setEncodingProfileLevel(
+                                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                                        hwCaps.highestHevc10Level
+                                    )
+                                }
+                                return DefaultEncoderFactory.Builder(context)
+                                    .setRequestedVideoEncoderSettings(settingsBuilder.build())
+                                    .setEnableFallback(false)
+                                    .build()
                             }
-                            // For 10-bit SDR sources (or 8-bit sources targeting 10-bit HEVC), explicitly
-                            // request HEVCProfileMain10 so DefaultEncoderFactory does not stay on 8-bit Main.
-                            // For HDR sources, let DefaultEncoderFactory select Main10HDR10 (PQ) / Main10 (HLG)
-                            // automatically alongside COLOR_Format32bitABGR2101010!
-                            if (!sourceIsHdr && hwCaps.highestHevc10Level > 0) {
-                                settingsBuilder.setEncodingProfileLevel(
-                                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                                    hwCaps.highestHevc10Level
-                                )
-                            }
-                            val default10BitFactory = DefaultEncoderFactory.Builder(context)
-                                .setRequestedVideoEncoderSettings(settingsBuilder.build())
-                                .setEnableFallback(false)
-                                .build()
-                            AudioBitrateWrapperEncoderFactory(
-                                delegate = default10BitFactory,
+                            val primary10BitFactory = build10BitFactory(canUseCbr, plan.videoBitrateBps)
+                            val vbr10BitFallback = if (canUseCbr && hwCaps.supportsVbr) {
+                                build10BitFactory(useCbrMode = false, bitrateBps = vbrFallbackBps)
+                            } else null
+                            TurboEncoderFactory(
+                                primaryDelegate = primary10BitFactory,
+                                vbrFallbackDelegate = vbr10BitFallback,
+                                cleanFallbackDelegate = null,
+                                targetFrameRate = targetFrameRate,
+                                targetVideoBitrateBps = plan.videoBitrateBps,
+                                vbrFallbackBitrateBps = vbrFallbackBps,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
                                 aacCaps = aacCaps
                             )
-                        } else if (isHighResStream && hwCaps.codecName != null) {
-                            // On >1080p 8-bit (1440p / 4K / 4K60), strict Qualcomm C2 drivers reject
-                            // Media3 DefaultEncoderFactory's operating-rate=INT_MAX & Level 5.1 locks.
-                            // Use our minimal raw-style MediaFormat directly at full VPU clock speed
-                            // (keeping CBR for strict target-size accuracy), while ensuring any portrait
-                            // fallback delegate uses a finite operatingRate instead of Integer.MAX_VALUE.
-                            val safeFallbackOpRate = (hwCaps.maxFpsForSize(outW, outH) ?: effectiveFps)
-                                .roundToInt()
-                                .coerceIn(30, 120)
-                            val fallbackDelegateSettings = VideoEncoderSettings.Builder()
-                                .setBitrate(plan.videoBitrateBps)
-                                .setiFrameIntervalSeconds(2f)
-                                .setEncoderPerformanceParameters(safeFallbackOpRate, 1)
-                                .apply {
-                                    if (plan.useCbr && hwCaps.supportsCbr) {
-                                        setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                                    } else if (hwCaps.supportsVbr) {
-                                        setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                                    }
-                                    if (videoMime == MimeTypes.VIDEO_H264 &&
-                                        outPixels >= 3840L * 2160L &&
-                                        effectiveFps > 32.0 &&
-                                        hwCaps.supportsAvcHighLevel52
-                                    ) {
-                                        setEncodingProfileLevel(
-                                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                                            MediaCodecInfo.CodecProfileLevel.AVCLevel52
-                                        )
-                                    }
-                                }
-                                .build()
-                            val delegateFactory = DefaultEncoderFactory.Builder(context)
-                                .setRequestedVideoEncoderSettings(fallbackDelegateSettings)
-                                .setEnableFallback(true)
-                                .build()
-
-                            CleanHardwareEncoderFactory(
-                                context = context,
-                                delegate = delegateFactory,
-                                preferredCodecName = hwCaps.codecName,
-                                videoCapabilities = hwCaps.videoCapabilities,
-                                aacCaps = aacCaps,
-                                targetVideoMime = videoMime,
-                                targetVideoBitrateBps = plan.videoBitrateBps,
-                                targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
-                                useCbrIfSupported = plan.useCbr && hwCaps.supportsCbr,
-                                maxSupportedFpsForSize = hwCaps.maxFpsForSize(outW, outH),
-                                wants10BitHevc = false
-                            )
                         } else {
-                            val settingsBuilder = VideoEncoderSettings.Builder()
-                                .setBitrate(plan.videoBitrateBps)
-                                .setiFrameIntervalSeconds(2f)
-
-                            if (plan.useCbr && hwCaps.supportsCbr) {
-                                settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                            } else if (hwCaps.supportsVbr) {
-                                settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                            // 8-bit hardware encoding across ALL resolutions (<=1080p, 1440p, 4K):
+                            // Always prefer Media3's DefaultEncoderFactory FIRST with non-realtime
+                            // priority (1) + finite chip-validated operatingRate so:
+                            // - H.264 uses AVCProfileHigh (CABAC + 8x8 DCT) instead of dropping to Baseline
+                            // - Qualcomm/MTK C2 drivers never hit operating-rate=INT_MAX crashes or
+                            //   realtime (priority=0) low-latency rate-control pixelation
+                            // - Exact effective targetFrameRate matches FrameDropEffect (fixes 60->30fps 50% bitrate loss)
+                            // - In-place CBR -> VBR -> CleanHardware catch keeps full Media3 scaling if CBR fails.
+                            val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
+                            val safeOpRate = if (isHighResStream) {
+                                (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
+                            } else {
+                                chipMaxFps?.roundToInt()?.coerceIn(30, 480) ?: 240
                             }
 
-                            // Use the hardware VPU's real maximum supported rate with realtime priority (0)
-                            // so Qualcomm/OEM VPU drivers sustain full clock speed even when backgrounded.
-                            val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
-                            val safeOpRate = chipMaxFps?.roundToInt()?.coerceIn(30, 480) ?: 240
-                            settingsBuilder.setEncoderPerformanceParameters(
-                                /* operatingRate= */ safeOpRate,
-                                /* priority= */ 0
-                            )
+                            fun build8BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
+                                val settingsBuilder = VideoEncoderSettings.Builder()
+                                    .setBitrate(bitrateBps)
+                                    .setiFrameIntervalSeconds(2f)
+                                    .setEncoderPerformanceParameters(safeOpRate, CODEC_PRIORITY_NON_REALTIME)
+                                if (useCbrMode) {
+                                    settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                                } else if (hwCaps.supportsVbr) {
+                                    settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                }
+                                return DefaultEncoderFactory.Builder(context)
+                                    .setRequestedVideoEncoderSettings(settingsBuilder.build())
+                                    .setEnableFallback(true)
+                                    .build()
+                            }
 
-                            val defaultFactory = DefaultEncoderFactory.Builder(context)
-                                .setRequestedVideoEncoderSettings(settingsBuilder.build())
-                                .setEnableFallback(true)
-                                .build()
+                            val primary8BitFactory = build8BitFactory(canUseCbr, plan.videoBitrateBps)
+                            val vbr8BitFallback = if (canUseCbr && hwCaps.supportsVbr) {
+                                build8BitFactory(useCbrMode = false, bitrateBps = vbrFallbackBps)
+                            } else null
+                            val cleanFallback = if (hwCaps.codecName != null) {
+                                CleanHardwareEncoderFactory(
+                                    context = context,
+                                    delegate = vbr8BitFallback ?: primary8BitFactory,
+                                    preferredCodecName = hwCaps.codecName,
+                                    videoCapabilities = hwCaps.videoCapabilities,
+                                    aacCaps = aacCaps,
+                                    targetVideoMime = videoMime,
+                                    targetVideoBitrateBps = plan.videoBitrateBps,
+                                    vbrFallbackBitrateBps = vbrFallbackBps,
+                                    targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
+                                    targetFrameRate = targetFrameRate,
+                                    useCbrIfSupported = canUseCbr,
+                                    highestAvcHighLevel = hwCaps.highestAvcHighLevel,
+                                    highestHevcMainLevel = hwCaps.highestHevcMainLevel,
+                                    wants10BitHevc = false
+                                )
+                            } else null
 
-                            AudioBitrateWrapperEncoderFactory(
-                                delegate = defaultFactory,
+                            TurboEncoderFactory(
+                                primaryDelegate = primary8BitFactory,
+                                vbrFallbackDelegate = vbr8BitFallback,
+                                cleanFallbackDelegate = cleanFallback,
+                                targetFrameRate = targetFrameRate,
+                                targetVideoBitrateBps = plan.videoBitrateBps,
+                                vbrFallbackBitrateBps = vbrFallbackBps,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
                                 aacCaps = aacCaps
                             )
@@ -1137,20 +1222,14 @@ object Media3TurboEngine {
 
                     EncoderAttemptMode.CLEAN_MINIMAL_HW,
                     EncoderAttemptMode.SAFE_FPS_FALLBACK -> {
-                        val vbrFallbackFactor = if (plan.stressTier >= 2) 0.90 else 0.93
-                        val fallbackAdjustedBps = if (plan.isTargetSizeMode && plan.useCbr) {
-                            (plan.videoBitrateBps * vbrFallbackFactor).roundToInt().coerceAtLeast(64_000)
-                        } else {
-                            plan.videoBitrateBps
-                        }
+                        val fallbackAdjustedBps = computeVbrFallbackBitrateBps(plan)
                         val cappedBitrate = if (attemptMode == EncoderAttemptMode.SAFE_FPS_FALLBACK) {
                             fallbackAdjustedBps.coerceAtMost(22_000_000)
                         } else {
                             fallbackAdjustedBps.coerceAtMost(24_000_000)
                         }
-                        // Explicitly pass a finite operatingRate to DefaultEncoderFactory so Media3
-                        // NEVER injects KEY_OPERATING_RATE = Integer.MAX_VALUE (2147483647) if
-                        // portrait/alignment negotiation delegates back to DefaultEncoderFactory.
+                        // Explicitly pass a finite operatingRate + non-realtime priority (1) so Media3
+                        // NEVER injects KEY_OPERATING_RATE = Integer.MAX_VALUE or realtime priority (0).
                         val delegateOpRate = if (attemptMode == EncoderAttemptMode.SAFE_FPS_FALLBACK) {
                             30
                         } else {
@@ -1159,23 +1238,15 @@ object Media3TurboEngine {
                         val fallbackVideoSettings = VideoEncoderSettings.Builder()
                             .setBitrate(cappedBitrate)
                             .setiFrameIntervalSeconds(2f)
-                            .setEncoderPerformanceParameters(delegateOpRate, 1)
+                            .setEncoderPerformanceParameters(delegateOpRate, CODEC_PRIORITY_NON_REALTIME)
                             .apply {
+                                if (hwCaps.supportsVbr) {
+                                    setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                }
                                 if (wants10BitHevc && !sourceIsHdr && hwCaps.highestHevc10Level > 0) {
                                     setEncodingProfileLevel(
                                         MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
                                         hwCaps.highestHevc10Level
-                                    )
-                                }
-                                if (videoMime == MimeTypes.VIDEO_H264 &&
-                                    attemptMode != EncoderAttemptMode.SAFE_FPS_FALLBACK &&
-                                    outPixels >= 3840L * 2160L &&
-                                    effectiveFps > 32.0 &&
-                                    hwCaps.supportsAvcHighLevel52
-                                ) {
-                                    setEncodingProfileLevel(
-                                        MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                                        MediaCodecInfo.CodecProfileLevel.AVCLevel52
                                     )
                                 }
                             }
@@ -1186,13 +1257,18 @@ object Media3TurboEngine {
                             .build()
 
                         if (wants10BitHevc) {
-                            AudioBitrateWrapperEncoderFactory(
-                                delegate = audioAndFallbackDelegate,
+                            TurboEncoderFactory(
+                                primaryDelegate = audioAndFallbackDelegate,
+                                vbrFallbackDelegate = null,
+                                cleanFallbackDelegate = null,
+                                targetFrameRate = targetFrameRate,
+                                targetVideoBitrateBps = cappedBitrate,
+                                vbrFallbackBitrateBps = cappedBitrate,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
                                 aacCaps = aacCaps
                             )
                         } else {
-                            CleanHardwareEncoderFactory(
+                            val cleanTier3 = CleanHardwareEncoderFactory(
                                 context = context,
                                 delegate = audioAndFallbackDelegate,
                                 preferredCodecName = hwCaps.codecName,
@@ -1200,14 +1276,23 @@ object Media3TurboEngine {
                                 aacCaps = aacCaps,
                                 targetVideoMime = videoMime,
                                 targetVideoBitrateBps = cappedBitrate,
+                                vbrFallbackBitrateBps = cappedBitrate,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
+                                targetFrameRate = targetFrameRate,
                                 useCbrIfSupported = false,
-                                maxSupportedFpsForSize = if (attemptMode == EncoderAttemptMode.SAFE_FPS_FALLBACK) {
-                                    30.0
-                                } else {
-                                    hwCaps.maxFpsForSize(outW, outH)
-                                },
+                                highestAvcHighLevel = hwCaps.highestAvcHighLevel,
+                                highestHevcMainLevel = hwCaps.highestHevcMainLevel,
                                 wants10BitHevc = false
+                            )
+                            TurboEncoderFactory(
+                                primaryDelegate = audioAndFallbackDelegate,
+                                vbrFallbackDelegate = null,
+                                cleanFallbackDelegate = cleanTier3,
+                                targetFrameRate = targetFrameRate,
+                                targetVideoBitrateBps = cappedBitrate,
+                                vbrFallbackBitrateBps = cappedBitrate,
+                                targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
+                                aacCaps = aacCaps
                             )
                         }
                     }
@@ -1478,14 +1563,11 @@ object Media3TurboEngine {
                     if (DirectTranscodeMath.isMediaFormatHdr(trackFormat)) {
                         sourceIsHdr = true
                     }
-                    if (trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    if (videoFps == null && trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                         val fps = runCatching { trackFormat.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
                             .getOrElse { runCatching { trackFormat.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull() }
                         if (fps != null && fps in 1.0..240.0) {
-                            val currentFps = videoFps
-                            if (currentFps == null || fps > currentFps + 1.0) {
-                                videoFps = fps
-                            }
+                            videoFps = fps
                         }
                     }
                 }
@@ -1526,12 +1608,17 @@ object Media3TurboEngine {
                 ) return@filter false
                 info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
             }
+            val preferredHwEncoders = hwEncoders.filterNot { info ->
+                val lower = info.name.lowercase(Locale.US)
+                val isAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias
+                isAlias || lower.endsWith(".cq") || lower.contains("low_latency")
+            }
             val fallbackEncoder = if (hwEncoders.isEmpty()) {
                 codecList.codecInfos.firstOrNull { info ->
                     info.isEncoder && info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
                 }
             } else null
-            val primaryEncoder = hwEncoders.firstOrNull() ?: fallbackEncoder
+            val primaryEncoder = preferredHwEncoders.firstOrNull() ?: hwEncoders.firstOrNull() ?: fallbackEncoder
 
             if (primaryEncoder == null) {
                 return@runCatching HardwareVideoEncoderCaps(null, 100_000, 32_000_000, false, false, false, false, null)
@@ -1587,6 +1674,23 @@ object Media3TurboEngine {
                     it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh &&
                         it.level >= MediaCodecInfo.CodecProfileLevel.AVCLevel52
                 } == true)
+            val highestAvcHighLevel = if (mimeType == MimeTypes.VIDEO_H264) {
+                caps?.profileLevels.orEmpty()
+                    .filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }
+                    .maxOfOrNull { it.level } ?: -1
+            } else -1
+            val highestHevcMainLevel = if (mimeType == MimeTypes.VIDEO_H265) {
+                caps?.profileLevels.orEmpty()
+                    .filter { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain }
+                    .maxOfOrNull { it.level } ?: -1
+            } else -1
+            val isMediaTek = isMediaTekHardware(
+                hardware = Build.HARDWARE.orEmpty(),
+                board = Build.BOARD.orEmpty(),
+                manufacturer = Build.MANUFACTURER.orEmpty(),
+                socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else "",
+                codecName = primaryEncoder.name
+            )
 
             HardwareVideoEncoderCaps(
                 codecName = primaryEncoder.name,
@@ -1600,7 +1704,10 @@ object Media3TurboEngine {
                 hdrCodecName = hdrCodecName ?: primaryEncoder.name,
                 supportsHdrEditing = supportsHdrEdit,
                 supportsAbgr2101010 = supportsAbgr10,
-                highestHevc10Level = highestHevc10Level
+                highestHevc10Level = highestHevc10Level,
+                isMediaTekEncoder = isMediaTek,
+                highestAvcHighLevel = highestAvcHighLevel,
+                highestHevcMainLevel = highestHevcMainLevel
             )
         }.getOrElse {
             HardwareVideoEncoderCaps(null, 100_000, 32_000_000, false, false, false, false, null)
@@ -1716,33 +1823,75 @@ object Media3TurboEngine {
     }
 
     /**
-     * Delegates video encoding to Media3's DefaultEncoderFactory while injecting the exact
-     * user-selected audio bitrate (clamped only to device AAC encoder hardware/platform ceilings).
+     * Wraps Media3's [DefaultEncoderFactory] so:
+     * 1. `format.frameRate` ALWAYS matches the true post-`FrameDropEffect` output FPS (preventing
+     *    hardware CBR/VBR rate controllers from halving bits-per-frame on 60/120 -> 30 FPS or VFR clips).
+     * 2. `format.averageBitrate` matches the planned video bitrate.
+     * 3. Audio encoding strictly honors the user-selected AAC bitrate clamped to device ceilings.
+     * 4. Any CBR init failure falls back in-place to VBR (and optionally [CleanHardwareEncoderFactory])
+     *    inside Tier 1 without dropping Media3's scaling or AVC High Profile quality.
      */
-    private class AudioBitrateWrapperEncoderFactory(
-        private val delegate: Codec.EncoderFactory,
+    private class TurboEncoderFactory(
+        private val primaryDelegate: Codec.EncoderFactory,
+        private val vbrFallbackDelegate: Codec.EncoderFactory?,
+        private val cleanFallbackDelegate: Codec.EncoderFactory?,
+        private val targetFrameRate: Float,
+        private val targetVideoBitrateBps: Int,
+        private val vbrFallbackBitrateBps: Int,
         private val targetAudioBitrateBps: Int?,
         private val aacCaps: HardwareAudioEncoderCaps
     ) : Codec.EncoderFactory {
+
+        private fun prepareVideoFormat(format: Format, bitrateBps: Int): Format {
+            val builder = format.buildUpon()
+            if (targetFrameRate > 1f) {
+                builder.setFrameRate(targetFrameRate)
+            }
+            if (bitrateBps > 0) {
+                builder.setAverageBitrate(bitrateBps)
+            }
+            return builder.build()
+        }
+
         override fun createForAudioEncoding(format: Format, logSessionId: LogSessionId?): Codec {
             val adjusted = applySafeAudioFormat(format, targetAudioBitrateBps, aacCaps)
-            return delegate.createForAudioEncoding(adjusted, logSessionId)
+            return primaryDelegate.createForAudioEncoding(adjusted, logSessionId)
         }
 
         override fun createForVideoEncoding(format: Format, logSessionId: LogSessionId?): Codec {
-            return delegate.createForVideoEncoding(format, logSessionId)
+            val primaryFormat = prepareVideoFormat(format, targetVideoBitrateBps)
+            return try {
+                primaryDelegate.createForVideoEncoding(primaryFormat, logSessionId)
+            } catch (primaryErr: Exception) {
+                if (vbrFallbackDelegate != null) {
+                    val vbrFormat = prepareVideoFormat(format, vbrFallbackBitrateBps)
+                    try {
+                        return vbrFallbackDelegate.createForVideoEncoding(vbrFormat, logSessionId)
+                    } catch (vbrErr: Exception) {
+                        if (cleanFallbackDelegate != null) {
+                            return cleanFallbackDelegate.createForVideoEncoding(vbrFormat, logSessionId)
+                        }
+                        throw vbrErr
+                    }
+                }
+                if (cleanFallbackDelegate != null) {
+                    return cleanFallbackDelegate.createForVideoEncoding(primaryFormat, logSessionId)
+                }
+                throw primaryErr
+            }
         }
 
-        override fun audioNeedsEncoding(): Boolean = delegate.audioNeedsEncoding()
+        override fun audioNeedsEncoding(): Boolean = primaryDelegate.audioNeedsEncoding()
 
-        override fun videoNeedsEncoding(): Boolean = delegate.videoNeedsEncoding()
+        override fun videoNeedsEncoding(): Boolean = primaryDelegate.videoNeedsEncoding()
     }
 
     /**
-     * Minimal, OEM-safe hardware MediaCodec encoder factory for 8-bit >1080p streams that omits
-     * `operating-rate`, `priority`, `profile`, and `level` overrides so strict Qualcomm/Exynos/MTK
-     * C2 drivers accept lossless-cut and 4K60 streams. Always delegates 10-bit/HDR streams directly
-     * to [delegate] so 10-bit color formats and Main10 profiles are never stripped.
+     * OEM-safe hardware MediaCodec encoder factory used as an in-place / Tier 3 fallback when
+     * strict Qualcomm/Exynos/MTK C2 drivers reject Media3's `operating-rate` or extra keys.
+     * Explicitly requests `AVCProfileHigh` (CABAC + 8x8 DCT) for H.264, `HEVCProfileMain` for
+     * 8-bit HEVC, exact post-effect `KEY_FRAME_RATE`, and non-realtime `KEY_PRIORITY = 1`
+     * (falling back to profile-less only if `MediaCodec.configure()` rejects the profile).
      */
     private class CleanHardwareEncoderFactory(
         private val context: Context,
@@ -1752,9 +1901,12 @@ object Media3TurboEngine {
         private val aacCaps: HardwareAudioEncoderCaps,
         private val targetVideoMime: String,
         private val targetVideoBitrateBps: Int,
+        private val vbrFallbackBitrateBps: Int,
         private val targetAudioBitrateBps: Int?,
+        private val targetFrameRate: Float,
         private val useCbrIfSupported: Boolean,
-        private val maxSupportedFpsForSize: Double?,
+        private val highestAvcHighLevel: Int = -1,
+        private val highestHevcMainLevel: Int = -1,
         private val wants10BitHevc: Boolean = false
     ) : Codec.EncoderFactory {
 
@@ -1792,12 +1944,13 @@ object Media3TurboEngine {
                 makeEven(format.height.coerceAtLeast(16))
             }
 
-            val rawFps = if (format.frameRate > 1f) format.frameRate.toDouble() else 30.0
-            val safeFps = if (maxSupportedFpsForSize != null && maxSupportedFpsForSize >= 15.0) {
-                minOf(rawFps, maxSupportedFpsForSize).roundToInt().coerceIn(15, 120)
-            } else {
-                rawFps.roundToInt().coerceIn(15, 60)
+            // Always prefer explicit post-FrameDropEffect targetFrameRate over stale input format.frameRate.
+            val rawFps = when {
+                targetFrameRate > 1f -> targetFrameRate.toDouble()
+                format.frameRate > 1f -> format.frameRate.toDouble()
+                else -> 30.0
             }
+            val safeFps = rawFps.roundToInt().coerceIn(15, 120)
 
             val configFormat = format.buildUpon()
                 .setSampleMimeType(mime)
@@ -1814,31 +1967,60 @@ object Media3TurboEngine {
                 return delegate.createForVideoEncoding(configFormat, logSessionId)
             }
 
-            val mediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, targetVideoBitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                if (useCbrIfSupported) {
-                    setInteger(
-                        MediaFormat.KEY_BITRATE_MODE,
-                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                    )
+            val preferredProfileLevel = resolvePreferredSdrProfileLevel(
+                videoMime = mime,
+                highestAvcHighLevel = highestAvcHighLevel,
+                highestHevcMainLevel = highestHevcMainLevel
+            )
+
+            fun buildMediaFormat(withCbr: Boolean, profileLevel: Pair<Int, Int>?): MediaFormat {
+                val bps = if (withCbr) targetVideoBitrateBps else vbrFallbackBitrateBps
+                return MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setInteger(MediaFormat.KEY_PRIORITY, CODEC_PRIORITY_NON_REALTIME)
+                    if (profileLevel != null) {
+                        setInteger(MediaFormat.KEY_PROFILE, profileLevel.first)
+                        setInteger(MediaFormat.KEY_LEVEL, profileLevel.second)
+                    }
+                    if (withCbr) {
+                        setInteger(
+                            MediaFormat.KEY_BITRATE_MODE,
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                        )
+                    }
                 }
             }
 
-            return runCatching {
-                DefaultCodec(
-                    context,
-                    configFormat,
-                    mediaFormat,
-                    codecName,
-                    /* isDecoder= */ false,
-                    /* outputSurface= */ null
-                )
-            }.getOrElse {
-                delegate.createForVideoEncoding(configFormat, logSessionId)
+            val attempts = buildList<Pair<Boolean, Pair<Int, Int>?>> {
+                if (useCbrIfSupported) {
+                    if (preferredProfileLevel != null) add(true to preferredProfileLevel)
+                    add(true to null)
+                }
+                if (preferredProfileLevel != null) add(false to preferredProfileLevel)
+                add(false to null)
             }
+            for ((withCbr, profileLevel) in attempts) {
+                val attemptFormat = if (withCbr) {
+                    configFormat
+                } else {
+                    configFormat.buildUpon().setAverageBitrate(vbrFallbackBitrateBps).build()
+                }
+                val created = runCatching {
+                    DefaultCodec(
+                        context,
+                        attemptFormat,
+                        buildMediaFormat(withCbr, profileLevel),
+                        codecName,
+                        /* isDecoder= */ false,
+                        /* outputSurface= */ null
+                    )
+                }.getOrNull()
+                if (created != null) return created
+            }
+            return delegate.createForVideoEncoding(configFormat, logSessionId)
         }
 
         override fun audioNeedsEncoding(): Boolean = delegate.audioNeedsEncoding()

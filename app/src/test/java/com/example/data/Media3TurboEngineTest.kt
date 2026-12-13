@@ -489,5 +489,111 @@ class Media3TurboEngineTest {
             assertTrue("Expected 980k in '$flacBanner'", flacBanner.contains("980k"))
         }
     }
+
+    @Test
+    fun effectiveEncoderFrameRateMatchesPostDropFpsAndPreservesSub30Sources() {
+        assertEquals(30f, Media3TurboEngine.resolveEffectiveEncoderFrameRate(60.0, dropTo30Fps = true), 0.01f)
+        assertEquals(30f, Media3TurboEngine.resolveEffectiveEncoderFrameRate(120.0, dropTo30Fps = true), 0.01f)
+        assertEquals(24f, Media3TurboEngine.resolveEffectiveEncoderFrameRate(24.0, dropTo30Fps = true), 0.01f)
+        assertEquals(59.94f, Media3TurboEngine.resolveEffectiveEncoderFrameRate(59.94, dropTo30Fps = false), 0.01f)
+        assertEquals(29.8f, Media3TurboEngine.resolveEffectiveEncoderFrameRate(29.8, dropTo30Fps = false), 0.01f)
+        assertEquals(30f, Media3TurboEngine.resolveEffectiveEncoderFrameRate(null, dropTo30Fps = false), 0.01f)
+    }
+
+    @Test
+    fun mediaTekHardwareDetectionSwitchesToVbrWhileQualcommKeepsCbr() {
+        assertTrue(Media3TurboEngine.isMediaTekHardware("mt6893", "", "Xiaomi", "", "c2.mtk.avc.encoder"))
+        assertTrue(Media3TurboEngine.isMediaTekHardware("qcom", "", "OPPO", "Dimensity 9300", "c2.android.avc.encoder"))
+        assertTrue(Media3TurboEngine.isMediaTekHardware("generic", "mt6789", "Vivo", "", null))
+        assertFalse(Media3TurboEngine.isMediaTekHardware("qcom", "kalama", "HONOR", "SM7550", "c2.qti.avc.encoder"))
+        assertFalse(Media3TurboEngine.isMediaTekHardware("exynos2400", "s5e9945", "samsung", "S5E9945", "c2.exynos.hevc.encoder"))
+
+        val probe = SourceTrackProbe(
+            displayDims = 1920 to 1080,
+            durationSec = 60.0,
+            sourceTotalBitrateBps = 12_000_000,
+            sourceAudioBitrateBps = 128_000,
+            sourceAudioMime = "audio/mp4a-latm",
+            sourceAudioChannels = 2,
+            sourceAudioSampleRate = 48_000,
+            sourceVideoFps = 30.0
+        )
+        val mtkPlan = Media3TurboEngine.computeTurboBitratePlan(
+            media = sampleMedia(durationSec = 60.0, fps = 30.0),
+            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "128"),
+            probe = probe,
+            hwCaps = defaultVideoCaps(supportsCbr = true).copy(
+                codecName = "c2.mtk.avc.encoder",
+                isMediaTekEncoder = true
+            ),
+            aacCaps = defaultAudioCaps()
+        )
+        assertFalse("MediaTek hardware encoders must use VBR instead of CBR", mtkPlan.useCbr)
+        val mtkProjected = ((mtkPlan.videoBitrateBps + mtkPlan.audioBitrateBps).toDouble() / 8.0) * 60.0
+        assertTrue("Expected MediaTek VBR projected bytes ($mtkProjected) strictly under 20 MB", mtkProjected < 20_000_000.0)
+    }
+
+    @Test
+    fun preferredSdrProfileLevelSelectsAvcHighAndHevcMain() {
+        val avcProfile = Media3TurboEngine.resolvePreferredSdrProfileLevel(
+            videoMime = "video/avc",
+            highestAvcHighLevel = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel52,
+            highestHevcMainLevel = -1
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to
+                android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel52,
+            avcProfile
+        )
+
+        val hevcProfile = Media3TurboEngine.resolvePreferredSdrProfileLevel(
+            videoMime = "video/hevc",
+            highestAvcHighLevel = -1,
+            highestHevcMainLevel = android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain to
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51,
+            hevcProfile
+        )
+
+        assertEquals(
+            null,
+            Media3TurboEngine.resolvePreferredSdrProfileLevel("video/avc", -1, -1)
+        )
+    }
+
+    @Test
+    fun targetSizeBitratePlanMaximizesUsableBudgetWhileStayingStrictlyBelowDecimalMb() {
+        val probe60s = SourceTrackProbe(
+            displayDims = 1920 to 1080,
+            durationSec = 60.0,
+            sourceTotalBitrateBps = 16_000_000,
+            sourceAudioBitrateBps = 128_000,
+            sourceAudioMime = "audio/mp4a-latm",
+            sourceAudioChannels = 2,
+            sourceAudioSampleRate = 48_000,
+            sourceVideoFps = 30.0
+        )
+        val plan60s = Media3TurboEngine.computeTurboBitratePlan(
+            media = sampleMedia(durationSec = 60.0, fps = 30.0),
+            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "128"),
+            probe = probe60s,
+            hwCaps = defaultVideoCaps(supportsCbr = true),
+            aacCaps = defaultAudioCaps()
+        )
+        assertTrue(
+            "Expected healthy CBR bitrate >= 2.35 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
+            plan60s.videoBitrateBps >= 2_350_000
+        )
+        val projected60s = ((plan60s.videoBitrateBps + plan60s.audioBitrateBps).toDouble() / 8.0) * 60.0
+        assertTrue("Expected projected bytes ($projected60s) strictly below 20,000,000", projected60s < 20_000_000.0)
+
+        val vbrFallback = Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s)
+        assertTrue(
+            "Expected gentle VBR fallback (~95% of CBR, got $vbrFallback vs ${plan60s.videoBitrateBps})",
+            vbrFallback in ((plan60s.videoBitrateBps * 0.94).toInt())..((plan60s.videoBitrateBps * 0.96).toInt())
+        )
+    }
 }
 
