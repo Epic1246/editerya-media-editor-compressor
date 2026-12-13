@@ -1606,7 +1606,7 @@ class FfmpegMathTest {
         assertTrue(aacArgs.contains("-af") && aacArgs.contains("aresample=async=1:first_pts=0"))
         assertTrue(aacArgs.contains("-avoid_negative_ts") && aacArgs.contains("make_zero"))
 
-        // 4) Explicit HDR10 -> 8-bit SDR with tonemap enabled: downscales first, then zscale+tonemap -> BT.709!
+        // 4) Explicit HDR10 -> 8-bit SDR with tonemap enabled: downscales first, then zscale+mobius+d=ordered -> BT.709!
         val trimHdrTo8Bit = trimAacNoSubs.copy(bitDepth = BitDepthOption.BIT_8)
         val hdrToSdrArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
@@ -1620,9 +1620,15 @@ class FfmpegMathTest {
         assertTrue(vfIdx >= 0)
         val vfStr = hdrToSdrArgs[vfIdx + 1]
         assertTrue("Scale must run before HDR->SDR tonemap for speed", vfStr.startsWith("scale=1280:-2,zscale="))
-        assertTrue(vfStr.contains("tonemap=tonemap=hable:desat=0"))
-        assertTrue(vfStr.endsWith("zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"))
+        assertTrue(
+            "Primaries must convert to bt709 before vibrant Mobius tonemap",
+            vfStr.contains("format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,")
+        )
+        assertTrue(vfStr.endsWith("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered,format=yuv420p"))
         assertTrue(hdrToSdrArgs.contains("-color_primaries") && hdrToSdrArgs.contains("bt709"))
+        assertTrue(hdrToSdrArgs.contains("-color_trc") && hdrToSdrArgs.contains("bt709"))
+        assertTrue(hdrToSdrArgs.contains("-colorspace") && hdrToSdrArgs.contains("bt709"))
+        assertTrue(hdrToSdrArgs.contains("-color_range") && hdrToSdrArgs.contains("tv"))
         assertTrue(hdrToSdrArgs.contains("-profile:v") && hdrToSdrArgs.contains("main"))
 
         // 5) Existing MP4 mov_text subtitles copy losslessly instead of re-encoding mov_text
@@ -1642,5 +1648,109 @@ class FfmpegMathTest {
         ).single().args
         val csIdx = mp4CopySubArgs.indexOf("-c:s")
         assertTrue(csIdx >= 0 && mp4CopySubArgs[csIdx + 1] == "copy")
+    }
+
+    @Test
+    fun tenBitToEightBitColorAccuracyHandlesHdrMissingTransferWideGamutAndSdr() {
+        val discordH264 = ModeConfigState(
+            mode = ProcessingMode.DISCORD_20MB,
+            codec = VideoCodecOption.H264,
+            bitDepth = BitDepthOption.BIT_8,
+            resolution = ResolutionOption.ORIGINAL,
+            fps = FpsOption.ORIGINAL,
+            preset = PresetOption.MEDIUM,
+            audioBitrateInput = "128"
+        )
+
+        // 1) 10-bit HDR MKV missing color_transfer (only bt2020 + Mastering Display SEI) -> automatically triggers Mobius HDR->SDR!
+        val hdrMissingTrc = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "movie_4k_10bit.mkv",
+            baseName = "movie_4k_10bit",
+            extension = "mkv",
+            sizeBytes = 5_000_000_000L,
+            durationSec = 60.0,
+            videoCodec = "hevc",
+            width = 3840,
+            height = 1600,
+            pixFmt = "yuv420p10le",
+            audioCodec = "eac3",
+            colorSpace = "bt2020nc",
+            colorPrimaries = "bt2020",
+            colorTransfer = null,
+            hdrMasterDisplay = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)"
+        )
+        assertTrue(hdrMissingTrc.isHdrVideo)
+        assertTrue(hdrMissingTrc.needsHdrToSdrTonemap)
+        val hdrSteps = FfmpegMath.buildFfmpegSteps(
+            media = hdrMissingTrc,
+            config = discordH264,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true
+        )
+        assertEquals(2, hdrSteps.size)
+        for (step in hdrSteps) {
+            val vf = step.args[step.args.indexOf("-vf") + 1]
+            assertTrue("Expected inferred smpte2084 input transfer in '$vf'", vf.contains("tin=smpte2084"))
+            assertTrue("Expected vibrant Mobius curve in '$vf'", vf.contains("zscale=p=bt709,tonemap=tonemap=mobius:desat=0"))
+            assertTrue("Expected ordered Bayer dithering in '$vf'", vf.contains("d=ordered"))
+            assertTrue(step.args.contains("-filter_threads") && step.args.contains("0"))
+            assertTrue(step.args.contains("-color_primaries") && step.args.contains("-color_trc"))
+            assertTrue(step.args.contains("-colorspace") && step.args.contains("-color_range"))
+        }
+
+        // 2) 10-bit Wide-Gamut SDR (bt2020 + explicit bt709 transfer) -> gamut-only mapping, NO HDR tonemap compression!
+        val wideGamutSdr = hdrMissingTrc.copy(
+            colorTransfer = "bt709",
+            hdrMasterDisplay = null,
+            hdrMaxCll = null
+        )
+        assertFalse(wideGamutSdr.needsHdrToSdrTonemap)
+        assertTrue(wideGamutSdr.isWideGamutSdr)
+        val wideVf = FfmpegMath.buildFfmpegSteps(
+            media = wideGamutSdr,
+            config = discordH264,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true
+        )[1].args.let { it[it.indexOf("-vf") + 1] }
+        assertTrue(wideVf.contains("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered,format=yuv420p"))
+        assertFalse("Wide-gamut SDR must not run HDR tonemap compression", wideVf.contains("tonemap="))
+
+        // 3) 10-bit Standard SDR (partial tags: only colorspace=bt709) -> ultra-fast zscale=d=ordered + complete BT.709 VUI!
+        val tenBitSdr = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "125829.mkv",
+            baseName = "125829",
+            extension = "mkv",
+            sizeBytes = 2_000_000_000L,
+            durationSec = 60.0,
+            videoCodec = "hevc",
+            width = 3840,
+            height = 1600,
+            pixFmt = "yuv420p10le",
+            audioCodec = "aac",
+            colorSpace = "bt709",
+            colorRange = "tv"
+        )
+        assertFalse(tenBitSdr.isHdrVideo)
+        assertFalse(tenBitSdr.needsHdrToSdrTonemap)
+        val sdrPass2 = FfmpegMath.buildFfmpegSteps(
+            media = tenBitSdr,
+            config = discordH264,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true
+        )[1].args
+        val sdrVf = sdrPass2[sdrPass2.indexOf("-vf") + 1]
+        assertEquals("zscale=d=ordered,format=yuv420p", sdrVf)
+        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_primaries") + 1])
+        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_trc") + 1])
+        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-colorspace") + 1])
+        assertEquals("tv", sdrPass2[sdrPass2.indexOf("-color_range") + 1])
     }
 }

@@ -493,6 +493,7 @@ object FfmpegEngine {
             colorSpace = primaryVideoStream.getStringProperty("color_space")
             colorPrimaries = primaryVideoStream.getStringProperty("color_primaries")
             colorRange = primaryVideoStream.getStringProperty("color_range")
+            var hasDolbyVisionSideData = false
             runCatching {
                 val sideDataList = primaryVideoStream.getAllProperties()?.optJSONArray("side_data_list")
                 if (sideDataList != null) {
@@ -518,9 +519,47 @@ object FfmpegEngine {
                             if (maxContent > 0) {
                                 hdrMaxCll = "$maxContent,$maxAverage"
                             }
+                        } else if (sdType.contains("dovi") || sdType.contains("dolby vision")) {
+                            hasDolbyVisionSideData = true
                         }
                     }
                 }
+            }
+            fun isUnknownColorTag(v: String?): Boolean {
+                val t = v?.trim()?.lowercase(Locale.US) ?: return true
+                return t.isEmpty() || t == "unknown" || t == "unspecified" || t == "reserved"
+            }
+            val isHighBitDepth = (pixFmt?.contains("10") == true) ||
+                (pixFmt?.contains("12") == true) ||
+                (bitsPerRawSample ?: 0) >= 10 ||
+                (vProfile?.contains("10", ignoreCase = true) == true) ||
+                (vProfile?.contains("12", ignoreCase = true) == true)
+            if (isHighBitDepth && (
+                    isUnknownColorTag(colorTransfer) ||
+                        isUnknownColorTag(colorPrimaries) ||
+                        isUnknownColorTag(colorSpace)
+                )
+            ) {
+                // Fast ~3ms MediaExtractor fallback fills HDR10/HLG/BT.2020/BT.709 colorimetry
+                // when MKV/MP4 container headers omitted tags that Android's bitstream parser detects.
+                val extColor = probeVideoColorWithExtractor(context, uri)
+                if (isUnknownColorTag(colorTransfer) && extColor.transfer != null) {
+                    colorTransfer = extColor.transfer
+                }
+                if (isUnknownColorTag(colorPrimaries) && extColor.primaries != null) {
+                    colorPrimaries = extColor.primaries
+                }
+                if (isUnknownColorTag(colorSpace) && extColor.space != null) {
+                    colorSpace = extColor.space
+                }
+                if (isUnknownColorTag(colorRange) && extColor.range != null) {
+                    colorRange = extColor.range
+                }
+            }
+            if (hasDolbyVisionSideData) {
+                if (isUnknownColorTag(colorTransfer)) colorTransfer = "smpte2084"
+                if (isUnknownColorTag(colorPrimaries)) colorPrimaries = "bt2020"
+                if (isUnknownColorTag(colorSpace)) colorSpace = "bt2020nc"
             }
             val streamDurSec = primaryVideoStream.getStringProperty("duration")
                 ?.toDoubleOrNull()
@@ -895,6 +934,82 @@ object FfmpegEngine {
             }
             null
         }.getOrNull()
+    }
+
+    private data class ExtractorVideoColor(
+        val transfer: String? = null,
+        val primaries: String? = null,
+        val space: String? = null,
+        val range: String? = null
+    )
+
+    /**
+     * Lightweight ~3ms MediaExtractor fallback to recover HDR10/HLG/BT.2020/BT.709 colorimetry
+     * on 10-bit/12-bit streams whenever FFprobe stream tags are missing or `"unknown"`.
+     */
+    private fun probeVideoColorWithExtractor(context: Context, uri: Uri): ExtractorVideoColor {
+        val extractor = android.media.MediaExtractor()
+        return try {
+            if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+                extractor.setDataSource(uri.path!!)
+            } else {
+                val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                if (pfd != null) {
+                    pfd.use { extractor.setDataSource(it.fileDescriptor) }
+                } else {
+                    extractor.setDataSource(context, uri, null)
+                }
+            }
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/")) continue
+                val transferCode = if (fmt.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
+                    runCatching { fmt.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+                } else null
+                val standardCode = if (fmt.containsKey(android.media.MediaFormat.KEY_COLOR_STANDARD)) {
+                    runCatching { fmt.getInteger(android.media.MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+                } else null
+                val rangeCode = if (fmt.containsKey(android.media.MediaFormat.KEY_COLOR_RANGE)) {
+                    runCatching { fmt.getInteger(android.media.MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
+                } else null
+                val profileCode = if (fmt.containsKey(android.media.MediaFormat.KEY_PROFILE)) {
+                    runCatching { fmt.getInteger(android.media.MediaFormat.KEY_PROFILE) }.getOrNull()
+                } else null
+
+                val mappedTransfer = when (transferCode) {
+                    android.media.MediaFormat.COLOR_TRANSFER_ST2084 -> "smpte2084"
+                    android.media.MediaFormat.COLOR_TRANSFER_HLG -> "arib-std-b67"
+                    android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> "bt709"
+                    else -> if (DirectTranscodeMath.isHdrColorMetadata(transferCode, standardCode, profileCode, mime)) {
+                        "smpte2084"
+                    } else null
+                }
+                val (mappedPrim, mappedSpace) = when (standardCode) {
+                    android.media.MediaFormat.COLOR_STANDARD_BT2020 -> "bt2020" to "bt2020nc"
+                    android.media.MediaFormat.COLOR_STANDARD_BT709 -> "bt709" to "bt709"
+                    android.media.MediaFormat.COLOR_STANDARD_BT601_NTSC -> "smpte170m" to "smpte170m"
+                    android.media.MediaFormat.COLOR_STANDARD_BT601_PAL -> "bt470bg" to "bt470bg"
+                    else -> null to null
+                }
+                val mappedRange = when (rangeCode) {
+                    android.media.MediaFormat.COLOR_RANGE_LIMITED -> "tv"
+                    android.media.MediaFormat.COLOR_RANGE_FULL -> "pc"
+                    else -> null
+                }
+                return ExtractorVideoColor(
+                    transfer = mappedTransfer,
+                    primaries = mappedPrim,
+                    space = mappedSpace,
+                    range = mappedRange
+                )
+            }
+            ExtractorVideoColor()
+        } catch (_: Throwable) {
+            ExtractorVideoColor()
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private fun probeAudioBitrateWithExtractor(

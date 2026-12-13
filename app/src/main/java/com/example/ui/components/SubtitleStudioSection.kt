@@ -139,8 +139,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.DeviceCodecInventory
 import com.example.data.FfmpegPreviewClipEngine
 import com.example.data.FfmpegPreviewMath
+import com.example.data.PreviewPlaybackMode
 import com.example.data.PreviewQuality
 import com.example.data.VideoFrameScrubber
+import com.example.data.createAudioReplacedPreviewMediaSource
 import com.example.data.createLowLatencyPreviewPlayer
 import com.example.domain.EncoderCapabilities
 import com.example.domain.FfmpegMath
@@ -370,8 +372,17 @@ fun SubtitleStudioSection(
         !media.hasVideo || media.extension.lowercase() in Media3CompatibilityAdvisor.UNSUPPORTED_CONTAINERS
     }
     var compatChecked by remember(media.uri) { mutableStateOf(containerUnsupported) }
-    // When true, Media3 cannot decode this container/codec directly -> automatically plays via built-in FFmpeg with audio!
-    var useFfmpegPlayback by remember(media.uri) { mutableStateOf(containerUnsupported) }
+    // 3-tier silent playback strategy:
+    // - DIRECT_MEDIA3: native hardware Media3 video + audio
+    // - AUDIO_ONLY_FFMPEG: hardware Media3 video + fast background FFmpeg AAC audio chunks (~50ms)
+    // - FULL_FFMPEG: full FFmpeg video+audio chunks when video/container itself is incompatible
+    var playbackMode by remember(media.uri) {
+        mutableStateOf(
+            if (containerUnsupported) PreviewPlaybackMode.FULL_FFMPEG
+            else PreviewPlaybackMode.DIRECT_MEDIA3
+        )
+    }
+    val isChunkedPlaybackMode = playbackMode != PreviewPlaybackMode.DIRECT_MEDIA3
     var isLiveExoRequested by remember(media.uri) { mutableStateOf(false) }
     var pendingAutoPlay by remember(media.uri) { mutableStateOf(false) }
     var isFfmpegPlaybackActive by remember(media.uri) { mutableStateOf(false) }
@@ -383,24 +394,27 @@ fun SubtitleStudioSection(
 
     LaunchedEffect(media.uri, media.videoCodec, media.audioCodec, media.extension, isActiveStage) {
         if (!isActiveStage || compatChecked) return@LaunchedEffect
-        val codecUnsupported = try {
+        val resolvedMode = try {
             withContext(Dispatchers.Default) {
                 val compat = Media3CompatibilityAdvisor.diagnose(
                     media = media,
                     config = config,
                     device = DeviceCodecInventory.queryCurrentDevice()
                 )
-                compat.issueKind == Media3IssueKind.VIDEO_INCOMPATIBLE ||
-                    compat.issueKind == Media3IssueKind.VIDEO_AND_AUDIO_INCOMPATIBLE ||
-                    compat.issueKind == Media3IssueKind.AUDIO_INCOMPATIBLE
+                FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                    hasVideo = media.hasVideo,
+                    hasAudio = media.hasAudio,
+                    extension = media.extension,
+                    report = compat
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            true
+            PreviewPlaybackMode.FULL_FFMPEG
         }
-        if (codecUnsupported) {
-            useFfmpegPlayback = true
+        if (resolvedMode != PreviewPlaybackMode.DIRECT_MEDIA3) {
+            playbackMode = resolvedMode
             isLiveExoRequested = false
             pendingAutoPlay = false
         }
@@ -429,8 +443,8 @@ fun SubtitleStudioSection(
     //   until onRenderedFirstFrame() fires so there is zero black flash.
     // - On Back or Start Encoding (isActiveStage == false): all engines close synchronously.
     val shouldRunExoPlayer = isActiveStage && media.hasVideo && (
-        (!useFfmpegPlayback && isLiveExoRequested) ||
-            (useFfmpegPlayback && isFfmpegPlaybackActive)
+        (!isChunkedPlaybackMode && isLiveExoRequested) ||
+            (isChunkedPlaybackMode && isFfmpegPlaybackActive)
         )
     val shouldRunScrubber = isActiveStage && media.hasVideo && !shouldRunExoPlayer
 
@@ -438,8 +452,8 @@ fun SubtitleStudioSection(
     var previewBitmap by remember(media.uri) { mutableStateOf<Bitmap?>(null) }
     var ffmpegPreviewEngine by remember(media.uri) { mutableStateOf<FfmpegPreviewClipEngine?>(null) }
 
-    DisposableEffect(media.uri, isActiveStage, useFfmpegPlayback) {
-        if (!isActiveStage || !media.hasVideo || !useFfmpegPlayback) {
+    DisposableEffect(media.uri, isActiveStage, isChunkedPlaybackMode) {
+        if (!isActiveStage || !media.hasVideo || !isChunkedPlaybackMode) {
             ffmpegPreviewEngine = null
             onDispose {}
         } else {
@@ -476,7 +490,7 @@ fun SubtitleStudioSection(
 
     val latestTimeSec = rememberUpdatedState(currentTimeSec)
     val latestIsScrubbing = rememberUpdatedState(isScrubbing)
-    val latestUseFfmpegPlayback = rememberUpdatedState(useFfmpegPlayback)
+    val latestPlaybackMode = rememberUpdatedState(playbackMode)
 
     // Pre-warm timeline keyframes gently in background (always rethrows CancellationException)
     LaunchedEffect(previewScrubber) {
@@ -555,11 +569,11 @@ fun SubtitleStudioSection(
         }
     }
 
-    // Low-latency Media3 ExoPlayer lifecycle (serves both direct playback & automatic FFmpeg chunk playback)
+    // Low-latency Media3 ExoPlayer lifecycle (serves direct playback, audio-only FFmpeg, & full FFmpeg chunks)
     var exoPlayer by remember(media.uri) { mutableStateOf<ExoPlayer?>(null) }
     var lastExoSeekWallMs by remember(media.uri) { mutableLongStateOf(0L) }
 
-    DisposableEffect(media.uri, shouldRunExoPlayer, useFfmpegPlayback) {
+    DisposableEffect(media.uri, shouldRunExoPlayer, playbackMode) {
         if (!shouldRunExoPlayer) {
             exoPlayer = null
             exoFirstFrameRendered = false
@@ -572,11 +586,12 @@ fun SubtitleStudioSection(
             }
             onDispose {}
         } else {
-            val autoPlayDirectNow = pendingAutoPlay && !useFfmpegPlayback
+            val isDirectMode = playbackMode == PreviewPlaybackMode.DIRECT_MEDIA3
+            val autoPlayDirectNow = pendingAutoPlay && isDirectMode
             pendingAutoPlay = false
             val player = runCatching {
                 createLowLatencyPreviewPlayer(appContext).apply {
-                    if (!useFfmpegPlayback) {
+                    if (isDirectMode) {
                         setMediaItem(MediaItem.fromUri(media.uri))
                         val startPosMs = if (currentTimeSec.isFinite() && currentTimeSec > 0.05) {
                             (currentTimeSec * 1000.0).toLong().coerceAtLeast(0L)
@@ -606,12 +621,23 @@ fun SubtitleStudioSection(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        if (!latestUseFfmpegPlayback.value) {
-                            // MediaCodec / ExoPlayer failed on this video -> switch seamlessly to built-in
-                            // FFmpeg live audio+video playback without prompting the user!
+                        val mode = latestPlaybackMode.value
+                        if (mode != PreviewPlaybackMode.FULL_FFMPEG) {
+                            // Silently escalate in background with zero prompts:
+                            // - Audio-specific error in DIRECT_MEDIA3 -> fast AUDIO_ONLY_FFMPEG first
+                            // - Video/container error OR AUDIO_ONLY_FFMPEG failure -> FULL_FFMPEG
+                            val audioOnlyErr = mode == PreviewPlaybackMode.DIRECT_MEDIA3 &&
+                                media.hasAudio &&
+                                (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                                    Media3CompatibilityAdvisor.isAudioSpecificFailure(error.errorCodeName, error.message))
                             exoFirstFrameRendered = false
                             isLiveExoRequested = false
-                            useFfmpegPlayback = true
+                            playbackMode = if (audioOnlyErr) {
+                                PreviewPlaybackMode.AUDIO_ONLY_FFMPEG
+                            } else {
+                                PreviewPlaybackMode.FULL_FFMPEG
+                            }
                             ffmpegStreamOriginSec = latestTimeSec.value.coerceIn(0.0, totalDurationSec)
                             isFfmpegBuffering = true
                             isFfmpegPlaybackActive = true
@@ -631,7 +657,7 @@ fun SubtitleStudioSection(
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_ENDED && !isFfmpegBuffering) {
                             isPlaying = false
-                            if (latestUseFfmpegPlayback.value) {
+                            if (latestPlaybackMode.value != PreviewPlaybackMode.DIRECT_MEDIA3) {
                                 isFfmpegPlaybackActive = false
                             }
                         }
@@ -671,57 +697,132 @@ fun SubtitleStudioSection(
         }
     }
 
-    // Built-in FFmpeg sliding-chunk audio+video player whenever MediaCodec/ExoPlayer cannot decode the source directly
-    LaunchedEffect(useFfmpegPlayback, isFfmpegPlaybackActive, ffmpegStreamNonce, exoPlayer, ffmpegPreviewEngine) {
-        if (!useFfmpegPlayback || !isFfmpegPlaybackActive) return@LaunchedEffect
+    // Built-in FFmpeg sliding-chunk player:
+    // - AUDIO_ONLY_FFMPEG: converts ONLY audio to AAC (~50ms chunks) while original video decodes on hardware Media3
+    // - FULL_FFMPEG: converts both video+audio whenever video/container itself is incompatible
+    LaunchedEffect(playbackMode, isFfmpegPlaybackActive, ffmpegStreamNonce, exoPlayer, ffmpegPreviewEngine) {
+        if (playbackMode == PreviewPlaybackMode.DIRECT_MEDIA3 || !isFfmpegPlaybackActive) return@LaunchedEffect
         val player = exoPlayer ?: return@LaunchedEffect
         val engine = ffmpegPreviewEngine ?: return@LaunchedEffect
+        val isAudioOnlyMode = playbackMode == PreviewPlaybackMode.AUDIO_ONLY_FFMPEG
 
         val originSec = ffmpegStreamOriginSec.coerceIn(0.0, (totalDurationSec - 0.15).coerceAtLeast(0.0))
-        val firstDur = minOf(FfmpegPreviewMath.SUBTITLE_FIRST_CHUNK_SEC, (totalDurationSec - originSec).coerceAtLeast(0.2))
+        val remainingFromOrigin = (totalDurationSec - originSec).coerceAtLeast(0.2)
+        val firstDur = if (isAudioOnlyMode) {
+            if (remainingFromOrigin <= 20.0) remainingFromOrigin
+            else FfmpegPreviewMath.SUBTITLE_AUDIO_ONLY_FIRST_CHUNK_SEC
+        } else {
+            minOf(FfmpegPreviewMath.SUBTITLE_FIRST_CHUNK_SEC, remainingFromOrigin)
+        }
         isFfmpegBuffering = true
         exoFirstFrameRendered = false
 
         val firstFile = try {
-            engine.getOrRenderSegment(
-                startSec = originSec,
-                durationSec = firstDur,
-                isCompactSquarePreview = false,
-                cancelPreviousInFlight = true
-            )
+            if (isAudioOnlyMode) {
+                engine.getOrRenderAudioOnlySegment(
+                    startSec = originSec,
+                    durationSec = firstDur,
+                    cancelPreviousInFlight = true
+                )
+            } else {
+                engine.getOrRenderSegment(
+                    startSec = originSec,
+                    durationSec = firstDur,
+                    isCompactSquarePreview = false,
+                    cancelPreviousInFlight = true
+                )
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
             null
         }
 
-        if (firstFile == null || !isActive || !isFfmpegPlaybackActive) {
+        if (!isActive || !isFfmpegPlaybackActive) {
             isFfmpegBuffering = false
-            isFfmpegPlaybackActive = false
-            isPlaying = false
+            return@LaunchedEffect
+        }
+        if (firstFile == null) {
+            if (isAudioOnlyMode) {
+                // Silent escalation to full FFmpeg preview
+                playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                isFfmpegBuffering = true
+                ffmpegStreamNonce += 1
+            } else {
+                isFfmpegBuffering = false
+                isFfmpegPlaybackActive = false
+                isPlaying = false
+            }
             return@LaunchedEffect
         }
 
         val firstStartMs = (originSec * 1000.0).roundToLong().coerceAtLeast(0L)
-        val firstItem = MediaItem.Builder()
-            .setUri(Uri.fromFile(firstFile))
-            .setMediaId(firstStartMs.toString())
-            .build()
+        val firstEndMs = ((originSec + firstDur) * 1000.0).roundToLong().coerceAtLeast(firstStartMs + 150L)
         val started = runCatching {
-            player.setMediaItem(firstItem)
+            if (isAudioOnlyMode) {
+                val mergedFirst = createAudioReplacedPreviewMediaSource(
+                    context = appContext,
+                    videoUri = media.uri,
+                    startMs = firstStartMs,
+                    endMs = firstEndMs,
+                    audioChunkFile = firstFile,
+                    mediaId = firstStartMs.toString()
+                )
+                player.setMediaSource(mergedFirst)
+            } else {
+                val firstItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(firstFile))
+                    .setMediaId(firstStartMs.toString())
+                    .build()
+                player.setMediaItem(firstItem)
+            }
             player.prepare()
             player.play()
             true
         }.getOrDefault(false)
         isFfmpegBuffering = false
         if (!started) {
-            isFfmpegPlaybackActive = false
-            isPlaying = false
+            if (isAudioOnlyMode) {
+                playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                isFfmpegBuffering = true
+                ffmpegStreamNonce += 1
+            } else {
+                isFfmpegPlaybackActive = false
+                isPlaying = false
+            }
             return@LaunchedEffect
         }
 
-        // Continuously pre-render the next 10s chunk in the background (staying 1-2 chunks ahead)
-        // for seamless, gapless audio+video playback across long videos with minimal cache footprint.
+        // In AUDIO_ONLY_FFMPEG mode, guard against silent hardware video decoder stalls on exotic containers
+        if (isAudioOnlyMode) {
+            val launchWallMs = SystemClock.elapsedRealtime()
+            var startedOnce = false
+            while (isActive && isFfmpegPlaybackActive && playbackMode == PreviewPlaybackMode.AUDIO_ONLY_FFMPEG) {
+                val nowPlaying = runCatching { player.isPlaying }.getOrDefault(false)
+                if (nowPlaying || exoFirstFrameRendered) {
+                    startedOnce = true
+                    break
+                }
+                if (SystemClock.elapsedRealtime() - launchWallMs > 4_500L) {
+                    runCatching { player.pause() }
+                    playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                    ffmpegStreamOriginSec = latestTimeSec.value.coerceIn(0.0, totalDurationSec)
+                    isFfmpegBuffering = true
+                    ffmpegStreamNonce += 1
+                    return@LaunchedEffect
+                }
+                delay(50L)
+            }
+            if (!startedOnce) return@LaunchedEffect
+        }
+
+        // Continuously pre-render follow-up chunks in the background (staying 1-2 chunks ahead)
+        // for seamless, gapless playback across long videos with minimal cache footprint.
+        val followupSec = if (isAudioOnlyMode) {
+            FfmpegPreviewMath.SUBTITLE_AUDIO_ONLY_FOLLOWUP_CHUNK_SEC
+        } else {
+            FfmpegPreviewMath.SUBTITLE_FOLLOWUP_CHUNK_SEC
+        }
         var nextChunkStart = originSec + firstDur
         while (isActive && isFfmpegPlaybackActive && nextChunkStart < totalDurationSec - 0.12) {
             val remainingQueued = runCatching {
@@ -732,16 +833,24 @@ fun SubtitleStudioSection(
                 continue
             }
             val chunkDur = minOf(
-                FfmpegPreviewMath.SUBTITLE_FOLLOWUP_CHUNK_SEC,
+                followupSec,
                 (totalDurationSec - nextChunkStart).coerceAtLeast(0.2)
             )
             val nextFile = try {
-                engine.getOrRenderSegment(
-                    startSec = nextChunkStart,
-                    durationSec = chunkDur,
-                    isCompactSquarePreview = false,
-                    cancelPreviousInFlight = false
-                )
+                if (isAudioOnlyMode) {
+                    engine.getOrRenderAudioOnlySegment(
+                        startSec = nextChunkStart,
+                        durationSec = chunkDur,
+                        cancelPreviousInFlight = false
+                    )
+                } else {
+                    engine.getOrRenderSegment(
+                        startSec = nextChunkStart,
+                        durationSec = chunkDur,
+                        isCompactSquarePreview = false,
+                        cancelPreviousInFlight = false
+                    )
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -750,12 +859,25 @@ fun SubtitleStudioSection(
             if (nextFile == null || !isActive || !isFfmpegPlaybackActive) break
 
             val chunkStartMs = (nextChunkStart * 1000.0).roundToLong().coerceAtLeast(0L)
-            val nextItem = MediaItem.Builder()
-                .setUri(Uri.fromFile(nextFile))
-                .setMediaId(chunkStartMs.toString())
-                .build()
+            val chunkEndMs = ((nextChunkStart + chunkDur) * 1000.0).roundToLong().coerceAtLeast(chunkStartMs + 150L)
             val queued = runCatching {
-                player.addMediaItem(nextItem)
+                if (isAudioOnlyMode) {
+                    val mergedNext = createAudioReplacedPreviewMediaSource(
+                        context = appContext,
+                        videoUri = media.uri,
+                        startMs = chunkStartMs,
+                        endMs = chunkEndMs,
+                        audioChunkFile = nextFile,
+                        mediaId = chunkStartMs.toString()
+                    )
+                    player.addMediaSource(mergedNext)
+                } else {
+                    val nextItem = MediaItem.Builder()
+                        .setUri(Uri.fromFile(nextFile))
+                        .setMediaId(chunkStartMs.toString())
+                        .build()
+                    player.addMediaItem(nextItem)
+                }
                 true
             }.getOrDefault(false)
             if (!queued) break
@@ -779,7 +901,7 @@ fun SubtitleStudioSection(
                     ffmpegPreviewEngine?.cancelInFlight()
                     isPlaying = false
                     isFfmpegBuffering = false
-                    if (latestUseFfmpegPlayback.value) {
+                    if (latestPlaybackMode.value != PreviewPlaybackMode.DIRECT_MEDIA3) {
                         isFfmpegPlaybackActive = false
                     }
                 }
@@ -791,24 +913,25 @@ fun SubtitleStudioSection(
         }
     }
 
-    // 60-120Hz live position sync while ExoPlayer is genuinely playing (direct Media3 OR FFmpeg chunks)
-    LaunchedEffect(exoPlayer, isPlaying, isScrubbing, useFfmpegPlayback) {
+    // 60-120Hz live position sync while ExoPlayer is genuinely playing (direct, audio-only, OR full FFmpeg)
+    LaunchedEffect(exoPlayer, isPlaying, isScrubbing, playbackMode) {
         val player = exoPlayer ?: return@LaunchedEffect
+        val isChunked = playbackMode != PreviewPlaybackMode.DIRECT_MEDIA3
         while (isActive && isPlaying && !isScrubbing) {
             val actuallyPlaying = runCatching { player.isPlaying }.getOrDefault(false)
             if (!actuallyPlaying) break
             val posMs = runCatching { player.currentPosition.coerceAtLeast(0L) }.getOrNull()
             if (posMs == null) {
                 isPlaying = false
-                if (!useFfmpegPlayback) {
+                if (!isChunked) {
                     isLiveExoRequested = false
-                    useFfmpegPlayback = true
+                    playbackMode = PreviewPlaybackMode.FULL_FFMPEG
                 } else {
                     isFfmpegPlaybackActive = false
                 }
                 break
             }
-            val baseMs = if (useFfmpegPlayback) {
+            val baseMs = if (isChunked) {
                 runCatching { player.currentMediaItem?.mediaId?.toLongOrNull() }.getOrNull() ?: 0L
             } else {
                 0L
@@ -823,7 +946,7 @@ fun SubtitleStudioSection(
         val clamped = targetSec.coerceIn(0.0, totalDurationSec)
         currentTimeSec = clamped
         val player = exoPlayer
-        if (player != null && !useFfmpegPlayback) {
+        if (player != null && playbackMode == PreviewPlaybackMode.DIRECT_MEDIA3) {
             val nowMs = SystemClock.elapsedRealtime()
             if (!dragging || nowMs - lastExoSeekWallMs >= 65L) {
                 lastExoSeekWallMs = nowMs
@@ -842,7 +965,7 @@ fun SubtitleStudioSection(
             }
         }
         ffmpegPreviewEngine?.cancelInFlight()
-        if (useFfmpegPlayback) {
+        if (playbackMode != PreviewPlaybackMode.DIRECT_MEDIA3) {
             isFfmpegPlaybackActive = false
             isFfmpegBuffering = false
         }
@@ -851,7 +974,7 @@ fun SubtitleStudioSection(
     }
 
     fun togglePlayPause() {
-        if (!useFfmpegPlayback) {
+        if (playbackMode == PreviewPlaybackMode.DIRECT_MEDIA3) {
             val player = exoPlayer
             if (player == null) {
                 if (currentTimeSec >= totalDurationSec - 0.15) {
@@ -879,7 +1002,7 @@ fun SubtitleStudioSection(
             if (!ok) {
                 exoFirstFrameRendered = false
                 isLiveExoRequested = false
-                useFfmpegPlayback = true
+                playbackMode = PreviewPlaybackMode.FULL_FFMPEG
                 ffmpegStreamOriginSec = currentTimeSec.coerceIn(0.0, totalDurationSec)
                 isFfmpegBuffering = true
                 isFfmpegPlaybackActive = true
@@ -1251,7 +1374,7 @@ fun SubtitleStudioSection(
                         color = Color(0xAA1A1410)
                     ) {
                         Text(
-                            text = if (useFfmpegPlayback) strings.subPreviewFfmpegBadge else strings.subPreviewLiveBadge,
+                            text = if (playbackMode == PreviewPlaybackMode.FULL_FFMPEG) strings.subPreviewFfmpegBadge else strings.subPreviewLiveBadge,
                             style = MonoLabelStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
                             color = Color(0xFFF6EFE8),
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)

@@ -597,5 +597,18 @@ class Media3TurboEngineTest {
             vbrFallback in ((plan60s.videoBitrateBps * 0.94).toInt())..((plan60s.videoBitrateBps * 0.96).toInt())
         )
     }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun turboEightBitAlwaysUsesOpenGlToneMappingAndTenBitKeepsHdr() {
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = false)
+        )
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR,
+            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = true)
+        )
+    }
 }
 

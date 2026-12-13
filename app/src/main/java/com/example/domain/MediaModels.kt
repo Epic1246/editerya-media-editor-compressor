@@ -121,7 +121,9 @@ data class MediaInfo(
                 tr == "arib-std-b67" ||
                 pr.startsWith("bt2020") ||
                 sp.startsWith("bt2020") ||
-                prof.contains("hdr")
+                prof.contains("hdr") ||
+                !hdrMasterDisplay.isNullOrBlank() ||
+                !hdrMaxCll.isNullOrBlank()
         }
 
     /**
@@ -132,6 +134,37 @@ data class MediaInfo(
         get() {
             val tr = colorTransfer?.lowercase(java.util.Locale.US).orEmpty()
             return tr == "smpte2084" || tr == "arib-std-b67"
+        }
+
+    /**
+     * True when down-converting to 8-bit SDR requires HDR->SDR luminance tone-mapping:
+     * covers explicit HDR transfers (`smpte2084` PQ, `arib-std-b67` HLG) as well as 10/12-bit
+     * HDR streams carrying Mastering Display / MaxCLL / HDR profile / BT.2020 metadata where
+     * the container omitted `color_transfer` (excluding streams explicitly tagged with an SDR
+     * transfer curve like `bt709`, which only need gamut mapping via [isWideGamutSdr]).
+     */
+    val needsHdrToSdrTonemap: Boolean
+        get() {
+            if (hasExplicitHdrTransfer) return true
+            if (bitDepthIn == "8bit") return false
+            val tr = colorTransfer?.lowercase(java.util.Locale.US)?.trim().orEmpty()
+            val hasExplicitSdrTransfer = tr in setOf(
+                "bt709", "smpte170m", "bt470m", "bt470bg", "smpte240m", "iec61966-2-1", "gamma22", "gamma28"
+            )
+            return isHdrVideo && !hasExplicitSdrTransfer
+        }
+
+    /**
+     * True when the stream is a wide-gamut BT.2020 SDR source (explicit SDR transfer curve with
+     * BT.2020 primaries/matrix) that needs BT.2020->BT.709 gamut mapping when targeting 8-bit SDR
+     * without HDR highlight luminance compression.
+     */
+    val isWideGamutSdr: Boolean
+        get() {
+            if (needsHdrToSdrTonemap) return false
+            val pr = colorPrimaries?.lowercase(java.util.Locale.US).orEmpty()
+            val sp = colorSpace?.lowercase(java.util.Locale.US).orEmpty()
+            return pr.startsWith("bt2020") || sp.startsWith("bt2020")
         }
 
     val needsEvenScale: Boolean

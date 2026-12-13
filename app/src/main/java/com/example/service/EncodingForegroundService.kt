@@ -1570,7 +1570,7 @@ class EncodingForegroundService : Service() {
             val liveAllowedCpuCount = initialRemoteCpu?.activeCores
                 ?: NativeCpuAffinity.getAllowedCpus().size.takeIf { it > 0 }
             val canTonemapHdrToSdr = if (
-                media.hasExplicitHdrTransfer &&
+                (media.needsHdrToSdrTonemap || media.isWideGamutSdr || media.bitDepthIn != "8bit") &&
                 effectiveConfig.bitDepth == BitDepthOption.BIT_8
             ) {
                 FfmpegEngine.probeEncoderCapabilities().zscaleSupportsTonemap
@@ -2700,7 +2700,9 @@ class EncodingForegroundService : Service() {
             val inputPlaceholder = "__FFMPEG_LAZY_PREP_INPUT__"
             val initialPrepLiveCpu = remoteEncoderSession?.queryInitialLiveCpu()
             val canTonemapPrepHdrToSdr = if (
-                effectivePrepMedia.hasExplicitHdrTransfer &&
+                (effectivePrepMedia.needsHdrToSdrTonemap ||
+                    effectivePrepMedia.isWideGamutSdr ||
+                    effectivePrepMedia.bitDepthIn != "8bit") &&
                 prepConfig.bitDepth == BitDepthOption.BIT_8
             ) {
                 FfmpegEngine.probeEncoderCapabilities().zscaleSupportsTonemap

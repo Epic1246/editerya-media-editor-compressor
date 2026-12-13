@@ -178,4 +178,93 @@ class VideoFrameScrubberTest {
         assertFalse(silent.contains("-c:a"))
         assertEquals("scale='min(640,iw)':-2:flags=fast_bilinear", silent[silent.indexOf("-vf") + 1])
     }
+
+    @Test
+    fun `FfmpegPreviewMath builds fast audio-only AAC args and classifies 3-tier preview mode`() {
+        val audioOnlyArgs = FfmpegPreviewMath.buildPreviewAudioOnlyArgs(
+            safPath = "saf:202",
+            startSec = 42.25,
+            durationSec = 12.0,
+            outputPath = "/tmp/aud_1.m4a"
+        ).toList()
+
+        assertTrue(audioOnlyArgs.indexOf("-ss") in 0 until audioOnlyArgs.indexOf("-i"))
+        assertEquals("42.250", audioOnlyArgs[audioOnlyArgs.indexOf("-ss") + 1])
+        assertEquals("12.000", audioOnlyArgs[audioOnlyArgs.indexOf("-t") + 1])
+        assertTrue("Audio-only preview must skip video decoding/encoding", audioOnlyArgs.contains("-vn"))
+        assertFalse("Audio-only preview must never invoke libx264", audioOnlyArgs.contains("libx264"))
+        assertEquals("aac", audioOnlyArgs[audioOnlyArgs.indexOf("-c:a") + 1])
+        assertEquals("96k", audioOnlyArgs[audioOnlyArgs.indexOf("-b:a") + 1])
+        assertEquals("2", audioOnlyArgs[audioOnlyArgs.indexOf("-ac") + 1])
+        assertEquals("0", audioOnlyArgs[audioOnlyArgs.indexOf("-use_editlist") + 1])
+
+        // MKV + HEVC + DTS/EAC3 (only audio incompatible) -> AUDIO_ONLY_FFMPEG (keeps fast HW video!)
+        val audioOnlyReport = com.example.domain.Media3CompatibilityReport(
+            issueKind = com.example.domain.Media3IssueKind.AUDIO_INCOMPATIBLE,
+            requiresImmediateRecovery = true,
+            containerName = "MKV",
+            videoCodecName = "HEVC",
+            audioCodecName = "DTS",
+            audioIssueTag = "DTS"
+        )
+        assertEquals(
+            PreviewPlaybackMode.AUDIO_ONLY_FFMPEG,
+            FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                hasVideo = true,
+                hasAudio = true,
+                extension = "mkv",
+                report = audioOnlyReport
+            )
+        )
+        // Silent file with no audio stays DIRECT_MEDIA3
+        assertEquals(
+            PreviewPlaybackMode.DIRECT_MEDIA3,
+            FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                hasVideo = true,
+                hasAudio = false,
+                extension = "mkv",
+                report = audioOnlyReport
+            )
+        )
+        // Unsupported container (even if only audioIssue triggered) -> FULL_FFMPEG
+        assertEquals(
+            PreviewPlaybackMode.FULL_FFMPEG,
+            FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                hasVideo = true,
+                hasAudio = true,
+                extension = "wmv",
+                report = audioOnlyReport.copy(containerIssueTag = "WMV")
+            )
+        )
+        // Incompatible video -> FULL_FFMPEG
+        val videoBadReport = audioOnlyReport.copy(
+            issueKind = com.example.domain.Media3IssueKind.VIDEO_INCOMPATIBLE,
+            videoIssueTag = "H.264 10bit",
+            audioIssueTag = null
+        )
+        assertEquals(
+            PreviewPlaybackMode.FULL_FFMPEG,
+            FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                hasVideo = true,
+                hasAudio = true,
+                extension = "mkv",
+                report = videoBadReport
+            )
+        )
+        // Fully compatible -> DIRECT_MEDIA3
+        val okReport = audioOnlyReport.copy(
+            issueKind = com.example.domain.Media3IssueKind.COMPATIBLE,
+            requiresImmediateRecovery = false,
+            audioIssueTag = null
+        )
+        assertEquals(
+            PreviewPlaybackMode.DIRECT_MEDIA3,
+            FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                hasVideo = true,
+                hasAudio = true,
+                extension = "mp4",
+                report = okReport
+            )
+        )
+    }
 }

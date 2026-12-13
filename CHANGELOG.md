@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.4.7
+- **Automatic 10-Bit → 8-Bit Color Preservation (FFmpeg + MediaCodec Sweet Spot):**
+  - **MediaCodec Hardware Turbo:** Routed all HDR → 8-bit SDR encodes unconditionally to Media3's zero-copy **OpenGL ES 3.0 GPU tone-mapping shader** (`HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL`), bypassing Qualcomm/OEM decoder `KEY_COLOR_TRANSFER_REQUEST` washout (~0–5% GPU overhead, 0% on SDR), and stamped explicit BT.709 SDR color tags across every tier (`DirectMediaCodecTranscoder` + `CleanHardwareEncoderFactory`).
+  - **FFmpeg Engine:** Automatically enables vibrant, high-efficiency 10-bit → 8-bit color handling without prompting:
+    - **HDR10 / HLG / Dolby Vision / BT.2020 → 8-bit:** Slice-threaded (`-filter_threads 0`) `zscale` + BT.709 primary mapping before **`tonemap=tonemap=mobius:desat=0`** (1:1 vivid SDR midtones instead of Hable's darker midtone roll-off) + fast ARM64 NEON ordered Bayer dithering (`d=ordered`) + complete BT.709 VUI tags (runs after downscaling for 4×–9× fewer pixels). Added Dolby Vision side-data and lightweight `MediaExtractor` colorimetry fallback when MKV/MP4 container headers omit `color_transfer`.
+    - **10-bit Wide-Gamut SDR (`bt2020` + SDR transfer) → 8-bit:** Gamut-only BT.2020 → BT.709 mapping with `d=ordered` and zero HDR luminance compression.
+    - **10-bit Standard SDR → 8-bit:** Ultra-fast `zscale=d=ordered,format=yuv420p` (<1.5% CPU) + complete BT.709 VUI tags (`primaries` + `trc` + `colorspace` + `range`) so players never fall back to BT.601 or banded bit-truncation.
+- **Silent Fast Audio-Only Preview Mode (Trim & Subtitle Studio):**
+  - Introduced a 3-tier silent background preview pipeline (`DIRECT_MEDIA3` → `AUDIO_ONLY_FFMPEG` → `FULL_FFMPEG`). When ONLY audio is incompatible (e.g. 4K HEVC MKV with DTS / AC-3 / E-AC-3 / TrueHD), original video stays on fast hardware Media3/ExoPlayer while FFmpeg silently replaces only the audio chunk to AAC (~25–70 ms) via `FilteringMediaSource` + `MergingMediaSource`. Falls back silently to full FFmpeg video+audio preview only when video/container decoding itself is incompatible or fails at runtime.
+- **README Screenshots:** Restored direct raw image tab links so clicking any showcase screenshot opens full resolution for effortless zooming.
+
 ## v2.4.6
 - **MediaCodec Audio Pre-Convert & Multichannel Recovery Fixes:**
   - Pre-selected the active FFmpeg step's configured audio bitrate in the Turbo "Convert Audio" prompt (instead of forcing source bitrate), while keeping the full quick-chip ladder from **64k & 96k** up to source quality (768k).

@@ -4,8 +4,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.6](https://img.shields.io/badge/v2.4.6-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.6)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.6)
+[![v2.4.7](https://img.shields.io/badge/v2.4.7-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.7)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.7)
 
 <p>
   <a href="#why-editerya">
@@ -13,14 +13,14 @@
   </a>
 </p>
 
-<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.6/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.6)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.6" height="64" />
+<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.7/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.7)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.7" height="64" />
 </a>
 
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.6">Release v2.4.6 (Signed APK &amp; Source Code ZIP)</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.7">Release v2.4.7 (Signed APK &amp; Source Code ZIP)</a></sub>
 
 </div>
 
@@ -29,9 +29,9 @@
 ## Screenshots
 
 <p align="center">
-  <a href="docs/screenshots/studio-workspace.jpg"><img src="docs/screenshots/studio-workspace.jpg" width="32%" alt="Studio Workspace — Desktop-Grade Media Studio" /></a>
-  <a href="docs/screenshots/precision-trimming.jpg"><img src="docs/screenshots/precision-trimming.jpg" width="32%" alt="Precision Trimming — Frame-Accurate 10-Bit Cut" /></a>
-  <a href="docs/screenshots/adaptive-2pass-abr.jpg"><img src="docs/screenshots/adaptive-2pass-abr.jpg" width="32%" alt="Adaptive 2-Pass ABR — Exact File Sizes, First Try" /></a>
+  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/studio-workspace.jpg"><img src="docs/screenshots/studio-workspace.jpg" width="32%" alt="Studio Workspace — Desktop-Grade Media Studio" /></a>
+  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/precision-trimming.jpg"><img src="docs/screenshots/precision-trimming.jpg" width="32%" alt="Precision Trimming — Frame-Accurate 10-Bit Cut" /></a>
+  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/adaptive-2pass-abr.jpg"><img src="docs/screenshots/adaptive-2pass-abr.jpg" width="32%" alt="Adaptive 2-Pass ABR — Exact File Sizes, First Try" /></a>
 </p>
 
 <p align="center">
@@ -58,7 +58,7 @@
 - **Engine:** `FFmpeg 9.0.x` (`ffmpeg-kit-next`) · `NDK r30 Clang 21` · `-O3` · `LTO-O3` · `Zero-PLT` · `16 KB ELF`
 - **ARM64 SIMD:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `libzimg`
 - **Isolation:** Headless `:encoder` & `:turbo` processes · Full-core affinity · `256 KB` buffered `ffkitsaf:` · `Scudo` tuning
-- **Hardware:** `Media3 Transformer` · `DirectMediaCodec` EGL Surface · `zscale` Hable `HDR→SDR`
+- **Hardware:** `Media3 Transformer` · `DirectMediaCodec` EGL Surface · `OpenGL` & `zscale Mobius` `10-bit→8-bit` color preservation
 - **Offline AI:** `Silero VAD` · `Smart-Turn v3.2` · `Parakeet Ultra 0.6B` · `Qwen3-ASR 0.6B` · `Balbal-v2-Manas` · `Hy-MT3-1.8B INT8` (`LiteRT-LM`)
 - **Background:** `mediaProcessing` & `dataSync` foreground services · Parallel `HTTP Range` resume · Sliding `PARTIAL_WAKE_LOCK`
 - **UI & Packaging:** `Jetpack Compose` · `120Hz` draw-phase animations · Bilingual (`EN` / `TR`) · R8 `arm64-v8a` · Permanent signed `com.editerya`

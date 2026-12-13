@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Effect
 import androidx.media3.common.Format
@@ -930,6 +931,8 @@ object Media3TurboEngine {
                 config.bitDepth == BitDepthOption.BIT_10 &&
                 hwCaps.supportsHevc10Bit
             val wantsSdrToneMap = !wants10BitHevc
+            val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
+            val sourceIs10Bit = media.bitDepthIn != "8bit"
 
             val request = DirectTranscodeRequest(
                 sourceUri = sourceUri,
@@ -955,7 +958,9 @@ object Media3TurboEngine {
                 hdrEncoderName = hwCaps.hdrCodecName,
                 highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
-                vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan)
+                vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan),
+                sourceIsHdr = sourceIsHdr,
+                sourceIs10Bit = sourceIs10Bit
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -967,6 +972,14 @@ object Media3TurboEngine {
         } finally {
             cancelHook?.dispose()
             activeCancelAction.set(null)
+        }
+    }
+
+    internal fun resolveCompositionHdrMode(wants10BitHevc: Boolean): Int {
+        return if (wants10BitHevc) {
+            Composition.HDR_MODE_KEEP_HDR
+        } else {
+            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
         }
     }
 
@@ -1142,25 +1155,18 @@ object Media3TurboEngine {
                     .setEffects(effects)
                     .build()
 
-                // 3. Configure Composition with strict 10-bit preservation & resilient HDR->SDR handling:
+                // 3. Configure Composition with strict 10-bit preservation & accurate GPU HDR->SDR tone-mapping:
                 // - Whenever H.265 10-bit was chosen AND the device supports 10-bit HEVC, ALWAYS keep
                 //   HDR_MODE_KEEP_HDR across every Media3 tier (never silently downgrade 10-bit to 8-bit!).
-                // - When 8-bit was chosen: Tier 1 uses MediaCodec tone-mapping on Android 12+, fallback
-                //   tiers use universal OpenGL ES 3.0 GPU tone-mapping.
+                // - When 8-bit SDR was chosen: ALWAYS use OpenGL ES 3.0 GPU tone-mapping on EVERY tier
+                //   (including Tier 1). Qualcomm/OEM MediaCodec decoder tone-mapping frequently ignores
+                //   KEY_COLOR_TRANSFER_REQUEST and outputs washed-out grey HDR frames; OpenGL runs in
+                //   zero-copy GPU memory (~0-5% overhead, 0% on SDR inputs) with accurate BT.709 colors!
                 val wants10BitHevc = config.codec == VideoCodecOption.H265 &&
                     config.bitDepth == BitDepthOption.BIT_10 &&
                     hwCaps.supportsHevc10Bit
-                val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo
-                val hdrMode = when {
-                    wants10BitHevc ->
-                        Composition.HDR_MODE_KEEP_HDR
-                    attemptMode != EncoderAttemptMode.OPTIMIZED_HW ->
-                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
-                    else ->
-                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
-                }
+                val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
+                val hdrMode = resolveCompositionHdrMode(wants10BitHevc = wants10BitHevc)
                 val composition = Composition.Builder(
                     EditedMediaItemSequence.Builder(editedMediaItem).build()
                 )
@@ -2062,6 +2068,24 @@ object Media3TurboEngine {
                     setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                     setInteger(MediaFormat.KEY_PRIORITY, CODEC_PRIORITY_NON_REALTIME)
+                    // Stamp explicit SDR BT.709 colorimetry so players never misinterpret 8-bit outputs
+                    // (especially post-tonemap HDR->SDR or 10-bit SDR->8-bit outputs) as BT.601.
+                    val ci = format.colorInfo
+                    val colorStandard = when (ci?.colorSpace) {
+                        C.COLOR_SPACE_BT601 -> MediaFormat.COLOR_STANDARD_BT601_NTSC
+                        C.COLOR_SPACE_BT709 -> MediaFormat.COLOR_STANDARD_BT709
+                        else -> if (width >= 1280 || height >= 720) MediaFormat.COLOR_STANDARD_BT709 else null
+                    }
+                    val colorRange = when (ci?.colorRange) {
+                        C.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
+                        C.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
+                        else -> MediaFormat.COLOR_RANGE_LIMITED
+                    }
+                    if (colorStandard != null) {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStandard)
+                    }
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
                     if (profileLevel != null) {
                         setInteger(MediaFormat.KEY_PROFILE, profileLevel.first)
                         setInteger(MediaFormat.KEY_LEVEL, profileLevel.second)

@@ -90,8 +90,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.DeviceCodecInventory
 import com.example.data.FfmpegPreviewClipEngine
 import com.example.data.FfmpegPreviewMath
+import com.example.data.PreviewPlaybackMode
 import com.example.data.PreviewQuality
 import com.example.data.VideoFrameScrubber
+import com.example.data.createAudioReplacedPreviewMediaSource
 import com.example.data.createLowLatencyPreviewPlayer
 import com.example.domain.BitDepthOption
 import com.example.domain.EncoderCapabilities
@@ -257,7 +259,13 @@ fun TrimVideoPreviewCard(
         !media.hasVideo || media.extension.lowercase() in Media3CompatibilityAdvisor.UNSUPPORTED_CONTAINERS
     }
     var compatChecked by remember(media.uri) { mutableStateOf(containerUnsupported) }
-    var useFfmpegSnippet by remember(media.uri) { mutableStateOf(containerUnsupported) }
+    var playbackMode by remember(media.uri) {
+        mutableStateOf(
+            if (containerUnsupported) PreviewPlaybackMode.FULL_FFMPEG
+            else PreviewPlaybackMode.DIRECT_MEDIA3
+        )
+    }
+    val needsFfmpegEngine = playbackMode != PreviewPlaybackMode.DIRECT_MEDIA3
     var playingSide by remember(media.uri) { mutableStateOf<ActiveTrimThumb?>(null) }
     var playRequestNonce by remember(media.uri) { mutableIntStateOf(0) }
     var snippetStartSec by remember(media.uri) { mutableDoubleStateOf(0.0) }
@@ -276,24 +284,27 @@ fun TrimVideoPreviewCard(
 
     LaunchedEffect(media.uri, media.videoCodec, media.audioCodec, media.extension, isActiveStage) {
         if (!isActiveStage || compatChecked) return@LaunchedEffect
-        val unsupported = try {
+        val resolvedMode = try {
             withContext(Dispatchers.Default) {
                 val compat = Media3CompatibilityAdvisor.diagnose(
                     media = media,
                     config = config,
                     device = DeviceCodecInventory.queryCurrentDevice()
                 )
-                compat.issueKind == Media3IssueKind.VIDEO_INCOMPATIBLE ||
-                    compat.issueKind == Media3IssueKind.VIDEO_AND_AUDIO_INCOMPATIBLE ||
-                    compat.issueKind == Media3IssueKind.AUDIO_INCOMPATIBLE
+                FfmpegPreviewMath.resolvePreviewPlaybackMode(
+                    hasVideo = media.hasVideo,
+                    hasAudio = media.hasAudio,
+                    extension = media.extension,
+                    report = compat
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            true
+            PreviewPlaybackMode.FULL_FFMPEG
         }
-        if (unsupported) {
-            useFfmpegSnippet = true
+        if (resolvedMode != PreviewPlaybackMode.DIRECT_MEDIA3) {
+            playbackMode = resolvedMode
         }
         compatChecked = true
     }
@@ -320,10 +331,10 @@ fun TrimVideoPreviewCard(
         scrubber?.setPlaybackActive(playingSide != null)
     }
 
-    // Lazy built-in FFmpeg 2s snippet generator (only allocated if MediaCodec cannot play directly)
+    // Lazy built-in FFmpeg snippet generator (allocated for fast audio-only replacement OR full fallback)
     var ffmpegSnippetEngine by remember(media.uri) { mutableStateOf<FfmpegPreviewClipEngine?>(null) }
-    DisposableEffect(media.uri, isActiveStage, useFfmpegSnippet) {
-        if (!isActiveStage || !media.hasVideo || !useFfmpegSnippet) {
+    DisposableEffect(media.uri, isActiveStage, needsFfmpegEngine) {
+        if (!isActiveStage || !media.hasVideo || !needsFfmpegEngine) {
             ffmpegSnippetEngine = null
             onDispose {}
         } else {
@@ -344,7 +355,7 @@ fun TrimVideoPreviewCard(
 
     // Lazy warm reusable low-latency ExoPlayer: zero spin-up on screen open; stays warm across 2s plays
     var clipPlayer by remember(media.uri) { mutableStateOf<ExoPlayer?>(null) }
-    val latestUseFfmpegSnippet = rememberUpdatedState(useFfmpegSnippet)
+    val latestPlaybackMode = rememberUpdatedState(playbackMode)
     val latestPlayingSide = rememberUpdatedState(playingSide)
 
     DisposableEffect(media.uri, isActiveStage, exoPlayerActivated) {
@@ -391,12 +402,22 @@ fun TrimVideoPreviewCard(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        if (!latestUseFfmpegSnippet.value && latestPlayingSide.value != null) {
-                            // MediaCodec/ExoPlayer did not recognize this video/audio -> silently switch
-                            // to built-in FFmpeg 2-second playback without prompting the user!
+                        val mode = latestPlaybackMode.value
+                        if (mode != PreviewPlaybackMode.FULL_FFMPEG && latestPlayingSide.value != null) {
+                            // Silently escalate: audio-specific error tries fast audio-only replacement first;
+                            // video/container/merged error escalates straight to full FFmpeg with zero prompts!
+                            val audioOnlyErr = mode == PreviewPlaybackMode.DIRECT_MEDIA3 &&
+                                media.hasAudio &&
+                                (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                                    Media3CompatibilityAdvisor.isAudioSpecificFailure(error.errorCodeName, error.message))
                             directMediaPrepared = false
                             clipFirstFrameRendered = false
-                            useFfmpegSnippet = true
+                            playbackMode = if (audioOnlyErr) {
+                                PreviewPlaybackMode.AUDIO_ONLY_FFMPEG
+                            } else {
+                                PreviewPlaybackMode.FULL_FFMPEG
+                            }
                             isSnippetBuffering = true
                             playRequestNonce += 1
                         } else {
@@ -473,122 +494,211 @@ fun TrimVideoPreviewCard(
         snippetStartSec = sSec
         snippetEndSec = eSec
         snippetLivePosSec = sSec
-        isSnippetBuffering = useFfmpegSnippet
+        isSnippetBuffering = playbackMode != PreviewPlaybackMode.DIRECT_MEDIA3
         playingSide = side
         exoPlayerActivated = true
         playRequestNonce += 1
     }
 
-    // Execute the active 2-second playback request (direct Media3 OR automatic built-in FFmpeg)
-    LaunchedEffect(playingSide, playRequestNonce, clipPlayer, useFfmpegSnippet, ffmpegSnippetEngine) {
+    // Execute the active 2-second playback request (direct Media3, fast audio-only FFmpeg, OR full FFmpeg)
+    LaunchedEffect(playingSide, playRequestNonce, clipPlayer, playbackMode, ffmpegSnippetEngine) {
         val activeSide = playingSide ?: return@LaunchedEffect
         val player = clipPlayer ?: return@LaunchedEffect
         val startSec = snippetStartSec
         val endSec = snippetEndSec
         val clipDurSec = (endSec - startSec).coerceIn(0.15, FfmpegPreviewMath.TRIM_SNIPPET_DURATION_SEC)
 
-        if (!useFfmpegSnippet) {
-            isSnippetBuffering = false
-            val startMs = (startSec * 1000.0).roundToLong().coerceAtLeast(0L)
-            val ok = runCatching {
-                if (!directMediaPrepared) {
-                    player.setMediaItem(MediaItem.fromUri(media.uri))
-                    player.prepare()
-                    directMediaPrepared = true
-                }
-                player.seekTo(startMs)
-                player.play()
-                true
-            }.getOrDefault(false)
-            if (!ok) {
-                directMediaPrepared = false
-                useFfmpegSnippet = true
-                isSnippetBuffering = true
-                playRequestNonce += 1
-                return@LaunchedEffect
-            }
-
-            // High-precision 16ms boundary monitor: stops cleanly right at the end of the 2s window
-            var startedPlayingOnce = false
-            val launchWallMs = SystemClock.elapsedRealtime()
-            while (isActive && playingSide == activeSide && !useFfmpegSnippet) {
-                val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
-                val nowPlaying = runCatching { player.isPlaying }.getOrDefault(false)
-                if (nowPlaying) startedPlayingOnce = true
-                val posSec = runCatching { player.currentPosition.coerceAtLeast(0L) / 1000.0 }
-                    .getOrDefault(startSec)
-                if (startedPlayingOnce) {
-                    snippetLivePosSec = posSec.coerceIn(startSec, endSec)
-                }
-                if (posSec >= endSec - 0.025 || pState == Player.STATE_ENDED) {
-                    runCatching { player.pause() }
-                    playingSide = null
-                    clipFirstFrameRendered = false
-                    break
-                }
-                if (!startedPlayingOnce && SystemClock.elapsedRealtime() - launchWallMs > 3_500L) {
-                    // Direct decoder stalled -> silently fall back to built-in FFmpeg
-                    runCatching { player.pause() }
+        when (playbackMode) {
+            PreviewPlaybackMode.DIRECT_MEDIA3 -> {
+                isSnippetBuffering = false
+                val startMs = (startSec * 1000.0).roundToLong().coerceAtLeast(0L)
+                val ok = runCatching {
+                    if (!directMediaPrepared) {
+                        player.setMediaItem(MediaItem.fromUri(media.uri))
+                        player.prepare()
+                        directMediaPrepared = true
+                    }
+                    player.seekTo(startMs)
+                    player.play()
+                    true
+                }.getOrDefault(false)
+                if (!ok) {
                     directMediaPrepared = false
-                    useFfmpegSnippet = true
+                    playbackMode = PreviewPlaybackMode.FULL_FFMPEG
                     isSnippetBuffering = true
                     playRequestNonce += 1
-                    break
+                    return@LaunchedEffect
                 }
-                delay(16L)
-            }
-        } else {
-            val engine = ffmpegSnippetEngine ?: return@LaunchedEffect
-            isSnippetBuffering = true
-            clipFirstFrameRendered = false
-            val clipFile = try {
-                engine.getOrRenderSegment(
-                    startSec = startSec,
-                    durationSec = clipDurSec,
-                    isCompactSquarePreview = true,
-                    cancelPreviousInFlight = true
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                null
+
+                // High-precision 16ms boundary monitor: stops cleanly right at the end of the 2s window
+                var startedPlayingOnce = false
+                val launchWallMs = SystemClock.elapsedRealtime()
+                while (isActive && playingSide == activeSide && playbackMode == PreviewPlaybackMode.DIRECT_MEDIA3) {
+                    val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
+                    val nowPlaying = runCatching { player.isPlaying }.getOrDefault(false)
+                    if (nowPlaying) startedPlayingOnce = true
+                    val posSec = runCatching { player.currentPosition.coerceAtLeast(0L) / 1000.0 }
+                        .getOrDefault(startSec)
+                    if (startedPlayingOnce) {
+                        snippetLivePosSec = posSec.coerceIn(startSec, endSec)
+                    }
+                    if (posSec >= endSec - 0.025 || pState == Player.STATE_ENDED) {
+                        runCatching { player.pause() }
+                        playingSide = null
+                        clipFirstFrameRendered = false
+                        break
+                    }
+                    if (!startedPlayingOnce && SystemClock.elapsedRealtime() - launchWallMs > 3_500L) {
+                        // Direct decoder stalled -> silently fall back to built-in FFmpeg
+                        runCatching { player.pause() }
+                        directMediaPrepared = false
+                        playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                        isSnippetBuffering = true
+                        playRequestNonce += 1
+                        break
+                    }
+                    delay(16L)
+                }
             }
 
-            if (clipFile == null || !isActive || playingSide != activeSide) {
-                isSnippetBuffering = false
-                if (playingSide == activeSide) {
-                    playingSide = null
-                }
-                return@LaunchedEffect
-            }
-
-            val ok = runCatching {
-                directMediaPrepared = false
-                player.stop()
-                player.setMediaItem(MediaItem.fromUri(Uri.fromFile(clipFile)))
-                player.prepare()
-                player.play()
-                true
-            }.getOrDefault(false)
-            isSnippetBuffering = false
-            if (!ok) {
-                playingSide = null
+            PreviewPlaybackMode.AUDIO_ONLY_FFMPEG -> {
+                // Fast background audio-only AAC replacement (~25-40 ms) while keeping original
+                // video track on hardware Media3/ExoPlayer; escalates silently to full FFmpeg if needed.
+                val engine = ffmpegSnippetEngine ?: return@LaunchedEffect
+                isSnippetBuffering = true
                 clipFirstFrameRendered = false
-                return@LaunchedEffect
+                val audioFile = try {
+                    engine.getOrRenderAudioOnlySegment(
+                        startSec = startSec,
+                        durationSec = clipDurSec,
+                        cancelPreviousInFlight = true
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+
+                if (!isActive || playingSide != activeSide) {
+                    isSnippetBuffering = false
+                    return@LaunchedEffect
+                }
+                if (audioFile == null) {
+                    playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                    isSnippetBuffering = true
+                    playRequestNonce += 1
+                    return@LaunchedEffect
+                }
+
+                val startMs = (startSec * 1000.0).roundToLong().coerceAtLeast(0L)
+                val endMs = (endSec * 1000.0).roundToLong().coerceAtLeast(startMs + 150L)
+                val ok = runCatching {
+                    directMediaPrepared = false
+                    val merged = createAudioReplacedPreviewMediaSource(
+                        context = appContext,
+                        videoUri = media.uri,
+                        startMs = startMs,
+                        endMs = endMs,
+                        audioChunkFile = audioFile,
+                        mediaId = startMs.toString()
+                    )
+                    player.stop()
+                    player.setMediaSource(merged)
+                    player.prepare()
+                    player.play()
+                    true
+                }.getOrDefault(false)
+                isSnippetBuffering = false
+                if (!ok) {
+                    playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                    isSnippetBuffering = true
+                    playRequestNonce += 1
+                    return@LaunchedEffect
+                }
+
+                var startedPlayingOnce = false
+                val launchWallMs = SystemClock.elapsedRealtime()
+                while (isActive && playingSide == activeSide && playbackMode == PreviewPlaybackMode.AUDIO_ONLY_FFMPEG) {
+                    val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
+                    val nowPlaying = runCatching { player.isPlaying }.getOrDefault(false)
+                    if (nowPlaying) startedPlayingOnce = true
+                    val relSec = runCatching { player.currentPosition.coerceAtLeast(0L) / 1000.0 }
+                        .getOrDefault(0.0)
+                    if (startedPlayingOnce) {
+                        snippetLivePosSec = (startSec + relSec).coerceIn(startSec, endSec)
+                    }
+                    if (pState == Player.STATE_ENDED || relSec >= clipDurSec + 0.05) {
+                        runCatching { player.pause() }
+                        playingSide = null
+                        clipFirstFrameRendered = false
+                        break
+                    }
+                    if (!startedPlayingOnce && SystemClock.elapsedRealtime() - launchWallMs > 3_500L) {
+                        // Hardware video clip stalled -> silently switch to full FFmpeg snippet
+                        runCatching { player.pause() }
+                        directMediaPrepared = false
+                        playbackMode = PreviewPlaybackMode.FULL_FFMPEG
+                        isSnippetBuffering = true
+                        playRequestNonce += 1
+                        break
+                    }
+                    delay(16L)
+                }
             }
 
-            while (isActive && playingSide == activeSide) {
-                val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
-                val relSec = runCatching { player.currentPosition.coerceAtLeast(0L) / 1000.0 }
-                    .getOrDefault(0.0)
-                snippetLivePosSec = (startSec + relSec).coerceIn(startSec, endSec)
-                if (pState == Player.STATE_ENDED || relSec >= clipDurSec + 0.05) {
-                    runCatching { player.pause() }
+            PreviewPlaybackMode.FULL_FFMPEG -> {
+                val engine = ffmpegSnippetEngine ?: return@LaunchedEffect
+                isSnippetBuffering = true
+                clipFirstFrameRendered = false
+                val clipFile = try {
+                    engine.getOrRenderSegment(
+                        startSec = startSec,
+                        durationSec = clipDurSec,
+                        isCompactSquarePreview = true,
+                        cancelPreviousInFlight = true
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+
+                if (clipFile == null || !isActive || playingSide != activeSide) {
+                    isSnippetBuffering = false
+                    if (playingSide == activeSide) {
+                        playingSide = null
+                    }
+                    return@LaunchedEffect
+                }
+
+                val ok = runCatching {
+                    directMediaPrepared = false
+                    player.stop()
+                    player.setMediaItem(MediaItem.fromUri(Uri.fromFile(clipFile)))
+                    player.prepare()
+                    player.play()
+                    true
+                }.getOrDefault(false)
+                isSnippetBuffering = false
+                if (!ok) {
                     playingSide = null
                     clipFirstFrameRendered = false
-                    break
+                    return@LaunchedEffect
                 }
-                delay(16L)
+
+                while (isActive && playingSide == activeSide) {
+                    val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
+                    val relSec = runCatching { player.currentPosition.coerceAtLeast(0L) / 1000.0 }
+                        .getOrDefault(0.0)
+                    snippetLivePosSec = (startSec + relSec).coerceIn(startSec, endSec)
+                    if (pState == Player.STATE_ENDED || relSec >= clipDurSec + 0.05) {
+                        runCatching { player.pause() }
+                        playingSide = null
+                        clipFirstFrameRendered = false
+                        break
+                    }
+                    delay(16L)
+                }
             }
         }
     }

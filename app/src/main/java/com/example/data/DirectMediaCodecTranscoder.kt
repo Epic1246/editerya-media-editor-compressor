@@ -192,7 +192,9 @@ data class DirectTranscodeRequest(
     val hdrEncoderName: String? = null,
     val highestAvcHighLevel: Int = -1,
     val highestHevcMainLevel: Int = -1,
-    val vbrFallbackBitrateBps: Int = videoBitrateBps
+    val vbrFallbackBitrateBps: Int = videoBitrateBps,
+    val sourceIsHdr: Boolean = false,
+    val sourceIs10Bit: Boolean = false
 )
 
 /**
@@ -270,8 +272,10 @@ internal object DirectMediaCodecTranscoder {
             // Guard HDR & 10-bit color fidelity:
             // - If 10-bit HEVC is requested on HDR content, require Android 13+ RGBA1010102 surface support
             //   (otherwise hand off to Media3's OpenGL ES 3.0 HDR pipeline).
-            // - If 8-bit SDR is requested on HDR content, require Android 12+ decoder SDR tone-mapping.
-            val inputIsHdr = DirectTranscodeMath.isMediaFormatHdr(inVideoFormat)
+            // - If 8-bit SDR is requested on ANY HDR content, ALWAYS route to Media3's OpenGL ES 3.0 GPU
+            //   tone-mapping shader rather than Qualcomm/OEM decoder KEY_COLOR_TRANSFER_REQUEST (which
+            //   frequently silently no-ops and dumps grey, washed-out PQ/BT.2020 frames into 8-bit H.264).
+            val inputIsHdr = DirectTranscodeMath.isMediaFormatHdr(inVideoFormat) || request.sourceIsHdr
             val wants10BitHevc = request.wants10BitHevc &&
                 request.videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
             val canUse10BitSurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -287,12 +291,12 @@ internal object DirectMediaCodecTranscoder {
                         elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                     )
                 }
-            } else if (inputIsHdr && (!request.requestSdrToneMap || Build.VERSION.SDK_INT < Build.VERSION_CODES.S)) {
+            } else if (inputIsHdr) {
                 return Media3TurboResult(
                     success = false,
                     isUnsupportedFormat = false,
                     errorCodeName = ERROR_HDR_NEEDS_OPENGL,
-                    errorDetail = "HDR source requires Media3 OpenGL color pipeline",
+                    errorDetail = "HDR -> 8-bit SDR routed to Media3 OpenGL GPU tone-mapping for color accuracy",
                     elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                 )
             }
@@ -437,6 +441,7 @@ internal object DirectMediaCodecTranscoder {
                 allow10BitSurface = canUse10BitSurface,
                 sourceFormat = inVideoFormat,
                 inputIsHdr = inputIsHdr,
+                sourceIs10Bit = request.sourceIs10Bit,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
                 vbrFallbackBitrateBps = request.vbrFallbackBitrateBps
@@ -462,15 +467,6 @@ internal object DirectMediaCodecTranscoder {
             // setOrientationHint(rotation) (which otherwise causes double-rotation on portrait clips).
             if (rotation != 0) {
                 runCatching { inVideoFormat.setInteger(MediaFormat.KEY_ROTATION, 0) }
-            }
-
-            if (!wants10BitHevc && request.requestSdrToneMap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
-                    inVideoFormat.setInteger(
-                        MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
-                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                    )
-                }
             }
 
             val decoder = MediaCodec.createDecoderByType(inVideoMime)
@@ -806,6 +802,7 @@ internal object DirectMediaCodecTranscoder {
         allow10BitSurface: Boolean,
         sourceFormat: MediaFormat,
         inputIsHdr: Boolean,
+        sourceIs10Bit: Boolean = false,
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps
@@ -861,6 +858,19 @@ internal object DirectMediaCodecTranscoder {
                     copyColorMetadata(this, includeHdrStaticInfo = true)
                 } else if (!inputIsHdr) {
                     copyColorMetadata(this, includeHdrStaticInfo = false)
+                    // Ensure 10-bit SDR -> 8-bit SDR and HD SDR outputs always carry explicit
+                    // BT.709 SDR tags so players never fall back to dull BT.601 color decoding.
+                    if (sourceIs10Bit || width >= 1280 || height >= 720) {
+                        if (!containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        }
+                        if (!containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                        }
+                        if (!containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                        }
+                    }
                 }
                 if (withCbr) {
                     setInteger(
