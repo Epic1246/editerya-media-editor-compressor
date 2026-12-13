@@ -1,6 +1,6 @@
 # Third-Party Licenses & Attribution
 
-Editerya Media Studio builds on the work of the open-source media, speech, and machine-learning communities:
+Editerya Media Editor & Compressor builds on the work of the open-source media, speech, and machine-learning communities:
 
 ## Media & Video Processing
 - **FFmpeg** (`https://ffmpeg.org`) — GPLv3 (compiled with GPL components)

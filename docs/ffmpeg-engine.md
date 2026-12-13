@@ -26,13 +26,21 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 - 4-way symmetric scaling prevents both portrait and ultrawide (e.g. `3840x1600`) pixel-count overflows while guaranteeing even dimensions (`-2` or `scale=trunc(iw/2)*2:trunc(ih/2)*2`).
 - Anamorphic inputs (`SAR != 1:1`, >2% deviation) normalize to square pixels (`scale=<outW>:<outH>,setsar=1`).
 
-### 3. Closed-GOP `libx265`, 10-Bit HDR10 VUI+SEI, and 8-Bit HDR Tone-Mapping
+### 3. Closed-GOP `libx265`, 10-Bit HDR10 VUI+SEI, and Automatic 10-Bit → 8-Bit Color Preservation
 - Every `libx265` encode emits `-profile:v main10` (`BIT_10`) or `-profile:v main` (`BIT_8`) and `open-gop=0:repeat-headers=1` in `-x265-params` (0% speed penalty; ensures Android `MediaCodec` hardware decoders initialize and seek reliably).
-- `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, and HDR10 `side_data_list` (`Mastering display metadata` -> `master-display=...`, `Content light level metadata` -> `max-cll=...`) with zero extra I/O.
-- 10-bit `H.265` outputs preserve valid container and x265 VUI color flags plus HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG (`atc-sei=18`).
-- When an explicit HDR transfer source (`smpte2084` / `arib-std-b67`) is encoded to 8-bit (`BIT_8`) and `zscale` is available, `FfmpegMath` appends `zscale` + `tonemap=tonemap=hable:desat=0` -> BT.709 limited **after** downscaling and **before** hardsub rendering.
+- `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, HDR10 `side_data_list` (`Mastering display metadata` → `master-display=...`, `Content light level metadata` → `max-cll=...`), and Dolby Vision (`dovi`) side-data. Whenever a 10/12-bit source omits `color_transfer`/`color_primaries`/`color_space` in container headers, a lightweight ~3 ms `MediaExtractor` fallback (`probeVideoColorWithExtractor`) recovers bitstream colorimetry automatically.
+- **10-bit HEVC (`BIT_10`) outputs:** Preserve valid container and x265 VUI color flags plus HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG (`atc-sei=18`) at 0% speed cost.
+- **Automatic 10-bit/12-bit → 8-bit (`BIT_8`) color accuracy (`buildColorAndHdrPlan`, enabled automatically without prompting, always running after downscaling for 4×–9× fewer pixels, slice-threaded across all cores via `-filter_threads 0`, and before hardsub rendering):**
+  - **10-bit HDR (`needsHdrToSdrTonemap` — PQ `smpte2084`, HLG `arib-std-b67`, Dolby Vision, Mastering Display / MaxCLL, or untagged 10-bit BT.2020):** Runs `zscale=tin=…:min=…:pin=…:rin=…:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered,format=yuv420p` + complete BT.709 VUI tags (`-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv`). Converting primaries to BT.709 *before* `tonemap=mobius:desat=0` preserves 1:1 vivid SDR midtone brightness (avoiding Hable's darker midtone compression) and highlight saturation, while `d=ordered` applies fast ARM64 NEON Bayer dithering with zero banding.
+  - **10-bit Wide-Gamut SDR (`isWideGamutSdr` — BT.2020 primaries/matrix with an explicit SDR transfer curve):** Performs linear BT.2020 → BT.709 gamut mapping + `d=ordered` without HDR luminance compression.
+  - **10-bit/12-bit Standard SDR → 8-bit SDR:** Applies ultra-fast NEON ordered Bayer dithering (`zscale=d=ordered,format=yuv420p`, <1.5% CPU) plus complete BT.709 VUI tags (`primaries` + `trc` + `colorspace` + `range`) so players never fall back to BT.601 or banded bit-truncation.
+  - **8-bit SDR → 8-bit SDR:** Untouched zero-overhead pass-through.
 
-### 4. Container Selection, Subtitle Preservation & Trimming
+### 4. Hardsub `libass` Fontconfig & Multilingual Script Support
+- `FfmpegEngine.prepareSubtitleWorkFiles` extracts all 9 bundled static bold UTF-8 subtitle fonts (`app/src/main/assets/subtitle_fonts/`) into `workDir/fonts` and registers `resolveLibassFontDirectories(fontsDir)` with `FFmpegKitConfig.setFontDirectoryList`: `workDir/fonts` comes **first** (so the user's selected bundled font always takes precedence for Latin/Turkish/Cyrillic/Greek/Arabic/Hindi/Thai), followed by readable Android system font directories (`/system/fonts`, `/product/fonts`, `/system/font`).
+- Because `libass` is compiled with `fontconfig`, `HarfBuzz`, and `FriBidi`, any missing glyphs (such as Chinese, Japanese, Korean, Arabic/Persian/Urdu on Latin fonts, Devanagari, Thai, or Hebrew) fall back cleanly character-by-character to the device's built-in Noto CJK / Noto Naskh Arabic fonts with proper RTL shaping and zero extra APK bloat.
+
+### 5. Container Selection, Subtitle Preservation & Trimming
 - `FfmpegMath.resolveSafeVideoOutputExtension` selects `.mkv` (with lossless `-map 0:s? -c:s copy` and `-map 0:t? -c:t copy` for ASS fonts) whenever:
   - Embedded subtitles are preserved from Matroska/WebM, contain ASS/bitmap tracks, or exceed 2 tracks (preventing `mov_text` encoder OOM crashes on multi-language MKV movies), OR
   - Non-MP4-native audio (`eac3`, `ac3`, `dts`, `truehd`, `opus`, `flac`, `vorbis`, `pcm_*`, `alac`) is copied from a non-ISO-BMFF container (preventing invalid MP4 audio tracks such as `track 1: codec frame size is not set`), OR

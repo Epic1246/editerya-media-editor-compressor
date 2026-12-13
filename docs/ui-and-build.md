@@ -12,12 +12,21 @@
   - `AppStrings` and large configuration classes must **never** be declared as `data class` (exceeding 255 constructor parameters triggers ART `VerifyError`).
 - **Live Status Notifications:** Keep compact pill text (`shortCriticalText`) within 4 characters so system live-update pills render statically without scrolling.
 - **Codec UI Guardrail:** H.264 10-bit remains disabled in UI selectors because mobile hardware decoders lack reliable H.264 Hi10P support; 10-bit is exclusively paired with HEVC (`H.265 Main 10`).
+- **3-Tier Silent Background Preview (`TrimConfigSection.kt`, `SubtitleStudioSection.kt`, `FfmpegPreviewClipEngine.kt`):**
+  - `PreviewPlaybackMode` classifies preview playback off the main thread with zero user prompts or banners:
+    1. `DIRECT_MEDIA3`: Native hardware Media3/ExoPlayer when video, audio, and container are compatible.
+    2. `AUDIO_ONLY_FFMPEG`: When **only audio** is incompatible (e.g. 4K 10-bit HEVC MKV with DTS / AC-3 / E-AC-3 / TrueHD), original video stays on fast hardware Media3/ExoPlayer while FFmpeg silently converts only the audio chunk to stereo AAC `.m4a` (`-vn -c:a aac -b:a 96k -ac 2 -use_editlist 0`, ~25–70 ms) and merges it via `FilteringMediaSource(…, C.TRACK_TYPE_VIDEO)` + `MergingMediaSource(true, true, …)`.
+    3. `FULL_FFMPEG`: Used automatically only when video/container decoding itself is incompatible or if `DIRECT_MEDIA3`/`AUDIO_ONLY_FFMPEG` errors or stalls at runtime.
+- **Expandable Subtitle Font Picker (`SubtitleFontAndSizeSection`):**
+  - Keeps the default 3-card aesthetic (`Roboto`, `Montserrat`, `PT Serif`) clean and uncrowded, paired with a compact 180°-rotating downward chevron (`subtitle_font_more_toggle`) that expands 6 additional curated static bold fonts (`Poppins`, `Barlow Condensed`, `Ubuntu`, `IBM Plex Sans Arabic`, `Kanit`, `IBM Plex Mono`). When collapsed with an extra font selected, the compact bar highlights the active font name in its own typeface.
 
 ## Critical Platform & Reliability Invariants
 
 1. **Coroutine Cancellation Safety:** Every `catch (t: Throwable)` inside suspending functions must explicitly rethrow `CancellationException` before handling general failures.
 2. **Android ICU4C Regex Safety:** Android's ICU4C `PatternNative` rejects bare unescaped `{` and `}` outside character classes and quantifiers, throwing `ExceptionInInitializerError` at class-load time. All literal braces in `Regex(...)` definitions must be escaped (`\{`, `\}`), enforced by unit tests in `SubtitleParserTest` and `CustomFfmpegParserTest`.
-3. **Raw Linux `SYS_sched_getaffinity` Return Semantics (`app/src/main/cpp/cpu_affinity.c`):** Raw `syscall(SYS_sched_getaffinity, ...)` returns the positive byte count copied on success (not `0`). Always use `raw_get_affinity()` (`rc >= 0 && CPU_COUNT > 0`) rather than checking `== 0` or `!= 0`.
+3. **JNI Symbol & Raw Linux `SYS_sched_getaffinity` Semantics (`app/src/main/cpp/cpu_affinity.c` & `proguard-rules.pro`):**
+   - All 11 native C JNI functions match `com.editerya.service.NativeCpuAffinity` (`Java_com_editerya_service_NativeCpuAffinity_*`) and are protected from R8 shrinking via `-keep class com.editerya.service.NativeCpuAffinity { *; }`.
+   - Raw `syscall(SYS_sched_getaffinity, ...)` returns the positive byte count copied on success (not `0`). Always use `raw_get_affinity()` (`rc >= 0 && CPU_COUNT > 0`) rather than checking `== 0` or `!= 0`.
 4. **Manifest Process, Cross-Device GPU & OEM Visibility (`AndroidManifest.xml`):**
    - Keep `android:appCategory="video"`, `android:isGame="false"`, and non-exported worker declarations for `:encoder` (`RemoteFfmpegWorkerService`, `RemoteAiSubtitleService`), `:turbo` (`RemoteTurboWorkerService`), and `AiModelDownloadService` (`dataSync`).
    - Optional `<uses-native-library android:required="false">` declarations cover Adreno (`libOpenCL.so`), Pixel (`libOpenCL-pixel.so`), Mali (`libGLES_mali.so`), and PowerVR (`libPVROCL.so`) GPU runtimes with automatic CPU fallback.
@@ -29,6 +38,6 @@
 
 - **Single-Engine Release Guarantee (`app/build.gradle.kts` & `.github/workflows/build-apk.yml`):**
   - Release builds pass `-PrequireCustomFfmpeg=true --no-configuration-cache` and refuse to fall back to Maven FFmpegKit 8.x if `app/libs/ffmpeg-kit-custom-arm64-gpl.aar` is absent.
-  - CI caches the compiled FFmpegKit Next AAR, Sherpa-ONNX v2.0.3 AAR, and Robolectric SDK 36 JAR. Release signing uses permanent repository secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) backed by `release-upload-keystore-stable-v1` cache fallback, ensuring every `com.editerya` Release APK upgrades cleanly in-place over previous versions.
+  - CI caches the compiled FFmpegKit Next AAR, Sherpa-ONNX v2.0.3 AAR, and Robolectric SDK 36 JAR. Release signing **strictly requires** permanent GitHub Repository Secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) with **zero** GitHub Actions keystore cache fallback (failing fast if any secret is missing), keeping the public repository safe while guaranteeing every `com.editerya` Release APK upgrades cleanly in-place over previous versions.
   - Every CI run executes `./gradlew testDebugUnitTest` followed by `./gradlew assembleRelease` (R8 minification + resource shrinking, `arm64-v8a` only) and runs binary verification confirming `com.editerya`, FFmpeg 9.x, 10-bit `libx265`, `libass`, Sherpa-ONNX, LiteRT-LM, valid APK signing certificate, zero unwanted ABIs, and zero legacy libraries.
   - To avoid GitHub Actions artifact storage quotas, the workflow uploads **zero** Actions APK/ZIP artifacts and publishes the verified R8 Release APK directly to GitHub Releases as the latest release (`make_latest: "true"`).
