@@ -6,9 +6,12 @@
 
 [![v2.4.5](https://img.shields.io/badge/v2.4.5-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.5)
 [![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.5)
-[![Zero Permissions - 100% Offline](https://img.shields.io/badge/Zero_Permissions-100%25_Offline-1976D2?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.5)
 
-<br/>
+<p>
+  <a href="#why-editerya">
+    <img src="https://img.shields.io/badge/ZERO_PERMISSIONS-100%25_OFFLINE_%C2%B7_NO_ADS_%C2%B7_NO_TRACKING-0D9488?style=for-the-badge&labelColor=0F172A&logo=adguard&logoColor=2DD4BF" alt="Zero Permissions · 100% Offline · No Ads · No Tracking" height="36" />
+  </a>
+</p>
 
 <a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.5/Editerya.apk">
   <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.5)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.5" height="64" />
@@ -26,9 +29,9 @@
 ## Screenshots
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/studio-workspace.jpg"><img src="docs/screenshots/studio-workspace.jpg" width="32%" alt="Studio Workspace — Desktop-Grade Media Studio" /></a>
-  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/precision-trimming.jpg"><img src="docs/screenshots/precision-trimming.jpg" width="32%" alt="Precision Trimming — Frame-Accurate 10-Bit Cut" /></a>
-  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/adaptive-2pass-abr.jpg"><img src="docs/screenshots/adaptive-2pass-abr.jpg" width="32%" alt="Adaptive 2-Pass ABR — Exact File Sizes, First Try" /></a>
+  <a href="docs/screenshots/studio-workspace.jpg"><img src="docs/screenshots/studio-workspace.jpg" width="32%" alt="Studio Workspace — Desktop-Grade Media Studio" /></a>
+  <a href="docs/screenshots/precision-trimming.jpg"><img src="docs/screenshots/precision-trimming.jpg" width="32%" alt="Precision Trimming — Frame-Accurate 10-Bit Cut" /></a>
+  <a href="docs/screenshots/adaptive-2pass-abr.jpg"><img src="docs/screenshots/adaptive-2pass-abr.jpg" width="32%" alt="Adaptive 2-Pass ABR — Exact File Sizes, First Try" /></a>
 </p>
 
 <p align="center">
@@ -39,12 +42,12 @@
 
 ## Why Editerya?
 
+🛡️ **Zero permissions & 100% offline privacy** — No gallery, storage, or account permissions required; every compression, 10-bit HDR trim, and AI subtitle runs locally on-device with zero cloud uploads, zero ads, and zero tracking (optional offline AI models download straight into private app storage and clean up automatically on uninstall).<br/>
 ✅ **Exact file sizes, first try** — Hit Discord, WhatsApp, Gmail, or custom MB targets with adaptive 2-pass ABR.<br/>
 ✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
 ✅ **Intact 10-bit HDR color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata or cleanly tone-map to 8-bit SDR.<br/>
 ✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 surface pipeline with instant FFmpeg fallback.<br/>
-✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45-language translation with zero cloud uploads.<br/>
-✅ **Zero storage permissions** — Models download in parallel into private app storage and clean up automatically on uninstall.<br/>
+✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45-language translation running completely on your phone.<br/>
 ✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
 ✅ **Cream & Cello editorial UI** — Warm, crisp 120Hz Jetpack Compose studio with full English & Turkish support.
 
