@@ -216,41 +216,43 @@ jobs:
             exit 1
           fi
 
-      - name: Release Keystore Onbellegi (Guncellenebilir APK)
-        uses: actions/cache@v5
-        with:
-          path: my-upload-key.jks
-          key: release-upload-keystore-stable-v1
-
-      - name: Release Keystore Hazirla
+      - name: Release Keystore Hazirla (Kalici GitHub Secret)
         env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
-          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "${KEYSTORE_B64}" ]; then
-            echo "${KEYSTORE_B64}" | base64 -d > my-upload-key.jks
-            echo "Release keystore GitHub Secret uzerinden yuklendi."
-          elif [ -f my-upload-key.jks ]; then
-            echo "Mevcut sabit release keystore onbellekten geri yuklendi (guncellenebilir APK)."
+          set -e
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            if [ -z "${SECRET_KEYSTORE_B64}" ] || [ -z "${SECRET_STORE_PASS}" ] || [ -z "${SECRET_KEY_PASS}" ]; then
+              echo "::error::KRITIK HATA: RELEASE_KEYSTORE_BASE64, STORE_PASSWORD veya KEY_PASSWORD GitHub Secret eksik! Gecici anahtar uretimi engellendi."
+              exit 1
+            fi
+            KEYSTORE_FILE="${RUNNER_TEMP}/my-upload-key.jks"
+            printf '%s' "${SECRET_KEYSTORE_B64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_FILE}"
+            chmod 600 "${KEYSTORE_FILE}"
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASS}" >> "${GITHUB_ENV}"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASS}" >> "${GITHUB_ENV}"
+            echo "Kalici release keystore GitHub Secret uzerinden yuklendi (onbelleksiz)."
           else
+            KEYSTORE_FILE="${RUNNER_TEMP}/pr-ephemeral.jks"
             keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
-              -storepass "${STORE_PASSWORD}" \
-              -keypass "${KEY_PASSWORD}" \
+              -keystore "${KEYSTORE_FILE}" \
+              -storepass "pr-ephemeral" \
+              -keypass "pr-ephemeral" \
               -alias upload \
               -keyalg RSA \
               -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Editerya Release,O=Editerya,C=US"
-            echo "Yeni sabit release keystore olusturuldu ve sonraki derlemeler icin onbellege alinacak."
+              -validity 1 \
+              -dname "CN=Editerya PR Check,O=Editerya,C=US"
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "STORE_PASSWORD=pr-ephemeral" >> "${GITHUB_ENV}"
+            echo "KEY_PASSWORD=pr-ephemeral" >> "${GITHUB_ENV}"
+            echo "PR derleme dogrulamasi icin tek kullanimlik gecici anahtar olusturuldu (yayinlanmaz)."
           fi
 
       - name: APK Derle (Release · R8 Optimize)
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         run: |
           GRADLE_EXTRA_ARGS=""
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -262,6 +264,11 @@ jobs:
           else
             gradle assembleRelease ${GRADLE_EXTRA_ARGS} --stacktrace
           fi
+
+      - name: Gecici Keystore Dosyasini Temizle
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/my-upload-key.jks" "${RUNNER_TEMP}/pr-ephemeral.jks"
 
       - name: APK Dosyasini Yeniden Adlandir
         run: |
