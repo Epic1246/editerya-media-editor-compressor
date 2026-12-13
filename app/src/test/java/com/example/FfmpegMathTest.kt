@@ -1658,7 +1658,7 @@ class FfmpegMathTest {
             bitDepth = BitDepthOption.BIT_8,
             resolution = ResolutionOption.ORIGINAL,
             fps = FpsOption.ORIGINAL,
-            preset = PresetOption.MEDIUM,
+            preset = PresetOption.SLOW,
             audioBitrateInput = "128"
         )
 
