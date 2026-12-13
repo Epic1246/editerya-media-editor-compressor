@@ -63,7 +63,9 @@ class CpuTopologyTest {
             strings = TurkishStrings,
             cpuTopology = topo
         )
-        assertTrue(h265Steps[0].args.contains("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/pass.log"))
+        val x265Params = h265Steps[0].args[h265Steps[0].args.indexOf("-x265-params") + 1]
+        assertTrue(x265Params.startsWith("log-level=warning:pools=+:open-gop=0:repeat-headers=1:"))
+        assertTrue(x265Params.contains("pass=1:stats=/tmp/pass.log"))
 
         val h264Steps = FfmpegMath.buildFfmpegSteps(
             media = sampleMedia(),
@@ -215,7 +217,8 @@ class CpuTopologyTest {
             cpuTopology = topo,
             liveAllowedCpuCount = 4
         )
-        assertTrue(h265ClampedSteps[0].args.contains("log-level=warning:pools=8:open-gop=0:repeat-headers=1"))
+        val clampedX265Params = h265ClampedSteps[0].args[h265ClampedSteps[0].args.indexOf("-x265-params") + 1]
+        assertTrue(clampedX265Params.startsWith("log-level=warning:pools=8:open-gop=0:repeat-headers=1"))
     }
 
     @Test
