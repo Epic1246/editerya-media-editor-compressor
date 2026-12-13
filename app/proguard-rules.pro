@@ -7,7 +7,7 @@
 -dontwarn com.arthenica.smartexception.**
 
 # Keep custom JNI bridge matching exact C symbols in app/src/main/cpp/cpu_affinity.c
--keep class com.example.service.NativeCpuAffinity {
+-keep class com.editerya.service.NativeCpuAffinity {
     *;
 }
 

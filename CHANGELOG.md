@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.4.8
+- **Clean `com.editerya` Package, Namespace & JNI Migration:** Migrated all Kotlin source/test packages, Android `namespace`, ProGuard keep rule, internal service `ACTION_*` constants, and all 11 native C JNI symbols (`Java_com_editerya_service_NativeCpuAffinity_*`) cleanly from legacy `com.example` to `com.editerya` while keeping `applicationId = "com.editerya"`, DataStore storage, FileProvider authorities, and permanent APK signing 100% upgrade-compatible.
+- **Expandable Subtitle Font Picker + Arabic & Asian Script Support:**
+  - Preserved the clean 3-card subtitle font row (`Roboto`, `Montserrat`, `PT Serif`) and added a sleek expandable downward-chevron toggle revealing 6 additional curated static bold fonts (`Poppins`, `Barlow Condensed`, `Ubuntu`, `IBM Plex Sans Arabic`, `Kanit`, `IBM Plex Mono`).
+  - Added Android system font directory fallback (`/system/fonts`, `/product/fonts`) after bundled fonts in FFmpeg `libass` fontconfig registration so Arabic (RTL), Persian, Chinese, Japanese, Korean, Hindi, Thai, and Hebrew render cleanly across Live Preview, MediaCodec Hardsub, and FFmpeg `libass` Hardsub with zero APK bloat.
+- **Refined App Icon & README Header:** Removed the curved stroke drawn under the pencil in `ic_launcher_editorial_pencil.png` and all legacy mipmap densities while preserving the filmstrip and pencil pixel-for-pixel, and updated the README title to single-line `Editerya Media Editor & Compressor`.
+
 ## v2.4.7
 - **Automatic 10-Bit → 8-Bit Color Preservation (FFmpeg + MediaCodec Sweet Spot):**
   - **MediaCodec Hardware Turbo:** Routed all HDR → 8-bit SDR encodes unconditionally to Media3's zero-copy **OpenGL ES 3.0 GPU tone-mapping shader** (`HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL`), bypassing Qualcomm/OEM decoder `KEY_COLOR_TRANSFER_REQUEST` washout (~0–5% GPU overhead, 0% on SDR), and stamped explicit BT.709 SDR color tags across every tier (`DirectMediaCodecTranscoder` + `CleanHardwareEncoderFactory`).
