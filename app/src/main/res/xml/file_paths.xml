@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="movies_editerya" path="Movies/Editerya/" />
+    <external-path name="music_editerya" path="Music/Editerya/" />
+    <external-path name="pictures_editerya" path="Pictures/Editerya/" />
+    <external-path name="downloads_editerya" path="Download/Editerya/" />
+    <external-files-path name="app_external_files" path="." />
+    <cache-path name="fflab_cache" path="." />
+</paths>

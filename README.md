@@ -1,0 +1,80 @@
+<div align="center">
+
+# Editerya Media Studio
+
+**Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
+
+[![v2.4.4](https://img.shields.io/badge/v2.4.4-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.4)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.4)
+[![Zero Permissions - 100% Offline](https://img.shields.io/badge/Zero_Permissions-100%25_Offline-1976D2?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.4)
+
+<br/>
+
+<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.4/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.4)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.4" height="64" />
+</a>
+
+<br/>
+<br/>
+
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.4">Release v2.4.4 (Signed APK &amp; Source Code ZIP)</a></sub>
+
+</div>
+
+---
+
+## Screenshots
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/studio-workspace.jpg"><img src="docs/screenshots/studio-workspace.jpg" width="32%" alt="Studio Workspace — Desktop-Grade Media Studio" /></a>
+  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/precision-trimming.jpg"><img src="docs/screenshots/precision-trimming.jpg" width="32%" alt="Precision Trimming — Frame-Accurate 10-Bit Cut" /></a>
+  <a href="https://raw.githubusercontent.com/Cres246/editerya-media-editor-compressor/main/docs/screenshots/adaptive-2pass-abr.jpg"><img src="docs/screenshots/adaptive-2pass-abr.jpg" width="32%" alt="Adaptive 2-Pass ABR — Exact File Sizes, First Try" /></a>
+</p>
+
+<p align="center">
+  <sub>Click any screenshot to open full resolution and zoom.</sub>
+</p>
+
+---
+
+## Why Editerya?
+
+✅ **Exact file sizes, first try** — Hit Discord, WhatsApp, Gmail, or custom MB targets with adaptive 2-pass ABR.<br/>
+✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
+✅ **Intact 10-bit HDR color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata or cleanly tone-map to 8-bit SDR.<br/>
+✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 surface pipeline with instant FFmpeg fallback.<br/>
+✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45-language translation with zero cloud uploads.<br/>
+✅ **Zero storage permissions** — Models download in parallel into private app storage and clean up automatically on uninstall.<br/>
+✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
+✅ **Cream & Cello editorial UI** — Warm, crisp 120Hz Jetpack Compose studio with full English & Turkish support.
+
+---
+
+## Tech Highlights
+
+- **Engine:** `FFmpeg 9.0.x` (`ffmpeg-kit-next`) · `NDK r30 Clang 21` · `-O3` · `LTO-O3` · `Zero-PLT` · `16 KB ELF`
+- **ARM64 SIMD:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `libzimg`
+- **Isolation:** Headless `:encoder` & `:turbo` processes · Full-core affinity · `256 KB` buffered `ffkitsaf:` · `Scudo` tuning
+- **Hardware:** `Media3 Transformer` · `DirectMediaCodec` EGL Surface · `zscale` Hable `HDR→SDR`
+- **Offline AI:** `Silero VAD` · `Smart-Turn v3.2` · `Parakeet Ultra 0.6B` · `Qwen3-ASR 0.6B` · `Balbal-v2-Manas` · `Hy-MT3-1.8B INT8` (`LiteRT-LM`)
+- **Background:** `mediaProcessing` & `dataSync` foreground services · Parallel `HTTP Range` resume · Sliding `PARTIAL_WAKE_LOCK`
+- **UI & Packaging:** `Jetpack Compose` · `120Hz` draw-phase animations · Bilingual (`EN` / `TR`) · R8 `arm64-v8a` · Permanent signed `com.editerya`
+
+---
+
+
+## Licenses & Open-Source Attribution
+
+Editerya is distributed under **GNU GPL-3.0-or-later** (`SPDX-License-Identifier: GPL-3.0-or-later`) due to bundled GPL encoders (`libx264`, `libx265`). See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full notices.
+
+| Component | Purpose | License |
+| :--- | :--- | :--- |
+| **FFmpeg & `ffmpeg-kit-next`** | Core transcoding, muxing, `ffprobe`, `libass`, `libzimg` | LGPL / GPLv3 |
+| **`libx264` & `libx265`** | H.264 & 10-bit HEVC software encoders | GPLv2+ |
+| **AndroidX Media3 & Jetpack Compose** | Hardware Transformer, ExoPlayer, 120Hz UI | Apache 2.0 |
+| **Sherpa-ONNX & ONNX Runtime** | On-device ASR & VAD inference | Apache 2.0 / MIT |
+| **Silero VAD & Smart-Turn v3.2** | Voice activity & natural turn segmentation | MIT / BSD-2 |
+| **Parakeet Ultra 0.6B** | English + 24 European languages ASR | CC BY 4.0 |
+| **Qwen3-ASR 0.6B & Balbal-v2-Manas** | Asian/MENA & Turkish specialist ASR | Apache 2.0 / MIT |
+| **Tencent Hy-MT3-1.8B & LiteRT-LM** | Offline 102-language contextual translation | Apache 2.0 |
+

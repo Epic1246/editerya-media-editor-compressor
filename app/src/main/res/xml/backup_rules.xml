@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="datastore/fflab_prefs.preferences_pb" />
+    <exclude domain="file" path="ai_models" />
+    <exclude domain="file" path="ai_models_tmp" />
+</full-backup-content>

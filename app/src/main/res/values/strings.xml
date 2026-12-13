@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Editerya</string>
+    <string name="app_tagline">Lossless Trim · 2-Pass · 10-Bit FFmpeg Studio</string>
+    <string name="pick_gallery_video">Gallery (Video)</string>
+    <string name="pick_any_file">Pick File (MKV / Movie)</string>
+    <string name="change_file">Change</string>
+    <string name="share_hint">You can open files directly via Share → Editerya from Gallery or File Manager.</string>
+    <string name="notification_channel_name">Media Processing</string>
+    <string name="notification_channel_desc">FFmpeg transcoding and trimming progress notification</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_start">Start Processing</string>
+    <string name="action_open">Play / Open</string>
+    <string name="action_share">Share</string>
+    <string name="action_new_task">New Task</string>
+    <string name="action_back">Back</string>
+    <string name="history_title">Recent Outputs</string>
+    <string name="history_empty">No processed files yet. Select a video to get started.</string>
+    <string name="output_folder_label">Output Folder: Movies/Editerya</string>
+</resources>

@@ -1,0 +1,26 @@
+# Changelog
+
+## v2.4.4
+- **Build & Packaging Hygiene:** Removed unused Gradle plugins and template dependencies from the build configuration, renamed the base app theme to `Theme.Editerya`, and standardized release packaging metadata with zero runtime or performance changes.
+
+## v2.4.3
+- **Public Repository Launch & Documentation:** Added `CONTRIBUTING.md`, `SECURITY.md`, clickable full-resolution README showcase screenshots (`docs/screenshots/`), and direct Release APK download badge.
+
+## v2.4.2
+- **Refined Editorial App Icon:** Centered and widened the hand-drawn filmstrip, slimmed the wooden editorial pencil, thickened the charcoal sketch linework, and lifted the warm Cream & Cello tones across the adaptive icon and all launcher mipmap densities.
+
+## v2.4.1
+- **Original Cream & Cello Theme:** Restored the signature single Cream & Cello daylight theme without extra theme selectors.
+- **Zero-Permission Private AI Storage & Parallel Downloads:** Removed folder/file SAF linking; all 16 offline subtitle models download simultaneously in parallel into private app storage (`filesDir/ai_models/`) and clean up automatically on uninstall.
+- **Unified Auto Subtitles Language Chips:** Both Turkish and English UIs support a customizable persistent 2nd quick language (defaulting to Turkish in TR UI, German in EN UI) and replace the Original output chip directly with a clean `No Translation` / `Çeviri Yok` chip.
+- **Documentation & Licensing:** Full GNU GPL-3.0 `LICENSE`, `THIRD_PARTY_LICENSES.md`, `CHANGELOG.md`, and concise `README.md`.
+
+## v2.3.0
+- **Permanent Package & Signing:** Migrated `applicationId` to `com.editerya` with permanent upgradeable Release signing.
+- **OEM-Aware Startup Guard:** Displays OEM App Launch step exclusively on phones that ship an OEM startup manager, bound to `firstInstallTime` with Auto Backup exclusion.
+- **Background AI Model Downloads:** Added `dataSync` foreground download service with WakeLock and HTTP Range resume.
+- **Cross-Device Compatibility:** Added optional Mali/PowerVR GPU declarations and API 24–28 storage fallbacks.
+
+## v2.2.0
+- **4K HEVC 10-bit & Subtitle Safety:** Fixed 29-subtitle `mov_text` OOM (`-12`) via automatic MKV routing, closed-GOP `libx265`, HDR10 VUI/SEI preservation, and `zscale` Hable 8-bit SDR tone-mapping.
+- **Custom FFmpeg Expansion:** Verified and fixed multi-step commands, filtergraphs, and `ffprobe` inspection.
