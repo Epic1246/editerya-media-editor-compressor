@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.4.18
+- **14px S-Curved Play-Triangle App Icon Refinement (Adaptive + Legacy Densities):**
+  - Thickened the play-triangle outline along the sharpened pencil seam to `14px` while preserving the original subtle S-curved peeling contour and keeping all background, wood-grain, pencil-barrel, and graphite-highlight pixels bit-identical (`drawable-nodpi/ic_launcher_editorial_pencil.png` + all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and round launcher assets).
+- **Open-Source Credits Dialog Scroll Indicator & Clean Balbal Label (`MainActivity`, `AppLocalization`):**
+  - Added a subtle bottom fade and tappable downward arrow indicator in `OpenSourceCreditsDialog` whenever more credit cards remain below the viewport, smoothly scrolling down on tap and hiding automatically at the bottom.
+  - Cleaned up the `Balbal-v2-Manas` section header in both Turkish and English by removing the `(İsteğe Bağlı Model)` / `(Optional Model)` parenthetical.
+
 ## v2.4.17
 - **New Terracotta Editorial Pencil App Icon (Adaptive + Legacy Densities):**
   - Replaced the launcher icon with the new high-contrast warm terracotta-orange editorial pencil artwork without modifying any original textures or inner background, framed cleanly for Android's `108dp` Adaptive Icon standard (`drawable-nodpi/ic_launcher_editorial_pencil.png` + matching terracotta `ic_launcher_background.xml`) and regenerated all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets for crisp legibility even at small launcher icon sizes.

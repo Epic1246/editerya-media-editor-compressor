@@ -40,8 +40,8 @@ android {
     applicationId = "com.editerya"
     minSdk = 24
     targetSdk = 36
-    versionCode = 21
-    versionName = "2.4.17"
+    versionCode = 22
+    versionName = "2.4.18"
 
     buildConfigField("boolean", "CUSTOM_ARM64_SIMD_FFMPEG", useCustomSimdFfmpeg.toString())
     buildConfigField("boolean", "AI_SUBTITLE_NATIVE_BUNDLED", "true")

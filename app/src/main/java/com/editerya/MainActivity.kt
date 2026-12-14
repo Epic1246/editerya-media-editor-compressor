@@ -22,9 +22,12 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -46,12 +49,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -69,16 +74,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -98,6 +107,7 @@ import com.editerya.domain.EncodingState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.editerya.domain.LanguagePreference
 import com.editerya.domain.LocalAppStrings
@@ -1106,109 +1116,179 @@ private fun OpenSourceCreditsDialog(
             }
         },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                val runtimeFfmpegVer by produceState<String?>(initialValue = null) {
-                    value = withContext(Dispatchers.IO) {
-                        FfmpegEngine.getRuntimeFfmpegVersion()
-                    }
-                }
-                val simdProfile = remember {
-                    CpuSimdProfile.detect(NativeCpuAffinity::getArm64SimdMask)
-                }
-                val activeEncoderSimd by produceState(initialValue = FfmpegEngine.getCachedActiveEncoderSimd()) {
-                    if (value == null && EncodingJobController.state.value !is EncodingState.Running) {
+            val scrollState = rememberScrollState()
+            val coroutineScope = rememberCoroutineScope()
+            val canScrollDown by remember {
+                derivedStateOf { scrollState.maxValue > 0 && scrollState.value < scrollState.maxValue - 4 }
+            }
+            val surfaceColor = MaterialTheme.colorScheme.surface
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val runtimeFfmpegVer by produceState<String?>(initialValue = null) {
                         value = withContext(Dispatchers.IO) {
-                            FfmpegEngine.probeActiveEncoderSimd()
+                            FfmpegEngine.getRuntimeFfmpegVersion()
+                        }
+                    }
+                    val simdProfile = remember {
+                        CpuSimdProfile.detect(NativeCpuAffinity::getArm64SimdMask)
+                    }
+                    val activeEncoderSimd by produceState(initialValue = FfmpegEngine.getCachedActiveEncoderSimd()) {
+                        if (value == null && EncodingJobController.state.value !is EncodingState.Running) {
+                            value = withContext(Dispatchers.IO) {
+                                FfmpegEngine.probeActiveEncoderSimd()
+                            }
+                        }
+                    }
+                    val runtimeVersionTag = remember(runtimeFfmpegVer) {
+                        runtimeFfmpegVer
+                            ?.trim()
+                            ?.removePrefix("v")
+                            ?.removePrefix("n")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { "v$it" }
+                    }
+                    val simdExtraNote = remember(simdProfile, activeEncoderSimd) {
+                        buildList {
+                            add("CPU SIMD: ${simdProfile.summaryLabel()}")
+                            activeEncoderSimd?.x264Caps?.takeIf { it.isNotBlank() }?.let { add("x264: $it") }
+                            activeEncoderSimd?.x265Caps?.takeIf { it.isNotBlank() }?.let { add("x265: $it") }
+                        }.joinToString("\n")
+                    }
+                    CreditEntryCard(
+                        sectionLabel = strings.creditsCoreSectionLabel,
+                        libraryName = "FFmpeg",
+                        authorLine = strings.creditsCoreCreators,
+                        extraNote = strings.creditsCoreEncoders,
+                        borderColor = extColors.subtleBorder
+                    )
+                    if (BuildConfig.CUSTOM_ARM64_SIMD_FFMPEG) {
+                        CreditEntryCard(
+                            sectionLabel = strings.creditsNextLibSectionLabel,
+                            libraryName = "FFmpegKit Next (Full GPL · ARM64-O3)",
+                            packageTag = buildString {
+                                append("arthenica/ffmpeg-kit-next")
+                                if (runtimeVersionTag != null) {
+                                    append(" · ")
+                                    append(runtimeVersionTag)
+                                }
+                                append(" · Runtime SIMD")
+                            },
+                            authorLine = strings.creditsOriginalLibCreator,
+                            extraNote = simdExtraNote,
+                            borderColor = extColors.subtleBorder
+                        )
+                    } else {
+                        CreditEntryCard(
+                            sectionLabel = strings.creditsOriginalLibSectionLabel,
+                            libraryName = "FFmpegKit",
+                            packageTag = if (runtimeVersionTag != null) {
+                                "arthenica/ffmpeg-kit · $runtimeVersionTag"
+                            } else {
+                                "arthenica/ffmpeg-kit"
+                            },
+                            authorLine = strings.creditsOriginalLibCreator,
+                            borderColor = extColors.subtleBorder
+                        )
+                        CreditEntryCard(
+                            sectionLabel = strings.creditsForkSectionLabel,
+                            libraryName = "FFmpegKit Maintained (Full GPL)",
+                            packageTag = "dev.ffmpegkit-maintained · v8.1.9",
+                            authorLine = strings.creditsForkMaintainer,
+                            extraNote = simdExtraNote,
+                            borderColor = extColors.subtleBorder
+                        )
+                    }
+                    CreditEntryCard(
+                        sectionLabel = strings.creditsMedia3SectionLabel,
+                        libraryName = "AndroidX Media3 Transformer",
+                        packageTag = "androidx.media3 · v1.11.1",
+                        authorLine = strings.creditsMedia3Author,
+                        borderColor = extColors.subtleBorder
+                    )
+                    CreditEntryCard(
+                        sectionLabel = strings.creditsAiEnginesSectionLabel,
+                        libraryName = "Sherpa-ONNX · ONNX Runtime · LiteRT-LM",
+                        packageTag = "k2-fsa/sherpa-onnx · microsoft/onnxruntime · google-ai-edge/LiteRT-LM",
+                        authorLine = strings.creditsAiEnginesAuthor,
+                        extraNote = strings.creditsAiEnginesExtraNote,
+                        borderColor = extColors.subtleBorder
+                    )
+                    CreditEntryCard(
+                        sectionLabel = strings.creditsBalbalSectionLabel,
+                        libraryName = "Balbal-v2-Manas (Eray Yapağcı)",
+                        packageTag = "erayyapagci/balbal-v2-manas · balbal Community License 1.1",
+                        authorLine = strings.creditsBalbalAuthor,
+                        extraNote = strings.creditsBalbalExtraNote,
+                        borderColor = extColors.subtleBorder
+                    )
+                }
+                AnimatedVisibility(
+                    visible = canScrollDown,
+                    enter = fadeIn(animationSpec = tween(160)),
+                    exit = fadeOut(animationSpec = tween(160)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        surfaceColor.copy(alpha = 0.88f),
+                                        surfaceColor
+                                    )
+                                )
+                            )
+                            .padding(top = 18.dp, bottom = 2.dp),
+                        contentAlignment = Alignment.BottomCenter
+                    ) {
+                        Surface(
+                            onClick = {
+                                val step = if (scrollState.viewportSize > 0) {
+                                    (scrollState.viewportSize * 0.85f).toInt().coerceAtLeast(240)
+                                } else {
+                                    scrollState.maxValue
+                                }
+                                val rawTarget = (scrollState.value + step).coerceAtMost(scrollState.maxValue)
+                                val target = if (scrollState.maxValue - rawTarget < 120) {
+                                    scrollState.maxValue
+                                } else {
+                                    rawTarget
+                                }
+                                coroutineScope.launch {
+                                    scrollState.animateScrollTo(
+                                        value = target,
+                                        animationSpec = tween(durationMillis = 340)
+                                    )
+                                }
+                            },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .testTag("credits_scroll_down_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = strings.creditsScrollDownCd,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                 }
-                val runtimeVersionTag = remember(runtimeFfmpegVer) {
-                    runtimeFfmpegVer
-                        ?.trim()
-                        ?.removePrefix("v")
-                        ?.removePrefix("n")
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { "v$it" }
-                }
-                val simdExtraNote = remember(simdProfile, activeEncoderSimd) {
-                    buildList {
-                        add("CPU SIMD: ${simdProfile.summaryLabel()}")
-                        activeEncoderSimd?.x264Caps?.takeIf { it.isNotBlank() }?.let { add("x264: $it") }
-                        activeEncoderSimd?.x265Caps?.takeIf { it.isNotBlank() }?.let { add("x265: $it") }
-                    }.joinToString("\n")
-                }
-                CreditEntryCard(
-                    sectionLabel = strings.creditsCoreSectionLabel,
-                    libraryName = "FFmpeg",
-                    authorLine = strings.creditsCoreCreators,
-                    extraNote = strings.creditsCoreEncoders,
-                    borderColor = extColors.subtleBorder
-                )
-                if (BuildConfig.CUSTOM_ARM64_SIMD_FFMPEG) {
-                    CreditEntryCard(
-                        sectionLabel = strings.creditsNextLibSectionLabel,
-                        libraryName = "FFmpegKit Next (Full GPL · ARM64-O3)",
-                        packageTag = buildString {
-                            append("arthenica/ffmpeg-kit-next")
-                            if (runtimeVersionTag != null) {
-                                append(" · ")
-                                append(runtimeVersionTag)
-                            }
-                            append(" · Runtime SIMD")
-                        },
-                        authorLine = strings.creditsOriginalLibCreator,
-                        extraNote = simdExtraNote,
-                        borderColor = extColors.subtleBorder
-                    )
-                } else {
-                    CreditEntryCard(
-                        sectionLabel = strings.creditsOriginalLibSectionLabel,
-                        libraryName = "FFmpegKit",
-                        packageTag = if (runtimeVersionTag != null) {
-                            "arthenica/ffmpeg-kit · $runtimeVersionTag"
-                        } else {
-                            "arthenica/ffmpeg-kit"
-                        },
-                        authorLine = strings.creditsOriginalLibCreator,
-                        borderColor = extColors.subtleBorder
-                    )
-                    CreditEntryCard(
-                        sectionLabel = strings.creditsForkSectionLabel,
-                        libraryName = "FFmpegKit Maintained (Full GPL)",
-                        packageTag = "dev.ffmpegkit-maintained · v8.1.9",
-                        authorLine = strings.creditsForkMaintainer,
-                        extraNote = simdExtraNote,
-                        borderColor = extColors.subtleBorder
-                    )
-                }
-                CreditEntryCard(
-                    sectionLabel = strings.creditsMedia3SectionLabel,
-                    libraryName = "AndroidX Media3 Transformer",
-                    packageTag = "androidx.media3 · v1.11.1",
-                    authorLine = strings.creditsMedia3Author,
-                    borderColor = extColors.subtleBorder
-                )
-                CreditEntryCard(
-                    sectionLabel = strings.creditsAiEnginesSectionLabel,
-                    libraryName = "Sherpa-ONNX · ONNX Runtime · LiteRT-LM",
-                    packageTag = "k2-fsa/sherpa-onnx · microsoft/onnxruntime · google-ai-edge/LiteRT-LM",
-                    authorLine = strings.creditsAiEnginesAuthor,
-                    extraNote = strings.creditsAiEnginesExtraNote,
-                    borderColor = extColors.subtleBorder
-                )
-                CreditEntryCard(
-                    sectionLabel = strings.creditsBalbalSectionLabel,
-                    libraryName = "Balbal-v2-Manas (Eray Yapağcı)",
-                    packageTag = "erayyapagci/balbal-v2-manas · balbal Community License 1.1",
-                    authorLine = strings.creditsBalbalAuthor,
-                    extraNote = strings.creditsBalbalExtraNote,
-                    borderColor = extColors.subtleBorder
-                )
             }
         },
         confirmButton = {

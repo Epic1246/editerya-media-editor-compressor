@@ -155,6 +155,7 @@ interface AppStrings {
     val creditsBalbalSectionLabel: String
     val creditsBalbalAuthor: String
     val creditsBalbalExtraNote: String
+    val creditsScrollDownCd: String
     val actionClose: String
 
     // Common actions & intent choosers
@@ -778,11 +779,12 @@ object TurkishStrings : AppStrings {
             "Qwen3-ASR 0.6B (Apache 2.0) · Tencent Hy-MT3-1.8B (Apache 2.0)"
     override val creditsAiEnginesExtraNote =
         "AI model ağırlıkları APK'ya gömülmez; kullanıcı isterse cihazdaki özel uygulama depolamasına indirilir."
-    override val creditsBalbalSectionLabel = "Türkçe Konuşma Tanıma (İsteğe Bağlı Model)"
+    override val creditsBalbalSectionLabel = "Türkçe Konuşma Tanıma"
     override val creditsBalbalAuthor =
         "Speech recognition by balbal-v2-manas (Eray Yapağcı) · Powered by balbal (github.com/erayyap/balbal)"
     override val creditsBalbalExtraNote =
         "Kod: Apache 2.0 · Ağırlıklar: balbal Community License 1.1 (araştırma, ticari olmayan kullanım ve uygun küçük işletmeler için ücretsiz). The encoder was initialized from NVIDIA's stt_en_fastconformer_ctc_large (CC BY 4.0)."
+    override val creditsScrollDownCd = "Aşağı kaydır"
     override val actionClose = "Kapat"
 
     override val actionBack = "Geri"
@@ -1467,11 +1469,12 @@ object EnglishStrings : AppStrings {
             "Qwen3-ASR 0.6B (Apache 2.0) · Tencent Hy-MT3-1.8B (Apache 2.0)"
     override val creditsAiEnginesExtraNote =
         "AI model weights are not bundled in the APK; they are downloaded optionally on-demand into private app storage."
-    override val creditsBalbalSectionLabel = "Turkish Speech Recognition (Optional Model)"
+    override val creditsBalbalSectionLabel = "Turkish Speech Recognition"
     override val creditsBalbalAuthor =
         "Speech recognition by balbal-v2-manas (Eray Yapağcı) · Powered by balbal (github.com/erayyap/balbal)"
     override val creditsBalbalExtraNote =
         "Code: Apache 2.0 · Weights: balbal Community License 1.1 (free for research, non-commercial use, and qualifying small businesses). The encoder was initialized from NVIDIA's stt_en_fastconformer_ctc_large (CC BY 4.0)."
+    override val creditsScrollDownCd = "Scroll down"
     override val actionClose = "Close"
 
     override val actionBack = "Back"

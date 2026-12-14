@@ -206,6 +206,9 @@ class Media3TurboEngineTest {
             assertTrue(strings.creditsAiEnginesExtraNote.isNotBlank())
 
             assertTrue(strings.creditsBalbalSectionLabel.isNotBlank())
+            assertFalse(strings.creditsBalbalSectionLabel.contains("Optional Model", ignoreCase = true))
+            assertFalse(strings.creditsBalbalSectionLabel.contains("İsteğe Bağlı Model", ignoreCase = true))
+            assertTrue(strings.creditsScrollDownCd.isNotBlank())
             assertTrue(strings.creditsBalbalAuthor.contains("Speech recognition by balbal-v2-manas (Eray Yapağcı)"))
             assertTrue(strings.creditsBalbalAuthor.contains("Powered by balbal"))
             assertTrue(strings.creditsBalbalAuthor.contains("github.com/erayyap/balbal"))
