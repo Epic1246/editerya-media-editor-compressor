@@ -20,6 +20,7 @@ import com.editerya.domain.ActiveEncoderSimdReport
 import com.editerya.domain.AppLanguageController
 import com.editerya.domain.EncoderCapabilities
 import com.editerya.domain.FfmpegMath
+import com.editerya.domain.HdrSdrColorScience
 import com.editerya.domain.KeyframePointResult
 import com.editerya.domain.MediaInfo
 import com.editerya.domain.ModeConfigState
@@ -1227,19 +1228,75 @@ object FfmpegEngine {
                 }
             }
 
-            val zscaleSession = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-h", "filter=zscale"))
-            val zscaleOut = buildString {
-                append(zscaleSession.getAllLogsAsString().orEmpty())
-                append('\n')
-                append(zscaleSession.getOutput().orEmpty())
-            }
-            val zscaleSupported = when {
-                zscaleOut.contains("Unknown filter", ignoreCase = true) -> false
-                zscaleOut.contains("Filter zscale", ignoreCase = true) ||
-                    zscaleOut.contains("zscale AVOptions", ignoreCase = true) ||
-                    zscaleOut.contains("npl", ignoreCase = true) -> true
-                zscaleOut.isBlank() -> BuildConfig.CUSTOM_ARM64_SIMD_FFMPEG
-                else -> false
+            // FFmpeg 9 (`ffmpeg-kit-next`) may print `-h filter=zscale` to POSIX stdout instead of
+            // av_log. Verify both zscale+tonemap and zscale+lut3d directly via tiny ~15ms 1-frame
+            // null tests on 64x64 10-bit BT.2020 PQ rawvideo so runtime support is 100% real.
+            val zscaleTestSession = FFmpegKit.executeWithArguments(
+                arrayOf(
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-f", "rawvideo",
+                    "-pix_fmt", "yuv420p10le",
+                    "-s", "64x64",
+                    "-r", "1",
+                    "-color_primaries", "bt2020",
+                    "-color_trc", "smpte2084",
+                    "-colorspace", "bt2020nc",
+                    "-color_range", "tv",
+                    "-i", "/dev/zero",
+                    "-frames:v", "1",
+                    "-vf",
+                    "zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=203," +
+                        "format=gbrpf32le," +
+                        "tonemap=tonemap=mobius:param=0.50:desat=0:peak=4.93," +
+                        "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
+                        "format=yuv420p",
+                    "-f", "null",
+                    "/dev/null"
+                )
+            )
+            val zscaleSupported = ReturnCode.isSuccess(zscaleTestSession.getReturnCode())
+
+            val lut3dSupported = if (zscaleSupported) {
+                var probeLutFile: File? = null
+                try {
+                    probeLutFile = File.createTempFile("fflab_lut3d_probe_", ".cube")
+                    HdrSdrColorScience.writeIdentityProbeCubeLut(probeLutFile)
+                    val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(probeLutFile.absolutePath)
+                    val lutSession = FFmpegKit.executeWithArguments(
+                        arrayOf(
+                            "-hide_banner",
+                            "-loglevel", "error",
+                            "-f", "rawvideo",
+                            "-pix_fmt", "yuv420p10le",
+                            "-s", "64x64",
+                            "-r", "1",
+                            "-color_primaries", "bt2020",
+                            "-color_trc", "smpte2084",
+                            "-colorspace", "bt2020nc",
+                            "-color_range", "tv",
+                            "-i", "/dev/zero",
+                            "-frames:v", "1",
+                            "-vf",
+                            "zscale=min=bt2020nc:rin=tv:m=gbr:r=pc," +
+                                "format=gbrp16le," +
+                                "lut3d=file='$escapedLut':interp=tetrahedral," +
+                                "zscale=pin=bt709:tin=bt709:min=gbr:rin=pc:p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
+                                "format=yuv420p",
+                            "-f", "null",
+                            "/dev/null"
+                        )
+                    )
+                    ReturnCode.isSuccess(lutSession.getReturnCode())
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    false
+                } finally {
+                    runCatching { probeLutFile?.delete() }
+                }
+            } else {
+                false
             }
 
             val caps = EncoderCapabilities(
@@ -1247,6 +1304,7 @@ object FfmpegEngine {
                 x265Supports10Bit = x265TenBit,
                 libassSupportsHardsub = libassSupported,
                 zscaleSupportsTonemap = zscaleSupported,
+                lut3dSupportsHdrTonemap = lut3dSupported,
                 probed = true
             )
             cachedCapabilities = caps

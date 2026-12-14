@@ -19,6 +19,8 @@
     3. `FULL_FFMPEG`: Used automatically only when video/container decoding itself is incompatible or if `DIRECT_MEDIA3`/`AUDIO_ONLY_FFMPEG` errors or stalls at runtime.
 - **Expandable Subtitle Font Picker (`SubtitleFontAndSizeSection`):**
   - Keeps the default 3-card aesthetic (`Roboto`, `Montserrat`, `PT Serif`) clean and uncrowded, paired with a compact 180°-rotating downward chevron (`subtitle_font_more_toggle`) that expands 6 additional curated static bold fonts (`Poppins`, `Barlow Condensed`, `Ubuntu`, `IBM Plex Sans Arabic`, `Kanit`, `IBM Plex Mono`). When collapsed with an extra font selected, the compact bar highlights the active font name in its own typeface.
+- **120Hz Infinite Subtitle Ribbon Timestamp Ruler (`InfiniteHorizontalSubtitleRibbon`):**
+  - Renders crisp monospace per-second timestamps (`0:00`, `0:01`, `1:05`, `1:01:01`) directly inside the top `26.dp` Canvas ruler (`subtitle_ribbon_ruler`) via a `remember`-cached `android.graphics.Paint` and reusable `CharArray(16)` (`writeRibbonRulerSecond`), achieving zero per-frame String/Paint allocations and zero Compose recompositions during 120Hz scrolling and momentum flings without altering the `132.dp` box height or cue pill geometry.
 
 ## Critical Platform & Reliability Invariants
 

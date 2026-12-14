@@ -1,0 +1,129 @@
+package com.editerya.domain
+
+import android.net.Uri
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class HdrSdrColorScienceTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun resolveHdrPeakNitsPrefersMaxCllThenMasterDisplayThenDefault() {
+        val base = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "hdr.mkv",
+            baseName = "hdr",
+            extension = "mkv",
+            sizeBytes = 1000L,
+            durationSec = 10.0,
+            videoCodec = "hevc",
+            width = 3840,
+            height = 2160,
+            pixFmt = "yuv420p10le",
+            audioCodec = "aac"
+        )
+        assertEquals(1000.0, HdrSdrColorScience.resolveHdrPeakNits(base), 0.1)
+
+        // MaxCLL takes priority when in sane range
+        val withMaxCll = base.copy(hdrMaxCll = "1400,320")
+        assertEquals(1400.0, HdrSdrColorScience.resolveHdrPeakNits(withMaxCll), 0.1)
+
+        // Mastering display L(40000000,50) = 4000 nits clamps to studio ceiling 1500 nits
+        val withMaster4000 = base.copy(
+            hdrMasterDisplay = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50)"
+        )
+        assertEquals(1500.0, HdrSdrColorScience.resolveHdrPeakNits(withMaster4000), 0.1)
+
+        // Peak parameter relative to 203-nit ITU-R BT.2408 diffuse white
+        assertEquals("4.93", HdrSdrColorScience.formatFfmpegTonemapPeakParam(1000.0))
+    }
+
+    @Test
+    fun bt2390PqToSdrPreservesDeepBlacksBright203NitWhiteAndVividCrimsonRed() {
+        val out = DoubleArray(3)
+
+        // 1) Pure black stays pure black
+        HdrSdrColorScience.mapHdrElectricalToSdrBt709(0.0, 0.0, 0.0, isHlg = false, peakNits = 1000.0, outRgb = out)
+        assertEquals(0.0, out[0], 1e-6)
+        assertEquals(0.0, out[1], 1e-6)
+        assertEquals(0.0, out[2], 1e-6)
+
+        // 2) Deep shadow (~2 nits PQ ≈ 0.181) remains deep rich shadow (< 45/255), never milky grey
+        val pq2Nit = HdrSdrColorScience.pqOetfFromNits(2.0)
+        HdrSdrColorScience.mapHdrElectricalToSdrBt709(pq2Nit, pq2Nit, pq2Nit, isHlg = false, peakNits = 1000.0, outRgb = out)
+        assertTrue("2-nit shadow must stay deep (<0.18), got ${out[0]}", out[0] in 0.01..0.18)
+
+        // 3) Reference diffuse white (203 nits, PQ ≈ 0.581) maps brightly around 0.85..0.95 (NOT 0.66 grey!)
+        val pq203Nit = HdrSdrColorScience.pqOetfFromNits(203.0)
+        HdrSdrColorScience.mapHdrElectricalToSdrBt709(pq203Nit, pq203Nit, pq203Nit, isHlg = false, peakNits = 1000.0, outRgb = out)
+        assertTrue("203-nit white must map brightly (>=0.80), got ${out[0]}", out[0] in 0.80..0.96)
+        assertEquals(out[0], out[1], 1e-3)
+        assertEquals(out[1], out[2], 1e-3)
+
+        // 4) 1000-nit peak highlight reaches crisp SDR white (~0.98..1.0)
+        val pq1000Nit = HdrSdrColorScience.pqOetfFromNits(1000.0)
+        HdrSdrColorScience.mapHdrElectricalToSdrBt709(pq1000Nit, pq1000Nit, pq1000Nit, isHlg = false, peakNits = 1000.0, outRgb = out)
+        assertTrue("1000-nit peak must map near 1.0, got ${out[0]}", out[0] >= 0.96)
+
+        // 5) Saturated BT.2020 crimson red stays vivid crimson red (NOT salmon/pink!)
+        val pqRed = HdrSdrColorScience.pqOetfFromNits(180.0)
+        val pqLow = HdrSdrColorScience.pqOetfFromNits(4.0)
+        HdrSdrColorScience.mapHdrElectricalToSdrBt709(pqRed, pqLow, pqLow, isHlg = false, peakNits = 1000.0, outRgb = out)
+        assertTrue("Red channel must be strongly dominant (${out[0]} vs G=${out[1]}, B=${out[2]})", out[0] > 0.80)
+        assertTrue("Green/Blue channels must stay low so red never turns salmon", out[1] < 0.25 && out[2] < 0.25)
+
+        // 6) HLG midtone maps brightly and monotonically
+        HdrSdrColorScience.mapHdrElectricalToSdrBt709(0.75, 0.75, 0.75, isHlg = true, peakNits = 1000.0, outRgb = out)
+        assertTrue("HLG 75% signal must map near SDR reference white, got ${out[0]}", out[0] in 0.75..0.98)
+    }
+
+    @Test
+    fun writeStudioCubeLutProducesValidAdobeCubeWithRedFastestOrdering() {
+        val lutFile = File(tempFolder.root, "test_bt2390.cube")
+        HdrSdrColorScience.writeStudioHdrToSdrCubeLut(
+            outFile = lutFile,
+            isHlg = false,
+            peakNits = 1000.0,
+            gridSize = 9
+        )
+        assertTrue(lutFile.exists() && lutFile.length() > 1000L)
+        val lines = lutFile.readLines().filter { it.isNotBlank() && !it.startsWith("#") }
+        assertTrue(lines.any { it == "LUT_3D_SIZE 9" })
+        assertTrue(lines.any { it == "DOMAIN_MIN 0.0 0.0 0.0" })
+        assertTrue(lines.any { it == "DOMAIN_MAX 1.0 1.0 1.0" })
+        val dataLines = lines.filterNot {
+            it.startsWith("TITLE") || it.startsWith("LUT_3D_SIZE") || it.startsWith("DOMAIN_")
+        }
+        assertEquals(9 * 9 * 9, dataLines.size)
+
+        // First entry (0,0,0) = black
+        assertEquals("0.00000 0.00000 0.00000", dataLines.first())
+
+        // Index 8 is (R=1.0, G=0.0, B=0.0) under Adobe .cube R-fastest ordering: R must strongly dominate!
+        val pureRed = dataLines[8].split(' ').map { it.toDouble() }
+        assertTrue("Entry [R=max,G=0,B=0] must be vivid red (got $pureRed)", pureRed[0] > 0.85 && pureRed[1] < 0.35 && pureRed[2] < 0.35)
+
+        // Last entry (8,8,8) = white
+        val white = dataLines.last().split(' ').map { it.toDouble() }
+        assertTrue("Last entry must be white (got $white)", white[0] > 0.98 && white[1] > 0.98 && white[2] > 0.98)
+
+        // Identity probe LUT has exact 2x2x2 = 8 entries
+        val probeFile = File(tempFolder.root, "probe.cube")
+        HdrSdrColorScience.writeIdentityProbeCubeLut(probeFile)
+        val probeData = probeFile.readLines().filter { it.isNotBlank() && !it.startsWith("LUT_3D_SIZE") && !it.startsWith("#") }
+        assertEquals(8, probeData.size)
+        assertEquals("0.0 0.0 0.0", probeData.first())
+        assertEquals("1.0 1.0 1.0", probeData.last())
+    }
+}

@@ -597,5 +597,55 @@ class AiSubtitlePlannerTest {
         assertEquals(AiModelSpec.QWEN3_ASR_TOKENIZER_CONFIG, AiModelManager.matchModelSpecByFileName("tokenizer_config.json"))
         assertEquals(AiModelSpec.QWEN3_ASR_VOCAB, AiModelManager.matchModelSpecByFileName("vocab.json"))
     }
+
+    @Test
+    fun stylePresetPromptDeduplicatesAndCustomPromptShrinksBatchesForPrefill128() {
+        val formalPreset = AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.FORMAL)
+        val slangPreset = AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.STREET_SLANG)
+        assertEquals("", AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.NATURAL_DAILY))
+        assertTrue(formalPreset.isNotBlank())
+        assertTrue(slangPreset.isNotBlank())
+
+        // Passing the populated preset text into buildHyMt3OfficialBatchPrompt uses compact Style template (NO [Translation Tasks] bloat!)
+        val formalPrompt = AiSubtitlePlanner.buildHyMt3OfficialBatchPrompt(
+            targetLangCode = "tr",
+            sourceLines = listOf("Good evening.", "Please have a seat."),
+            style = AiTranslationStyle.FORMAL,
+            customUserPrompt = formalPreset
+        )
+        assertTrue(formalPrompt.contains("[$formalPreset]"))
+        assertFalse("Preset text must NOT inflate into [Translation Tasks]", formalPrompt.contains("[Translation Tasks]"))
+
+        // Batch planning shrinks cleanly for short vs long custom prompts to stay inside prefill_128
+        val utterances = (0 until 6).map { i ->
+            AiSubtitlePlanner.TimedUtterance(
+                startMs = i * 2000L,
+                endMs = i * 2000L + 1500L,
+                originalText = "This is subtitle sentence number $i in the video.",
+                translatedText = null
+            )
+        }
+        val defaultBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+            utterances = utterances,
+            style = AiTranslationStyle.FORMAL,
+            customUserPrompt = formalPreset
+        )
+        assertTrue("Preset prompt keeps full 4-cue batching", defaultBatches.first().size == 4)
+
+        val shortCustomBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+            utterances = utterances,
+            style = AiTranslationStyle.NATURAL_DAILY,
+            customUserPrompt = "Use crisp cinema phrasing."
+        )
+        assertTrue("Short custom prompt caps batch size <= 2", shortCustomBatches.all { it.size <= 2 })
+
+        val longCustomBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+            utterances = utterances,
+            style = AiTranslationStyle.NATURAL_DAILY,
+            customUserPrompt = "Translate using classic historical Ottoman period dialogue with formal pronouns and preserve every character title accurately."
+        )
+        assertTrue("Long custom prompt (>100 chars) uses solo batches to avoid prefill_1024 cliff", longCustomBatches.all { it.size == 1 })
+        assertEquals(6, longCustomBatches.size)
+    }
 }
 

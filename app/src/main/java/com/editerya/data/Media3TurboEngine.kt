@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.metrics.LogSessionId
 import android.net.Uri
+import android.opengl.GLES20
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -22,10 +23,16 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.GlProgram
+import androidx.media3.common.util.GlUtil
+import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.FrameDropEffect
+import androidx.media3.effect.GlEffect
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Codec
@@ -43,6 +50,7 @@ import androidx.media3.transformer.VideoEncoderSettings
 import com.editerya.domain.BitDepthOption
 import com.editerya.domain.FfmpegMath
 import com.editerya.domain.FpsOption
+import com.editerya.domain.HdrSdrColorScience
 import com.editerya.domain.MediaInfo
 import com.editerya.domain.ModeConfigState
 import com.editerya.domain.ProcessingMode
@@ -163,7 +171,9 @@ internal data class SourceTrackProbe(
     val sourceAudioChannels: Int?,
     val sourceAudioSampleRate: Int?,
     val sourceVideoFps: Double?,
-    val sourceIsHdr: Boolean = false
+    val sourceIsHdr: Boolean = false,
+    val sourceIsHlg: Boolean = false,
+    val sourceColorRangeFull: Boolean = false
 )
 
 private enum class EncoderAttemptMode {
@@ -730,147 +740,382 @@ object Media3TurboEngine {
             config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB &&
             config.subtitleCues.isNotEmpty()
 
-        // Tier 1: Optimized Media3 hardware pipeline (CBR for target-size, 2s GOP, safe 4K & 10-bit negotiation)
-        val rawAttempt1 = executeSingleAttempt(
-            context = context,
-            media = media,
-            sourceUri = sourceUri,
-            probe = probe,
-            hwCaps = hwCaps,
-            aacCaps = aacCaps,
-            plan = plan,
-            config = config,
-            outputFile = outputFile,
-            attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
-            onProgress = onProgress
-        )
-        val attempt1 = verifyTenBitSatisfied(rawAttempt1)
-        if (attempt1.success || attempt1.cancelled) {
-            return attempt1
-        }
-        if (attempt1.errorCodeName != "ERROR_CODE_10BIT_NOT_PRESERVED" && !isRecoverableAttemptError(attempt1)) {
-            return attempt1
-        }
+        val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
+        val sourceIsWideGamutSdr = media.isWideGamutSdr
+        val sourceIs10Bit = media.bitDepthIn != "8bit"
+        val sourceIsHlg = probe.sourceIsHlg ||
+            media.colorTransfer?.lowercase(Locale.US)?.contains("arib-std-b67") == true ||
+            media.colorTransfer?.lowercase(Locale.US)?.contains("hlg") == true
+        val sourceColorRangeFull = probe.sourceColorRangeFull ||
+            media.colorRange?.lowercase(Locale.US)?.let { it == "pc" || it == "jpeg" || it == "full" } == true
+        val hdrPeakNits = HdrSdrColorScience.resolveHdrPeakNits(media)
 
-        // Wait for Qualcomm/OEM C2 HAL (e.g. vendor.qti.media.c2) to finish asynchronously
-        // releasing Attempt 1's 4K VPU session + EGL surface before launching fallback tier.
-        onProgress(-1, 0.0, plan.effectiveDurationSec)
-        runCatching { if (outputFile.exists()) outputFile.delete() }
-        delay(450L)
-
-        // If Tier 1 attempted AAC pass-through/transmux (e.g. on an FFmpeg-preconverted AAC MP4
-        // matching the target bitrate) and failed, force clean audio re-encoding on fallback tiers
-        // so any MP4 edit-list / muxer transmux incompatibility never falsely fails the video track!
-        val fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
-            plan.copy(forceAudioReencode = true)
-        } else {
-            plan
+        var clipStartUs: Long? = null
+        var clipEndUs: Long? = null
+        if (config.mode == ProcessingMode.TRIM_VIDEO) {
+            val (startStr, endStr, _) = FfmpegMath.resolveTrimRange(config, probe.durationSec ?: media.durationSec)
+            clipStartUs = startStr?.let { FfmpegMath.parseTimestampToSeconds(it) }
+                ?.coerceAtLeast(0.0)
+                ?.let { (it * 1_000_000.0).toLong() }
+            clipEndUs = endStr?.let { FfmpegMath.parseTimestampToSeconds(it) }
+                ?.coerceAtLeast(0.0)
+                ?.let { (it * 1_000_000.0).toLong() }
         }
 
-        // Tier 2: Direct native Android MediaExtractor -> MediaCodec HW Decoder -> OpenGL ES 2.0/3.0 Surface ->
-        // MediaCodec HW Encoder -> MediaMuxer. Skipped for Hardsub overlay jobs so subtitles are NEVER dropped.
-        val attempt2 = if (!hasHardsubOverlay) {
-            val rawAttempt2 = executeDirectAttempt(
+        // Audio-First architecture:
+        // 1. Whenever audio needs re-encoding (Discord/Gmail/WhatsApp AAC downscale, Opus/AC3/MP3->AAC,
+        //    etc.), pre-transcode audio FIRST at 0% using DirectMediaCodecTranscoder before starting
+        //    video encoding. This fails fast at 0% (<1s) on broken/unsupported audio AND completely
+        //    bypasses Media3 1.11.1's AudioSampleExporter EOS NullPointerException
+        //    (ERROR_CODE_FAILED_RUNTIME_CHECK) that previously crashed at 99-100%.
+        // 2. When passing through existing AAC, run a ~15ms upfront sample readability check at 0%.
+        var preEncodedAudioFile: File? = null
+        var preEncodedSharedBaselineUs: Long? = null
+
+        suspend fun runAudioFirstPreTranscode(targetPlan: TurboBitratePlan): Media3TurboResult? {
+            if (preEncodedAudioFile != null) return null
+            val audioCancelFlag = AtomicBoolean(false)
+            activeCancelAction.set { audioCancelFlag.set(true) }
+            val tempAudio = File(
+                outputFile.parentFile ?: context.cacheDir,
+                "audio_first_${System.nanoTime()}.m4a"
+            )
+            val audioStartMs = SystemClock.elapsedRealtime()
+            val audioRes = withContext(Dispatchers.IO) {
+                val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) audioCancelFlag.set(true)
+                }
+                try {
+                    DirectMediaCodecTranscoder.preTranscodeAudioToAac(
+                        context = context,
+                        sourceUri = sourceUri,
+                        outAudioFile = tempAudio,
+                        targetBitrateBps = targetPlan.audioBitrateBps,
+                        clipStartUs = clipStartUs,
+                        clipEndUs = clipEndUs,
+                        cancelFlag = audioCancelFlag
+                    )
+                } finally {
+                    cancelHook?.dispose()
+                    activeCancelAction.set(null)
+                }
+            }
+            val audioElapsed = (SystemClock.elapsedRealtime() - audioStartMs) / 1000.0
+            if (audioCancelFlag.get()) {
+                runCatching { tempAudio.delete() }
+                return Media3TurboResult(
+                    success = false,
+                    cancelled = true,
+                    elapsedSec = audioElapsed
+                )
+            }
+            if (!audioRes.success || audioRes.audioFile == null) {
+                runCatching { tempAudio.delete() }
+                return Media3TurboResult(
+                    success = false,
+                    cancelled = false,
+                    isUnsupportedFormat = true,
+                    errorCodeName = if (audioRes.isContainerOpenError) {
+                        "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED"
+                    } else {
+                        "ERROR_CODE_AUDIO_PROCESSING_FAILED"
+                    },
+                    errorDetail = "Audio-First check failed: ${audioRes.errorDetail ?: "Unsupported audio track"}",
+                    elapsedSec = audioElapsed
+                )
+            }
+            preEncodedAudioFile = audioRes.audioFile
+            preEncodedSharedBaselineUs = audioRes.sharedBaselineUs
+            return null
+        }
+
+        try {
+            if (shouldPreTranscodeAudioFirst(media.hasAudio, plan.forceAudioReencode, plan.sourceIsAac)) {
+                val audioFailure = runAudioFirstPreTranscode(plan)
+                if (audioFailure != null) {
+                    return audioFailure
+                }
+            } else if (media.hasAudio && plan.sourceIsAac) {
+                val audioErr = withContext(Dispatchers.IO) {
+                    DirectMediaCodecTranscoder.verifyAudioTrackReadable(
+                        context = context,
+                        sourceUri = sourceUri,
+                        clipStartUs = clipStartUs
+                    )
+                }
+                if (audioErr != null) {
+                    return Media3TurboResult(
+                        success = false,
+                        cancelled = false,
+                        isUnsupportedFormat = true,
+                        errorCodeName = "ERROR_CODE_AUDIO_PROCESSING_FAILED",
+                        errorDetail = "Audio-First check failed: $audioErr",
+                        elapsedSec = 0.0
+                    )
+                }
+            }
+
+            // Route 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs (without Hardsub overlay)
+            // directly to DirectMediaCodecTranscoder as Tier 1 so our Studio ITU-R BT.2390-9 ES 3.0 GPU
+            // shader preserves full contrast, deep blacks, vivid chroma, and 10->8-bit dithering
+            // (bypassing Media3's sdrMax=500 green-channel dimming shader).
+            val preferDirectColor = shouldPreferDirectColorPipeline(
+                wants10BitHevc = wants10BitHevc,
+                sourceIsHdr = sourceIsHdr,
+                sourceIsWideGamutSdr = sourceIsWideGamutSdr,
+                sourceIs10Bit = sourceIs10Bit,
+                hasHardsubOverlay = hasHardsubOverlay
+            )
+
+            // Tier 1
+            val rawAttempt1 = if (preferDirectColor) {
+                executeDirectAttempt(
+                    context = context,
+                    media = media,
+                    sourceUri = sourceUri,
+                    probe = probe,
+                    hwCaps = hwCaps,
+                    plan = plan,
+                    config = config,
+                    videoMime = videoMime,
+                    outputFile = outputFile,
+                    useCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
+                    dropTo30Fps = false,
+                    sourceIsHlg = sourceIsHlg,
+                    sourceColorRangeFull = sourceColorRangeFull,
+                    hdrPeakNits = hdrPeakNits,
+                    preEncodedAudioFile = preEncodedAudioFile,
+                    preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
+                    onProgress = onProgress
+                )
+            } else {
+                executeSingleAttempt(
+                    context = context,
+                    media = media,
+                    sourceUri = sourceUri,
+                    probe = probe,
+                    hwCaps = hwCaps,
+                    aacCaps = aacCaps,
+                    plan = plan,
+                    config = config,
+                    outputFile = outputFile,
+                    attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
+                    preEncodedAudioFile = preEncodedAudioFile,
+                    onProgress = onProgress
+                )
+            }
+            val attempt1 = verifyTenBitSatisfied(rawAttempt1)
+            if (attempt1.success || attempt1.cancelled) {
+                return attempt1
+            }
+            if (attempt1.errorCodeName != "ERROR_CODE_10BIT_NOT_PRESERVED" && !isRecoverableAttemptError(attempt1)) {
+                return attempt1
+            }
+
+            // Wait for Qualcomm/OEM C2 HAL (e.g. vendor.qti.media.c2) to finish asynchronously
+            // releasing Attempt 1's 4K VPU session + EGL surface before launching fallback tier.
+            onProgress(-1, 0.0, plan.effectiveDurationSec)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            delay(450L)
+
+            // If Tier 1 attempted AAC pass-through/transmux and failed, pre-transcode clean AAC
+            // upfront before fallback tiers so edit-list/transmux quirks never fail video encoding
+            // and Media3 never enters AudioSampleExporter.
+            val fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
+                plan.copy(forceAudioReencode = true)
+            } else {
+                plan
+            }
+            if (media.hasAudio && fallbackPlan.forceAudioReencode && preEncodedAudioFile == null) {
+                val fallbackAudioErr = runAudioFirstPreTranscode(fallbackPlan)
+                if (fallbackAudioErr != null) {
+                    return fallbackAudioErr
+                }
+            }
+
+            // Tier 2: Alternate hardware engine (Media3 with HDR contrast restore if Tier 1 was Direct,
+            // or DirectMediaCodecTranscoder if Tier 1 was Media3; skipped for Hardsub so subtitles stay intact).
+            val attempt2 = when {
+                preferDirectColor -> {
+                    val rawAttempt2 = executeSingleAttempt(
+                        context = context,
+                        media = media,
+                        sourceUri = sourceUri,
+                        probe = probe,
+                        hwCaps = hwCaps,
+                        aacCaps = aacCaps,
+                        plan = fallbackPlan,
+                        config = config,
+                        outputFile = outputFile,
+                        attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
+                        preEncodedAudioFile = preEncodedAudioFile,
+                        onProgress = onProgress
+                    )
+                    val verified2 = verifyTenBitSatisfied(rawAttempt2)
+                    if (verified2.success || verified2.cancelled) {
+                        return verified2
+                    }
+                    verified2
+                }
+                !hasHardsubOverlay -> {
+                    val rawAttempt2 = executeDirectAttempt(
+                        context = context,
+                        media = media,
+                        sourceUri = sourceUri,
+                        probe = probe,
+                        hwCaps = hwCaps,
+                        plan = fallbackPlan,
+                        config = config,
+                        videoMime = videoMime,
+                        outputFile = outputFile,
+                        useCbr = fallbackPlan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
+                        dropTo30Fps = false,
+                        sourceIsHlg = sourceIsHlg,
+                        sourceColorRangeFull = sourceColorRangeFull,
+                        hdrPeakNits = hdrPeakNits,
+                        preEncodedAudioFile = preEncodedAudioFile,
+                        preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
+                        onProgress = onProgress
+                    )
+                    val verified2 = verifyTenBitSatisfied(rawAttempt2)
+                    if (verified2.success || verified2.cancelled) {
+                        return verified2
+                    }
+                    verified2
+                }
+                else -> attempt1
+            }
+
+            val needsOpenGlHdrPipeline = hasHardsubOverlay || attempt2.errorCodeName == DirectMediaCodecTranscoder.ERROR_HDR_NEEDS_OPENGL
+
+            // Tier 3: Direct MediaCodec 30 FPS VBR fallback (if 4K60 exceeded the VPU rate ceiling)
+            // followed by Media3 minimal/safe-FPS hardware fallback.
+            val (outW, outH) = if (probe.displayDims != null) {
+                resolveTargetDimensionsForDisplay(probe.displayDims.first, probe.displayDims.second, config)
+            } else {
+                resolveTargetDimensions(media, config)
+            }
+            val outPixels = outW.toLong() * outH.toLong()
+            val srcFps = probe.sourceVideoFps ?: media.fps ?: 30.0
+            val canTryFpsFallback = srcFps > 31.0 &&
+                config.fps != FpsOption.FPS_30 &&
+                (outPixels > 1920L * 1080L || srcFps > 61.0 || !hwCaps.areSizeAndRateSupported(outW, outH, srcFps))
+
+            if (!hasHardsubOverlay) {
+                onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                delay(if (needsOpenGlHdrPipeline) 200L else 450L)
+            }
+
+            if (canTryFpsFallback && !needsOpenGlHdrPipeline && !hasHardsubOverlay) {
+                val rawAttempt3Direct30 = executeDirectAttempt(
+                    context = context,
+                    media = media,
+                    sourceUri = sourceUri,
+                    probe = probe,
+                    hwCaps = hwCaps,
+                    plan = fallbackPlan,
+                    config = config,
+                    videoMime = videoMime,
+                    outputFile = outputFile,
+                    useCbr = false,
+                    dropTo30Fps = true,
+                    sourceIsHlg = sourceIsHlg,
+                    sourceColorRangeFull = sourceColorRangeFull,
+                    hdrPeakNits = hdrPeakNits,
+                    preEncodedAudioFile = preEncodedAudioFile,
+                    preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
+                    onProgress = onProgress
+                )
+                val attempt3Direct30 = verifyTenBitSatisfied(rawAttempt3Direct30)
+                if (attempt3Direct30.success || attempt3Direct30.cancelled) {
+                    return attempt3Direct30
+                }
+                onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                delay(400L)
+            }
+
+            val rawAttemptMedia3OpenGl = executeSingleAttempt(
                 context = context,
                 media = media,
                 sourceUri = sourceUri,
                 probe = probe,
                 hwCaps = hwCaps,
+                aacCaps = aacCaps,
                 plan = fallbackPlan,
                 config = config,
-                videoMime = videoMime,
                 outputFile = outputFile,
-                useCbr = fallbackPlan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
-                dropTo30Fps = false,
+                attemptMode = if (canTryFpsFallback) EncoderAttemptMode.SAFE_FPS_FALLBACK else EncoderAttemptMode.CLEAN_MINIMAL_HW,
+                preEncodedAudioFile = preEncodedAudioFile,
                 onProgress = onProgress
             )
-            val verified2 = verifyTenBitSatisfied(rawAttempt2)
-            if (verified2.success || verified2.cancelled) {
-                return verified2
+            val attemptMedia3OpenGl = verifyTenBitSatisfied(rawAttemptMedia3OpenGl)
+            if (attemptMedia3OpenGl.success || attemptMedia3OpenGl.cancelled) {
+                return attemptMedia3OpenGl
             }
-            verified2
-        } else {
-            attempt1
-        }
-
-        val needsOpenGlHdrPipeline = hasHardsubOverlay || attempt2.errorCodeName == DirectMediaCodecTranscoder.ERROR_HDR_NEEDS_OPENGL
-
-        // Tier 3: Try either Media3 OpenGL pipeline (keeping HDR/10-bit if 10-bit was selected!)
-        // or Direct MediaCodec 30 FPS VBR fallback (if 4K60 exceeded the VPU rate ceiling).
-        val (outW, outH) = if (probe.displayDims != null) {
-            resolveTargetDimensionsForDisplay(probe.displayDims.first, probe.displayDims.second, config)
-        } else {
-            resolveTargetDimensions(media, config)
-        }
-        val outPixels = outW.toLong() * outH.toLong()
-        val srcFps = probe.sourceVideoFps ?: media.fps ?: 30.0
-        val canTryFpsFallback = srcFps > 31.0 &&
-            config.fps != FpsOption.FPS_30 &&
-            (outPixels > 1920L * 1080L || srcFps > 61.0 || !hwCaps.areSizeAndRateSupported(outW, outH, srcFps))
-
-        if (!hasHardsubOverlay) {
-            onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
-            runCatching { if (outputFile.exists()) outputFile.delete() }
-            delay(if (needsOpenGlHdrPipeline) 200L else 450L)
-        }
-
-        if (canTryFpsFallback && !needsOpenGlHdrPipeline && !hasHardsubOverlay) {
-            val rawAttempt3Direct30 = executeDirectAttempt(
-                context = context,
-                media = media,
-                sourceUri = sourceUri,
-                probe = probe,
-                hwCaps = hwCaps,
-                plan = fallbackPlan,
-                config = config,
-                videoMime = videoMime,
-                outputFile = outputFile,
-                useCbr = false,
-                dropTo30Fps = true,
-                onProgress = onProgress
-            )
-            val attempt3Direct30 = verifyTenBitSatisfied(rawAttempt3Direct30)
-            if (attempt3Direct30.success || attempt3Direct30.cancelled) {
-                return attempt3Direct30
+            if (wants10BitHevc && (attempt1.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
+                    attempt2.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
+                    attemptMedia3OpenGl.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED")
+            ) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                return Media3TurboResult(
+                    success = false,
+                    cancelled = false,
+                    isUnsupportedFormat = false,
+                    errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
+                    errorDetail = attemptMedia3OpenGl.errorDetail ?: attempt1.errorDetail,
+                    elapsedSec = attemptMedia3OpenGl.elapsedSec,
+                    outputIs10Bit = false
+                )
             }
-            onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
-            runCatching { if (outputFile.exists()) outputFile.delete() }
-            delay(400L)
+            return attempt1
+        } finally {
+            runCatching { preEncodedAudioFile?.delete() }
         }
+    }
 
-        val rawAttemptMedia3OpenGl = executeSingleAttempt(
-            context = context,
-            media = media,
-            sourceUri = sourceUri,
-            probe = probe,
-            hwCaps = hwCaps,
-            aacCaps = aacCaps,
-            plan = fallbackPlan,
-            config = config,
-            outputFile = outputFile,
-            attemptMode = if (canTryFpsFallback) EncoderAttemptMode.SAFE_FPS_FALLBACK else EncoderAttemptMode.CLEAN_MINIMAL_HW,
-            onProgress = onProgress
-        )
-        val attemptMedia3OpenGl = verifyTenBitSatisfied(rawAttemptMedia3OpenGl)
-        if (attemptMedia3OpenGl.success || attemptMedia3OpenGl.cancelled) {
-            return attemptMedia3OpenGl
+    internal fun shouldPreferDirectColorPipeline(
+        wants10BitHevc: Boolean,
+        sourceIsHdr: Boolean,
+        sourceIsWideGamutSdr: Boolean,
+        sourceIs10Bit: Boolean,
+        hasHardsubOverlay: Boolean
+    ): Boolean = !wants10BitHevc &&
+        !hasHardsubOverlay &&
+        (sourceIsHdr || sourceIsWideGamutSdr || sourceIs10Bit)
+
+    internal fun shouldPreTranscodeAudioFirst(
+        hasAudio: Boolean,
+        forceAudioReencode: Boolean,
+        sourceIsAac: Boolean
+    ): Boolean = hasAudio && (forceAudioReencode || !sourceIsAac)
+
+    internal fun formatExportExceptionDetail(ex: Throwable): String {
+        val base = ex.message?.trim().orEmpty()
+        var root: Throwable? = ex.cause
+        var depth = 0
+        while (root?.cause != null && root.cause !== root && depth < 6) {
+            root = root.cause
+            depth++
         }
-        if (wants10BitHevc && (attempt1.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
-                attempt2.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
-                attemptMedia3OpenGl.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED")
-        ) {
-            runCatching { if (outputFile.exists()) outputFile.delete() }
-            return Media3TurboResult(
-                success = false,
-                cancelled = false,
-                isUnsupportedFormat = false,
-                errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
-                errorDetail = attemptMedia3OpenGl.errorDetail ?: attempt1.errorDetail,
-                elapsedSec = attemptMedia3OpenGl.elapsedSec,
-                outputIs10Bit = false
-            )
+        val rootInfo = root?.let { r ->
+            val cls = r.javaClass.simpleName
+            val msg = r.message?.trim().orEmpty()
+            if (msg.isNotEmpty() && !base.contains(msg, ignoreCase = true)) {
+                "$cls: $msg"
+            } else if (!base.contains(cls, ignoreCase = true)) {
+                cls
+            } else {
+                ""
+            }
+        }.orEmpty()
+        return when {
+            base.isNotEmpty() && rootInfo.isNotEmpty() -> "$base ($rootInfo)"
+            base.isNotEmpty() -> base
+            rootInfo.isNotEmpty() -> rootInfo
+            else -> ex.javaClass.simpleName
         }
-        return attempt1
     }
 
     private suspend fun executeDirectAttempt(
@@ -885,6 +1130,11 @@ object Media3TurboEngine {
         outputFile: File,
         useCbr: Boolean,
         dropTo30Fps: Boolean,
+        sourceIsHlg: Boolean = false,
+        sourceColorRangeFull: Boolean = false,
+        hdrPeakNits: Double = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS,
+        preEncodedAudioFile: File? = null,
+        preEncodedSharedBaselineUs: Long? = null,
         onProgress: (percent: Int, elapsedSec: Double, effectiveDurationSec: Double) -> Unit
     ): Media3TurboResult = withContext(Dispatchers.IO) {
         val cancelFlag = AtomicBoolean(false)
@@ -960,7 +1210,13 @@ object Media3TurboEngine {
                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
                 vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan),
                 sourceIsHdr = sourceIsHdr,
-                sourceIs10Bit = sourceIs10Bit
+                sourceIs10Bit = sourceIs10Bit,
+                sourceIsWideGamutSdr = media.isWideGamutSdr,
+                sourceIsHlg = sourceIsHlg,
+                sourceColorRangeFull = sourceColorRangeFull,
+                hdrPeakNits = hdrPeakNits,
+                preEncodedAudioFile = preEncodedAudioFile,
+                preEncodedSharedBaselineUs = preEncodedSharedBaselineUs
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -983,7 +1239,7 @@ object Media3TurboEngine {
         }
     }
 
-    private fun isRecoverableAttemptError(result: Media3TurboResult): Boolean {
+    internal fun isRecoverableAttemptError(result: Media3TurboResult): Boolean {
         return result.errorCodeName in setOf(
             "ERROR_CODE_ENCODER_INIT_FAILED",
             "ERROR_CODE_ENCODING_FORMAT_UNSUPPORTED",
@@ -995,6 +1251,7 @@ object Media3TurboEngine {
             "ERROR_CODE_AUDIO_PROCESSING_FAILED",
             "ERROR_CODE_MUXING_FAILED",
             "ERROR_CODE_MUXING_TIMEOUT",
+            "ERROR_CODE_FAILED_RUNTIME_CHECK",
             "ERROR_CODE_UNSPECIFIED"
         )
     }
@@ -1010,11 +1267,18 @@ object Media3TurboEngine {
         config: ModeConfigState,
         outputFile: File,
         attemptMode: EncoderAttemptMode,
+        preEncodedAudioFile: File? = null,
         onProgress: (percent: Int, elapsedSec: Double, effectiveDurationSec: Double) -> Unit
     ): Media3TurboResult = suspendCancellableCoroutine { cont ->
         val finished = AtomicBoolean(false)
         val cancelledFlag = AtomicBoolean(false)
         val startUptimeMs = SystemClock.elapsedRealtime()
+        val videoOnlyTempFile: File? = if (preEncodedAudioFile != null) {
+            File(outputFile.parentFile ?: context.cacheDir, "video_only_${System.nanoTime()}.mp4")
+        } else {
+            null
+        }
+        val activeOutputFile = videoOnlyTempFile ?: outputFile
         // Keep neutral Linux priority (nice 0) so OEM/Honor PowerHAL never restricts this Looper's cpuset.
         val turboThread = HandlerThread("FFmpegMedia3Turbo", Process.THREAD_PRIORITY_DEFAULT).apply {
             start()
@@ -1025,6 +1289,7 @@ object Media3TurboEngine {
         fun completeOnce(result: Media3TurboResult) {
             if (finished.compareAndSet(false, true)) {
                 activeCancelAction.set(null)
+                runCatching { videoOnlyTempFile?.delete() }
                 runCatching { turboThread.quitSafely() }
                 if (cont.isActive) {
                     cont.resume(result)
@@ -1064,6 +1329,11 @@ object Media3TurboEngine {
                     mediaItemBuilder.setClippingConfiguration(clipBuilder.build())
                 }
                 val mediaItem = mediaItemBuilder.build()
+
+                val wants10BitHevc = config.codec == VideoCodecOption.H265 &&
+                    config.bitDepth == BitDepthOption.BIT_10 &&
+                    hwCaps.supportsHevc10Bit
+                val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
 
                 // 2. Build zero-copy OpenGL video effects only when strictly needed
                 val videoEffects = mutableListOf<Effect>()
@@ -1117,6 +1387,13 @@ object Media3TurboEngine {
                     )
                 }
 
+                // When Media3 itself must tone-map HDR -> 8-bit SDR (e.g. Hardsub overlay jobs or
+                // fallback tier), restore ITU-R BT.2408 203-nit contrast, deep BT.709 blacks, and
+                // vivid saturation BEFORE OverlayEffect so subtitles remain crisp white.
+                if (sourceIsHdr && !wants10BitHevc) {
+                    videoEffects.add(Media3HdrSdrRestoreGlEffect())
+                }
+
                 // Burn edited Hardsub cues via zero-garbage GPU OverlayEffect when in EMBED_SUBTITLES Hardsub mode
                 if (config.mode == ProcessingMode.EMBED_SUBTITLES &&
                     config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB &&
@@ -1131,10 +1408,12 @@ object Media3TurboEngine {
                     videoEffects.add(OverlayEffect(listOf(subtitleOverlay)))
                 }
 
-                // Attach unity AudioProcessor ONLY when source is ALREADY AAC and we must re-encode it
-                // to the user's exact target bitrate (or when recovering from a Tier 1 failure so any
-                // FFmpeg-muxed AAC edit-list/transmux incompatibility is cleanly re-encoded).
+                // When Audio-First pre-transcoded our clean AAC track, run Media3 strictly video-only
+                // (never invoking Media3 1.11.1's AudioSampleExporter or ForceAudioEncodeProcessor)
+                // and merge audio losslessly in ~50-150ms upon completion.
+                val usePreEncodedAudio = preEncodedAudioFile != null && media.hasAudio
                 val audioProcessors: List<AudioProcessor> = if (
+                    !usePreEncodedAudio &&
                     media.hasAudio &&
                     plan.sourceIsAac &&
                     (plan.forceAudioReencode || attemptMode != EncoderAttemptMode.OPTIMIZED_HW)
@@ -1151,21 +1430,14 @@ object Media3TurboEngine {
                 }
 
                 val editedMediaItem = EditedMediaItem.Builder(mediaItem)
-                    .setRemoveAudio(!media.hasAudio)
+                    .setRemoveAudio(!media.hasAudio || usePreEncodedAudio)
                     .setEffects(effects)
                     .build()
 
                 // 3. Configure Composition with strict 10-bit preservation & accurate GPU HDR->SDR tone-mapping:
                 // - Whenever H.265 10-bit was chosen AND the device supports 10-bit HEVC, ALWAYS keep
                 //   HDR_MODE_KEEP_HDR across every Media3 tier (never silently downgrade 10-bit to 8-bit!).
-                // - When 8-bit SDR was chosen: ALWAYS use OpenGL ES 3.0 GPU tone-mapping on EVERY tier
-                //   (including Tier 1). Qualcomm/OEM MediaCodec decoder tone-mapping frequently ignores
-                //   KEY_COLOR_TRANSFER_REQUEST and outputs washed-out grey HDR frames; OpenGL runs in
-                //   zero-copy GPU memory (~0-5% overhead, 0% on SDR inputs) with accurate BT.709 colors!
-                val wants10BitHevc = config.codec == VideoCodecOption.H265 &&
-                    config.bitDepth == BitDepthOption.BIT_10 &&
-                    hwCaps.supportsHevc10Bit
-                val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
+                // - When 8-bit SDR was chosen: ALWAYS use OpenGL ES 3.0 GPU tone-mapping on EVERY tier.
                 val hdrMode = resolveCompositionHdrMode(wants10BitHevc = wants10BitHevc)
                 val composition = Composition.Builder(
                     EditedMediaItemSequence.Builder(editedMediaItem).build()
@@ -1193,11 +1465,6 @@ object Media3TurboEngine {
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
                         if (wants10BitHevc) {
-                            // 10-bit HEVC (4K or <=1080p, HDR or 10-bit SDR):
-                            // Always use Media3's DefaultEncoderFactory with non-realtime priority (1)
-                            // and a finite operatingRate so COLOR_Format32bitABGR2101010, FEATURE_HdrEditing,
-                            // KEY_COLOR_*, KEY_HDR_STATIC_INFO, and HEVCProfileMain10/Main10HDR10 are
-                            // preserved cleanly without triggering low-latency realtime RC degradation.
                             val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
                             val safeOpRate = (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
                             fun build10BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
@@ -1210,10 +1477,6 @@ object Media3TurboEngine {
                                 } else if (hwCaps.supportsVbr) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                                 }
-                                // For 10-bit SDR sources (or 8-bit sources targeting 10-bit HEVC), explicitly
-                                // request HEVCProfileMain10 so DefaultEncoderFactory does not stay on 8-bit Main.
-                                // For HDR sources, let DefaultEncoderFactory select Main10HDR10 (PQ) / Main10 (HLG)
-                                // automatically alongside COLOR_Format32bitABGR2101010.
                                 if (!sourceIsHdr && hwCaps.highestHevc10Level > 0) {
                                     settingsBuilder.setEncodingProfileLevel(
                                         MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
@@ -1240,14 +1503,6 @@ object Media3TurboEngine {
                                 aacCaps = aacCaps
                             )
                         } else {
-                            // 8-bit hardware encoding across ALL resolutions (<=1080p, 1440p, 4K):
-                            // Always prefer Media3's DefaultEncoderFactory FIRST with non-realtime
-                            // priority (1) + finite chip-validated operatingRate so:
-                            // - H.264 uses AVCProfileHigh (CABAC + 8x8 DCT) instead of dropping to Baseline
-                            // - Qualcomm/MTK C2 drivers never hit operating-rate=INT_MAX crashes or
-                            //   realtime (priority=0) low-latency rate-control pixelation
-                            // - Exact effective targetFrameRate matches FrameDropEffect (fixes 60->30fps 50% bitrate loss)
-                            // - In-place CBR -> VBR -> CleanHardware catch keeps full Media3 scaling if CBR fails.
                             val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
                             val safeOpRate = if (isHighResStream) {
                                 (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
@@ -1315,8 +1570,6 @@ object Media3TurboEngine {
                         } else {
                             fallbackAdjustedBps.coerceAtMost(24_000_000)
                         }
-                        // Explicitly pass a finite operatingRate + non-realtime priority (1) so Media3
-                        // NEVER injects KEY_OPERATING_RATE = Integer.MAX_VALUE or realtime priority (0).
                         val delegateOpRate = if (attemptMode == EncoderAttemptMode.SAFE_FPS_FALLBACK) {
                             30
                         } else {
@@ -1401,10 +1654,52 @@ object Media3TurboEngine {
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             stopPolling()
+                            val out10Bit = exportResult.colorInfo?.lumaBitdepth == 10
+                            if (usePreEncodedAudio && preEncodedAudioFile != null && videoOnlyTempFile != null) {
+                                val muxOk = DirectMediaCodecTranscoder.muxVideoAndAudioFiles(
+                                    videoOnlyFile = videoOnlyTempFile,
+                                    audioFile = preEncodedAudioFile,
+                                    outputFile = outputFile,
+                                    cancelFlag = cancelledFlag
+                                )
+                                val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                                if (cancelledFlag.get()) {
+                                    completeOnce(
+                                        Media3TurboResult(
+                                            success = false,
+                                            cancelled = true,
+                                            elapsedSec = elapsedSec
+                                        )
+                                    )
+                                    return
+                                }
+                                if (!muxOk) {
+                                    completeOnce(
+                                        Media3TurboResult(
+                                            success = false,
+                                            cancelled = false,
+                                            isUnsupportedFormat = true,
+                                            errorCodeName = "ERROR_CODE_MUXING_FAILED",
+                                            errorDetail = "Failed to mux video-only Media3 output with Audio-First AAC track",
+                                            elapsedSec = elapsedSec
+                                        )
+                                    )
+                                    return
+                                }
+                                onProgress(100, elapsedSec, plan.effectiveDurationSec)
+                                completeOnce(
+                                    Media3TurboResult(
+                                        success = true,
+                                        elapsedSec = elapsedSec,
+                                        outputHasAudio = true,
+                                        outputIs10Bit = if (out10Bit) true else null
+                                    )
+                                )
+                                return
+                            }
                             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                             val hasOutAudio = !media.hasAudio ||
                                 (!exportResult.audioMimeType.isNullOrBlank() && exportResult.channelCount > 0)
-                            val out10Bit = exportResult.colorInfo?.lumaBitdepth == 10
                             onProgress(100, elapsedSec, plan.effectiveDurationSec)
                             completeOnce(
                                 Media3TurboResult(
@@ -1438,7 +1733,7 @@ object Media3TurboEngine {
                                         cancelled = false,
                                         isUnsupportedFormat = isUnsupportedFormatException(exportException),
                                         errorCodeName = exportException.errorCodeName,
-                                        errorDetail = exportException.message ?: exportException.cause?.message,
+                                        errorDetail = formatExportExceptionDetail(exportException),
                                         elapsedSec = elapsedSec
                                     )
                                 )
@@ -1447,10 +1742,11 @@ object Media3TurboEngine {
                     })
 
                 // Keep AAC stream pass-through only when audio copy is requested OR target-size AAC is already compact
+                // (never configure audio encoding in Media3 when Audio-First already transcoded the audio track).
                 val wantsAudioCopy = config.mode == ProcessingMode.VIDEO_ONLY_CRF ||
                     config.mode == ProcessingMode.EMBED_SUBTITLES ||
                     (config.mode == ProcessingMode.TRIM_VIDEO && config.trimSubMode == TrimSubMode.CRF_AUDIO_COPY)
-                if (media.hasAudio && (plan.forceAudioReencode || !(wantsAudioCopy && plan.sourceIsAac))) {
+                if (!usePreEncodedAudio && media.hasAudio && (plan.forceAudioReencode || !(wantsAudioCopy && plan.sourceIsAac))) {
                     transformerBuilder.setAudioMimeType(MimeTypes.AUDIO_AAC)
                 }
 
@@ -1504,7 +1800,7 @@ object Media3TurboEngine {
                     }
                 }
 
-                transformer.start(composition, outputFile.absolutePath)
+                transformer.start(composition, activeOutputFile.absolutePath)
                 turboHandler.postDelayed(progressPoller!!, 120L)
             } catch (t: Throwable) {
                 val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
@@ -1518,7 +1814,7 @@ object Media3TurboEngine {
                         cancelled = cancelledFlag.get(),
                         isUnsupportedFormat = isUnsupported,
                         errorCodeName = (t as? ExportException)?.errorCodeName,
-                        errorDetail = t.message,
+                        errorDetail = formatExportExceptionDetail(t),
                         elapsedSec = elapsedSec
                     )
                 )
@@ -1574,6 +1870,12 @@ object Media3TurboEngine {
         var audioSampleRate: Int? = null
         var videoFps: Double? = fallbackMedia.fps
         var sourceIsHdr: Boolean = fallbackMedia.isHdrVideo
+        var sourceIsHlg: Boolean = fallbackMedia.colorTransfer?.lowercase(Locale.US)?.let {
+            it.contains("arib-std-b67") || it.contains("hlg")
+        } == true
+        var sourceColorRangeFull: Boolean = fallbackMedia.colorRange?.lowercase(Locale.US)?.let {
+            it == "pc" || it == "jpeg" || it == "full"
+        } == true
 
         val retriever = MediaMetadataRetriever()
         try {
@@ -1650,6 +1952,20 @@ object Media3TurboEngine {
                     if (DirectTranscodeMath.isMediaFormatHdr(trackFormat)) {
                         sourceIsHdr = true
                     }
+                    if (trackFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        val ct = runCatching { trackFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+                        if (ct == MediaFormat.COLOR_TRANSFER_HLG) {
+                            sourceIsHlg = true
+                        }
+                    }
+                    if (trackFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                        val cr = runCatching { trackFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
+                        if (cr == MediaFormat.COLOR_RANGE_FULL) {
+                            sourceColorRangeFull = true
+                        } else if (cr == MediaFormat.COLOR_RANGE_LIMITED) {
+                            sourceColorRangeFull = false
+                        }
+                    }
                     if (videoFps == null && trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                         val fps = runCatching { trackFormat.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
                             .getOrElse { runCatching { trackFormat.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull() }
@@ -1674,7 +1990,9 @@ object Media3TurboEngine {
             sourceAudioChannels = audioChannels,
             sourceAudioSampleRate = audioSampleRate,
             sourceVideoFps = videoFps,
-            sourceIsHdr = sourceIsHdr
+            sourceIsHdr = sourceIsHdr,
+            sourceIsHlg = sourceIsHlg,
+            sourceColorRangeFull = sourceColorRangeFull
         )
     }
 
@@ -1852,6 +2170,7 @@ object Media3TurboEngine {
             ExportException.ERROR_CODE_MUXING_TIMEOUT,
             ExportException.ERROR_CODE_AUDIO_PROCESSING_FAILED,
             ExportException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED,
+            ExportException.ERROR_CODE_FAILED_RUNTIME_CHECK,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
@@ -2148,6 +2467,105 @@ object Media3TurboEngine {
             val out = replaceOutputBuffer(remaining)
             out.put(inputBuffer)
             out.flip()
+        }
+    }
+
+    /**
+     * Lightweight OpenGL ES 2.0/3.0 post-tonemap restoration effect attached ONLY when Media3
+     * Transformer itself tone-maps HDR -> 8-bit SDR (Hardsub overlay jobs or DirectMediaCodec fallback).
+     * Compensates for Media3's internal `sdrMaxLuminance = 500.0` dimming, green-channel saturation
+     * loss, and lifted gamma-2.2 shadows by restoring ITU-R BT.2408 203-nit reference contrast,
+     * hue-preserving saturation, and exact ITU-R BT.709 OETF before subtitle overlay compositing.
+     */
+    private class Media3HdrSdrRestoreGlEffect : GlEffect {
+        override fun toGlShaderProgram(context: Context, useHdr: Boolean): BaseGlShaderProgram {
+            return Media3HdrSdrRestoreShaderProgram(useHdr)
+        }
+    }
+
+    private class Media3HdrSdrRestoreShaderProgram(
+        useHdr: Boolean
+    ) : BaseGlShaderProgram(
+        /* useHighPrecisionColorComponents = */ useHdr,
+        /* texturePoolCapacity = */ 1
+    ) {
+        private val glProgram: GlProgram = try {
+            GlProgram(VERTEX_SHADER, FRAGMENT_SHADER).apply {
+                setBufferAttribute(
+                    "aFramePosition",
+                    GlUtil.getNormalizedCoordinateBounds(),
+                    GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+                )
+            }
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e)
+        }
+
+        override fun configure(inputWidth: Int, inputHeight: Int): Size = Size(inputWidth, inputHeight)
+
+        override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+            try {
+                glProgram.use()
+                glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, /* texUnitIndex = */ 0)
+                glProgram.bindAttributesAndUniforms()
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            } catch (e: GlUtil.GlException) {
+                throw VideoFrameProcessingException(e, presentationTimeUs)
+            }
+        }
+
+        override fun release() {
+            super.release()
+            try {
+                glProgram.delete()
+            } catch (e: GlUtil.GlException) {
+                throw VideoFrameProcessingException(e)
+            }
+        }
+
+        private companion object {
+            private const val VERTEX_SHADER = """
+                attribute vec4 aFramePosition;
+                varying vec2 vTexSamplingCoord;
+                void main() {
+                    gl_Position = aFramePosition;
+                    vTexSamplingCoord = aFramePosition.xy * 0.5 + 0.5;
+                }
+            """
+
+            private const val FRAGMENT_SHADER = """
+                precision highp float;
+                uniform sampler2D uTexSampler;
+                varying vec2 vTexSamplingCoord;
+
+                float bt709Oetf(float v) {
+                    float c = clamp(v, 0.0, 1.0);
+                    return (c < 0.018) ? (4.5 * c) : (1.099 * pow(c, 0.45) - 0.099);
+                }
+
+                void main() {
+                    vec4 src = texture2D(uTexSampler, vTexSamplingCoord);
+                    vec3 lin = pow(max(src.rgb, vec3(0.0)), vec3(2.2));
+                    float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+                    if (y > 1e-6) {
+                        float yc = pow(clamp(y, 0.0, 1.0), 1.08);
+                        float yOut = (2.15 * yc) / (1.0 + 1.15 * yc);
+                        vec3 scaled = lin * (yOut / y);
+                        float y2 = dot(scaled, vec3(0.2126, 0.7152, 0.0722));
+                        vec3 sat = vec3(y2) + (scaled - vec3(y2)) * 1.14;
+                        float peak = max(sat.r, max(sat.g, sat.b));
+                        if (peak > 1.0) {
+                            float t = clamp((peak - 0.90) / (peak - 0.90 + 0.15), 0.0, 1.0);
+                            sat = mix(sat, vec3(y2), t * 0.25);
+                            float p2 = max(sat.r, max(sat.g, sat.b));
+                            if (p2 > 1.0) sat /= p2;
+                        }
+                        lin = clamp(sat, 0.0, 1.0);
+                    }
+                    vec3 outSdr = vec3(bt709Oetf(lin.r), bt709Oetf(lin.g), bt709Oetf(lin.b));
+                    gl_FragColor = vec4(outSdr, src.a);
+                }
+            """
         }
     }
 }

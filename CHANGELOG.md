@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.4.9
+- **MediaCodec Hardware Turbo `ERROR_CODE_FAILED_RUNTIME_CHECK` Fix & Audio-First Architecture:**
+  - Permanently fixed Media3 1.11.1's `AudioSampleExporter.queueEndOfStreamToEncoder()` `NullPointerException` (`ERROR_CODE_FAILED_RUNTIME_CHECK — Unexpected runtime error`) that crashed Discord / target-size and audio-reencode jobs at 99–100% even on standard H.264 + AAC videos.
+  - Introduced an **Audio-First** phase in `Media3TurboEngine` + `DirectMediaCodecTranscoder`: audio re-encoding runs **first at 0%** (~0.3–1.2 s) and pass-through AAC is verified upfront (~15 ms), so incompatible audio fails immediately at 0% instead of after encoding the entire video; Media3 Transformer runs strictly video-only (`setRemoveAudio(true)`) and merges audio losslessly (~50–150 ms) via `muxVideoAndAudioFiles`, never entering `AudioSampleExporter`.
+  - Marked `ERROR_CODE_FAILED_RUNTIME_CHECK` recoverable across tiers, surfaced underlying exception causes in error reports (`formatExportExceptionDetail`), and normalized timestamps (`aresample=async=1:first_pts=0`) in `AUDIO_ONLY_AAC`.
+- **Studio 10-Bit → 8-Bit Color Contrast & Saturation Fidelity (Both MediaCodec & FFmpeg):**
+  - Shared pure-Kotlin **ITU-R BT.2390-9** color science (`HdrSdrColorScience`) anchored at **203-nit ITU-R BT.2408** diffuse white with soft hue-preserving BT.2020 → BT.709 gamut compression, Stevens/Hunt perceptual contrast & saturation, and exact BT.709 OETF.
+  - **MediaCodec:** Routed 10-bit HDR / HLG / Wide-Gamut BT.2020 SDR / 10-bit SDR → 8-bit outputs (non-Hardsub) directly to `DirectMediaCodecTranscoder`'s custom **OpenGL ES 3.0 Studio BT.2390-9 GPU shader** (replacing Media3's `sdrMaxLuminance = 500.0` green-channel dimming shader, while keeping 8-bit SDR at 0% overhead), added `Media3HdrSdrRestoreGlEffect` before `OverlayEffect` on HDR Hardsub jobs, and round-tripped `colorRange`, `hdrMasterDisplay`, and `hdrMaxCll` across `:turbo` IPC.
+  - **FFmpeg:** Replaced FFmpeg 9's unreliable `-h filter=zscale` stdout check with real ~15 ms 1-frame 10-bit PQ null probes for both `zscale` and `lut3d`, added a primary 65×65×65 Adobe `.cube` tetrahedral `lut3d` pipeline matching MediaCodec pixel-for-pixel, upgraded the fallback/preview filter to `npl=203` + BT.2020-space calibrated `tonemap=mobius:param=0.50:desat=0:peak=…` + Floyd-Steinberg `d=error_diffusion` + perceptual `eq`, and folded numeric downscaling directly into `zscale=w=…:h=…:f=spline36:`.
+- **AI Translation Style Transparency, Stage 3 1%-Stuck Fix & Reassuring Placeholder:**
+  - Selecting `Resmi` (`FORMAL`) or `Argo Açık` (`STREET_SLANG`) now displays its exact Hy-MT3 style prompt directly inside the editable prompt box (`Varsayılan` clears it), while routing unmodified presets cleanly through Hy-MT3's compact Style template without double-injection.
+  - Eliminated Stage 3's long 1% stall with custom prompts via `prefill_128`-safe custom-prompt batch sizing (`planHyMt3TranslationBatchesForPrompt`), an adaptive 2-miss batch circuit breaker, immediate post-load Stage 3 progress (`2%`), and per-line fallback progress updates.
+  - Prepended a clear `%1` reassurance notice at the start of `aiSubFeedWaitingPlaceholder` explaining that the model is loading into memory and translating the first sentence group.
+- **120Hz Infinite Subtitle Ribbon Top Second Timestamps:**
+  - Added zero-allocation monospace per-second timestamps (`0:00`, `0:01`, `1:05`, `1:01:01`) along the top `26.dp` Canvas ruler of `InfiniteHorizontalSubtitleRibbon` using a `remember`-cached `Paint` + reusable `CharArray(16)`, preserving 120Hz smoothness and exact `132.dp` layout geometry.
+
 ## v2.4.8
 - **Clean `com.editerya` Package, Namespace & JNI Migration:** Migrated all Kotlin source/test packages, Android `namespace`, ProGuard keep rule, internal service `ACTION_*` constants, and all 11 native C JNI symbols (`Java_com_editerya_service_NativeCpuAffinity_*`) cleanly from legacy `com.example` to `com.editerya` while keeping `applicationId = "com.editerya"`, DataStore storage, FileProvider authorities, and permanent APK signing 100% upgrade-compatible.
 - **Expandable Subtitle Font Picker + Arabic & Asian Script Support:**

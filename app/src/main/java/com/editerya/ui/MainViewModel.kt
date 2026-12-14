@@ -1108,15 +1108,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectAiTranslationStyle(style: AiTranslationStyle) {
-        _uiState.update { it.copy(aiTranslationStyle = style) }
+        val presetPrompt = AiSubtitlePlanner.presetPromptForStyle(style)
+        _uiState.update {
+            it.copy(
+                aiTranslationStyle = style,
+                aiCustomSystemPrompt = presetPrompt,
+                aiSystemPromptEditedByUser = false
+            )
+        }
     }
 
     fun updateAiCustomSystemPrompt(prompt: String) {
         val clipped = if (prompt.length > 600) prompt.take(600) else prompt
-        _uiState.update {
-            it.copy(
+        val trimmed = clipped.trim()
+        val matchedPreset = when {
+            trimmed.isEmpty() -> AiTranslationStyle.NATURAL_DAILY
+            trimmed.equals(AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.FORMAL), ignoreCase = true) ->
+                AiTranslationStyle.FORMAL
+            trimmed.equals(AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.STREET_SLANG), ignoreCase = true) ->
+                AiTranslationStyle.STREET_SLANG
+            else -> null
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                aiTranslationStyle = matchedPreset ?: cur.aiTranslationStyle,
                 aiCustomSystemPrompt = clipped,
-                aiSystemPromptEditedByUser = clipped.isNotBlank()
+                aiSystemPromptEditedByUser = clipped.isNotBlank() && matchedPreset == null
             )
         }
     }

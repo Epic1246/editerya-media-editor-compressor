@@ -701,6 +701,7 @@ interface AppStrings {
     val aiSubStageLoadingAsr: String
     val aiSubStageAsrProcessing: (current: Int, total: Int) -> String
     val aiSubStageLoadingGemma: (modelName: String) -> String
+    val aiSubStageGemmaFirstBatch: (modelName: String) -> String
     val aiSubStageGemmaProcessing: (current: Int, total: Int) -> String
     val aiSubFeedGroupCountBadge: (count: Int) -> String
     val aiSubStageDone: (cueCount: Int) -> String
@@ -1358,7 +1359,7 @@ object TurkishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Algılanan Konuşma Parçaları"
     override val aiSubFeedTitleTranslate = "Tamamlanan Çeviriler"
     override val aiSubFeedSubtitle = "Her tamamlanan grupta güncellenir · performansa yük bindirmez"
-    override val aiSubFeedWaitingPlaceholder = "İlk çeviri grubu tamamlandığında sonuçlar burada kaydırılabilir kartlar hâlinde görünecek."
+    override val aiSubFeedWaitingPlaceholder = "%1 görünüyorsa sorun etmeyin: çeviri modeli şu anda belleğe yüklenip ilk cümle grubunu çeviriyor, birazdan cümleler görünmeye başlayacak. İlk çeviri grubu tamamlandığında sonuçlar burada kaydırılabilir kartlar hâlinde görünecek."
     override val aiSubFeedLatestBadge = "SON GRUP"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "ALGILANAN · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "ÇEVİRİ · $lang" }
@@ -1368,6 +1369,7 @@ object TurkishStrings : AppStrings {
     override val aiSubStageLoadingAsr = "Konuşma tanıma motoru hazırlanıyor..."
     override val aiSubStageAsrProcessing: (Int, Int) -> String = { c, t -> "Konuşmalar çözülüyor ($c/$t)..." }
     override val aiSubStageLoadingGemma: (String) -> String = { m -> "$m GPU belleğine yükleniyor..." }
+    override val aiSubStageGemmaFirstBatch: (String) -> String = { m -> "$m hazır · ilk çeviri grubu hazırlanıyor..." }
     override val aiSubStageGemmaProcessing: (Int, Int) -> String = { c, t -> "Hy-MT3 ile çevriliyor ($c/$t)..." }
     override val aiSubFeedGroupCountBadge: (Int) -> String = { n -> "$n grup" }
     override val aiSubStageDone: (Int) -> String = { n -> "Tamamlandı · $n altyazı satırı stüdyoya yüklendi" }
@@ -2027,7 +2029,7 @@ object EnglishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Detected Speech Groups"
     override val aiSubFeedTitleTranslate = "Completed Translations"
     override val aiSubFeedSubtitle = "Updates per completed group · zero overhead on inference speed"
-    override val aiSubFeedWaitingPlaceholder = "Completed translation groups will appear here as swipeable cards as soon as the first group finishes."
+    override val aiSubFeedWaitingPlaceholder = "Don't worry if it shows 1% for a moment: the translation model is loading into memory and translating the first group of sentences, which will appear shortly. Completed translation groups will appear here as swipeable cards as soon as the first group finishes."
     override val aiSubFeedLatestBadge = "LATEST"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "DETECTED · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "TRANSLATION · $lang" }
@@ -2037,6 +2039,7 @@ object EnglishStrings : AppStrings {
     override val aiSubStageLoadingAsr = "Initializing speech recognition engine..."
     override val aiSubStageAsrProcessing: (Int, Int) -> String = { c, t -> "Transcribing speech ($c/$t)..." }
     override val aiSubStageLoadingGemma: (String) -> String = { m -> "Loading $m onto GPU..." }
+    override val aiSubStageGemmaFirstBatch: (String) -> String = { m -> "$m ready · translating first group..." }
     override val aiSubStageGemmaProcessing: (Int, Int) -> String = { c, t -> "Translating with Hy-MT3 ($c/$t)..." }
     override val aiSubFeedGroupCountBadge: (Int) -> String = { n -> "$n groups" }
     override val aiSubStageDone: (Int) -> String = { n -> "Done · $n cues loaded into studio" }

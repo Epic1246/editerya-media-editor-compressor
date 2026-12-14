@@ -1112,11 +1112,81 @@ object AiSubtitlePlanner {
         }
     }
 
-    private fun hyMt3OfficialStyleLabel(style: AiTranslationStyle): String? = when (style) {
-        AiTranslationStyle.NATURAL_DAILY -> null
+    /**
+     * Returns the exact English style instruction corresponding to [style] shown in the editable
+     * custom prompt box when the user picks a style preset (`NATURAL_DAILY` -> empty string).
+     */
+    fun presetPromptForStyle(style: AiTranslationStyle): String = when (style) {
+        AiTranslationStyle.NATURAL_DAILY -> ""
         AiTranslationStyle.FORMAL -> "Formal, polite, and clear subtitles"
         AiTranslationStyle.STREET_SLANG -> "Uncensored colloquial movie subtitles; never soften profanity"
     }
+
+    /**
+     * Resolves `(effectiveStyleLabel, effectiveCustomPrompt)` so selecting a preset chip (which
+     * populates the editable box with [presetPromptForStyle]) uses Hy-MT3's compact official Style
+     * template without double-injecting or bloating into `[Translation Tasks]`.
+     */
+    internal fun resolveEffectiveStyleAndCustomPrompt(
+        style: AiTranslationStyle,
+        customUserPrompt: String?
+    ): Pair<String?, String?> {
+        val cleanCustom = customUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val formalPreset = presetPromptForStyle(AiTranslationStyle.FORMAL)
+        val slangPreset = presetPromptForStyle(AiTranslationStyle.STREET_SLANG)
+        if (cleanCustom == null) {
+            return hyMt3OfficialStyleLabel(style) to null
+        }
+        if (cleanCustom.equals(formalPreset, ignoreCase = true)) {
+            return formalPreset to null
+        }
+        if (cleanCustom.equals(slangPreset, ignoreCase = true)) {
+            return slangPreset to null
+        }
+        val styleLabel = hyMt3OfficialStyleLabel(style)
+        if (styleLabel != null && cleanCustom.contains(styleLabel, ignoreCase = true)) {
+            return null to cleanCustom
+        }
+        return styleLabel to cleanCustom
+    }
+
+    /**
+     * Plans Hy-MT3-1.8B translation batches sized specifically for the active [style] and
+     * [customUserPrompt] so prompts stay inside LiteRT-LM's fast `prefill_128` bucket instead of
+     * spilling into the ~8x-slower `prefill_1024` signature when a custom instruction is entered.
+     */
+    fun planHyMt3TranslationBatchesForPrompt(
+        utterances: List<TimedUtterance>,
+        style: AiTranslationStyle = AiTranslationStyle.NATURAL_DAILY,
+        customUserPrompt: String? = null
+    ): List<List<Int>> {
+        val (_, effectiveCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
+        if (effectiveCustom == null) {
+            return planHyMt3TranslationBatches(utterances)
+        }
+        val customLen = effectiveCustom.length
+        return if (customLen > 100) {
+            // Long custom prompts (~31+ tokens) + [Translation Tasks] template (~65 tokens) leave
+            // <32 tokens in prefill_128: solo batches drop the delimiter clause (-25 tokens) and
+            // eliminate multi-line delimiter parse failures completely.
+            planHyMt3TranslationBatches(
+                utterances = utterances,
+                maxUtterancesPerBatch = 1,
+                maxBatchChars = 160
+            )
+        } else {
+            // Short custom prompt: compact 2-cue batches stay inside prefill_128 and surface the
+            // first translated cues immediately instead of stalling at 1%.
+            planHyMt3TranslationBatches(
+                utterances = utterances,
+                maxUtterancesPerBatch = 2,
+                maxBatchChars = (145 - customLen).coerceIn(70, 140)
+            )
+        }
+    }
+
+    private fun hyMt3OfficialStyleLabel(style: AiTranslationStyle): String? =
+        presetPromptForStyle(style).takeIf { it.isNotEmpty() }
 
     private fun isChineseToEnglish(detectedSourceLangCode: String?, targetLangCode: String): Boolean {
         val src = detectedSourceLangCode?.trim()?.lowercase(Locale.US)
@@ -1126,7 +1196,7 @@ object AiSubtitlePlanner {
     /**
      * Builds Tencent's EXACT fine-tuned single-utterance user prompt for `Hy-MT3-1.8B` (which has
      * NO default system prompt per `tencent/Hy-MT3-1.8B` & `litert-community/Hy-MT3-1.8B`):
-     * - Non-empty [customUserPrompt] -> Official **Personalization** (`[Source Text]` + `[Translation Tasks]`)
+     * - Non-empty custom [customUserPrompt] -> Official **Personalization** (`[Source Text]` + `[Translation Tasks]`)
      * - Non-default [style] (`FORMAL`/`STREET_SLANG`) -> Official **Style** (`[{target_style}]`)
      * - Non-null [previousLineForContext] -> Official **Structured Data 2** (`[Background Information]` + `[Source Text]`)
      * - Default -> Official **Default Translation** (Chinese prompt for `zh -> en`, English for all others)
@@ -1141,13 +1211,12 @@ object AiSubtitlePlanner {
     ): String {
         val targetName = languageEnglishName(targetLangCode)
         val cleanSource = sourceText.replace('\n', ' ').replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
-        val cleanCustom = customUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val (styleLabel, cleanCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
         val cleanPrev = previousLineForContext
             ?.replace('\n', ' ')
             ?.replace(WHITESPACE_COLLAPSE_REGEX, " ")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-        val styleLabel = hyMt3OfficialStyleLabel(style)
 
         if (cleanCustom != null) {
             return buildString {
@@ -1234,8 +1303,7 @@ object AiSubtitlePlanner {
 
         val targetName = languageEnglishName(targetLangCode)
         val joined = cleanedLines.joinToString(HY_MT3_BATCH_DELIMITER)
-        val cleanCustom = customUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
-        val styleLabel = hyMt3OfficialStyleLabel(style)
+        val (styleLabel, cleanCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
 
         if (cleanCustom != null) {
             return buildString {

@@ -108,6 +108,9 @@ class RemoteTurboWorkerServiceTest {
             colorTransfer = "smpte2084",
             colorSpace = "bt2020nc",
             colorPrimaries = "bt2020",
+            colorRange = "tv",
+            hdrMasterDisplay = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)",
+            hdrMaxCll = "1200,350",
             bitsPerRawSample = 10,
             rFrameRate = 120.0,
             sampleAspectRatio = 4.0 / 3.0
@@ -170,6 +173,9 @@ class RemoteTurboWorkerServiceTest {
         assertEquals("smpte2084", decodedMedia.colorTransfer)
         assertEquals("bt2020nc", decodedMedia.colorSpace)
         assertEquals("bt2020", decodedMedia.colorPrimaries)
+        assertEquals("tv", decodedMedia.colorRange)
+        assertEquals("G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)", decodedMedia.hdrMasterDisplay)
+        assertEquals("1200,350", decodedMedia.hdrMaxCll)
         assertEquals(10, decodedMedia.bitsPerRawSample)
         assertEquals(120.0, decodedMedia.rFrameRate!!, 1e-6)
         assertEquals(4.0 / 3.0, decodedMedia.sampleAspectRatio!!, 1e-6)

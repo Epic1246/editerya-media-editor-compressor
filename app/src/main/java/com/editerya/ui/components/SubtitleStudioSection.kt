@@ -112,6 +112,8 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
@@ -2178,6 +2180,59 @@ private fun CompactCueStartEndBar(
 }
 
 /**
+ * Zero-allocation timestamp writer for [InfiniteHorizontalSubtitleRibbon]'s 120Hz top ruler:
+ * writes `"0:00"`, `"0:05"`, `"1:05"`, or `"1:01:01"` directly into a caller-owned [CharArray].
+ */
+internal fun writeRibbonRulerSecond(totalSec: Int, buf: CharArray): Int {
+    val s = totalSec.coerceAtLeast(0)
+    val hours = s / 3600
+    val mins = (s % 3600) / 60
+    val secs = s % 60
+    var pos = 0
+    if (hours > 0) {
+        pos = writePositiveIntChars(hours, buf, pos)
+        buf[pos++] = ':'
+        buf[pos++] = ('0'.code + (mins / 10)).toChar()
+        buf[pos++] = ('0'.code + (mins % 10)).toChar()
+        buf[pos++] = ':'
+        buf[pos++] = ('0'.code + (secs / 10)).toChar()
+        buf[pos++] = ('0'.code + (secs % 10)).toChar()
+    } else {
+        pos = writePositiveIntChars(mins, buf, pos)
+        buf[pos++] = ':'
+        buf[pos++] = ('0'.code + (secs / 10)).toChar()
+        buf[pos++] = ('0'.code + (secs % 10)).toChar()
+    }
+    return pos
+}
+
+private fun writePositiveIntChars(value: Int, buf: CharArray, startPos: Int): Int {
+    if (value == 0) {
+        buf[startPos] = '0'
+        return startPos + 1
+    }
+    var v = value
+    var len = 0
+    var tmp = v
+    while (tmp > 0) {
+        len++
+        tmp /= 10
+    }
+    var idx = startPos + len - 1
+    while (v > 0) {
+        buf[idx--] = ('0'.code + (v % 10)).toChar()
+        v /= 10
+    }
+    return startPos + len
+}
+
+internal fun formatRibbonRulerSecond(totalSec: Int): String {
+    val buf = CharArray(16)
+    val len = writeRibbonRulerSecond(totalSec, buf)
+    return String(buf, 0, len)
+}
+
+/**
  * 120Hz Virtualized Infinite Right-to-Left Horizontal Subtitle Ribbon:
  * - Dragging right-to-left glides subtitles continuously to the left past a fixed center playhead.
  * - Full momentum fling decay via [Animatable.animateDecay].
@@ -2205,11 +2260,22 @@ private fun InfiniteHorizontalSubtitleRibbon(
     val extColors = LocalExtendedColors.current
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
+    val rulerMajorTextColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.88f).toArgb()
+    val rulerMinorTextColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.60f).toArgb()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     val pxPerSec = with(density) { 112.dp.toPx() }.coerceAtLeast(1f)
     val fallbackViewportWidthPx = with(density) { 340.dp.toPx() }
+    val rulerLabelTextSizePx = with(density) { 9.5.sp.toPx() }
+    val rulerLabelBuf = remember { CharArray(16) }
+    val rulerLabelPaint = remember(rulerLabelTextSizePx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = android.graphics.Paint.Align.CENTER
+            textSize = rulerLabelTextSizePx
+            typeface = Typeface.MONOSPACE
+        }
+    }
     var measuredWidthPx by remember { mutableIntStateOf(0) }
 
     val safeDur = if (totalDurationSec.isFinite() && totalDurationSec > 0.1) totalDurationSec else 10.0
@@ -2306,30 +2372,43 @@ private fun InfiniteHorizontalSubtitleRibbon(
             val windowStart = (safeNow - halfWindowSec).coerceAtLeast(0.0)
             val windowEnd = safeNow + halfWindowSec
 
-            // Top infinite scrolling time-tick ruler drawn directly on Canvas (0 recompositions/allocations)
+            // Top infinite scrolling time-tick + second-timestamp ruler drawn directly on Canvas
+            // (0 recompositions, 0 per-frame String/Paint allocations at 120Hz).
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(22.dp)
+                    .height(26.dp)
                     .align(Alignment.TopStart)
+                    .testTag("subtitle_ribbon_ruler")
             ) {
                 val canvasHalfW = size.width / 2f
                 val canvasHalfSec = (canvasHalfW / pxPerSec) + 2.0
                 val firstSec = floor((safeNow - canvasHalfSec).coerceAtLeast(0.0)).toInt().coerceAtLeast(0)
                 val lastSec = ceil(safeNow + canvasHalfSec).toInt().coerceAtMost(ceil(safeDur).toInt() + 2)
+                val majorTickH = 6.dp.toPx()
+                val minorTickH = 4.dp.toPx()
+                val majorStroke = 1.5.dp.toPx()
+                val minorStroke = 1.dp.toPx()
+                val labelBaselineY = size.height - 5.dp.toPx()
+                val edgePadPx = 36.dp.toPx()
+                val nativeCanvas = drawContext.canvas.nativeCanvas
                 for (sec in firstSec..lastSec) {
                     val x = canvasHalfW + ((sec - safeNow) * pxPerSec).toFloat()
-                    if (!x.isFinite() || x < -4f || x > size.width + 4f) continue
+                    if (!x.isFinite() || x < -edgePadPx || x > size.width + edgePadPx) continue
                     val isMajor = sec % 5 == 0
-                    val tickH = if (isMajor) 10.dp.toPx() else 5.dp.toPx()
+                    val tickH = if (isMajor) majorTickH else minorTickH
                     drawLine(
-                        color = if (isMajor) secondary.copy(alpha = 0.55f) else secondary.copy(alpha = 0.25f),
+                        color = if (isMajor) secondary.copy(alpha = 0.58f) else secondary.copy(alpha = 0.28f),
                         start = Offset(x, 0f),
                         end = Offset(x, tickH),
-                        strokeWidth = if (isMajor) 1.5.dp.toPx() else 1.dp.toPx()
+                        strokeWidth = if (isMajor) majorStroke else minorStroke
                     )
+                    rulerLabelPaint.color = if (isMajor) rulerMajorTextColor else rulerMinorTextColor
+                    rulerLabelPaint.isFakeBoldText = isMajor
+                    val charLen = writeRibbonRulerSecond(sec, rulerLabelBuf)
+                    nativeCanvas.drawText(rulerLabelBuf, 0, charLen, x, labelBaselineY, rulerLabelPaint)
                 }
-                // Baseline divider under ticks
+                // Baseline divider under timestamps
                 drawLine(
                     color = secondary.copy(alpha = 0.16f),
                     start = Offset(0f, size.height - 1f),
@@ -2344,7 +2423,7 @@ private fun InfiniteHorizontalSubtitleRibbon(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 20.dp, start = 16.dp, end = 16.dp),
+                        .padding(top = 26.dp, start = 16.dp, end = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(

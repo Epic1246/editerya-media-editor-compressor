@@ -206,14 +206,37 @@ class SubtitleStudioRobolectricTest {
         composeRule.onNodeWithText("Oynatmak ve duraklatmak için önizleme ekranına dokunun").assertExists()
         composeRule.onNodeWithTag("subtitle_play_pause_button").assertDoesNotExist()
 
-        // Tapping a style chip updates style directly without injecting boilerplate into the system prompt; custom edits stick
+        // Tapping Resmi / Argo Acik populates their exact Hy-MT3 style prompt in the editable box; Varsayilan clears it; custom edits stick
+        composeRule.onNodeWithTag("ai_style_formal").performClick()
+        composeRule.waitForIdle()
+        assertEquals(com.editerya.domain.AiTranslationStyle.FORMAL, vm.uiState.value.aiTranslationStyle)
+        assertEquals(
+            com.editerya.domain.AiSubtitlePlanner.presetPromptForStyle(com.editerya.domain.AiTranslationStyle.FORMAL),
+            vm.uiState.value.aiCustomSystemPrompt
+        )
         composeRule.onNodeWithTag("ai_style_street_slang").performClick()
         composeRule.waitForIdle()
         assertEquals(com.editerya.domain.AiTranslationStyle.STREET_SLANG, vm.uiState.value.aiTranslationStyle)
+        assertEquals(
+            com.editerya.domain.AiSubtitlePlanner.presetPromptForStyle(com.editerya.domain.AiTranslationStyle.STREET_SLANG),
+            vm.uiState.value.aiCustomSystemPrompt
+        )
+        composeRule.onNodeWithTag("ai_style_natural_daily").performClick()
+        composeRule.waitForIdle()
+        assertEquals(com.editerya.domain.AiTranslationStyle.NATURAL_DAILY, vm.uiState.value.aiTranslationStyle)
         assertEquals("", vm.uiState.value.aiCustomSystemPrompt)
         vm.updateAiCustomSystemPrompt("Kısa ve net sinema altyazısı yap.")
         composeRule.waitForIdle()
         assertEquals("Kısa ve net sinema altyazısı yap.", vm.uiState.value.aiCustomSystemPrompt)
+
+        // Infinite subtitle ribbon displays its 120Hz top timestamp ruler and formats timestamps accurately
+        composeRule.onNodeWithTag("subtitle_ribbon_ruler").assertExists()
+        assertEquals("0:00", com.editerya.ui.components.formatRibbonRulerSecond(0))
+        assertEquals("0:05", com.editerya.ui.components.formatRibbonRulerSecond(5))
+        assertEquals("1:05", com.editerya.ui.components.formatRibbonRulerSecond(65))
+        assertEquals("1:01:01", com.editerya.ui.components.formatRibbonRulerSecond(3661))
+        assertTrue(com.editerya.domain.TurkishStrings.aiSubFeedWaitingPlaceholder.startsWith("%1 görünüyorsa sorun etmeyin"))
+        assertTrue(com.editerya.domain.EnglishStrings.aiSubFeedWaitingPlaceholder.contains("1%"))
 
         // Tapping AI studio header collapses and re-expands the accordion cleanly
         composeRule.onNodeWithTag("ai_subtitle_studio_header").performClick()

@@ -610,5 +610,82 @@ class Media3TurboEngineTest {
             Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = true)
         )
     }
+
+    @Test
+    fun audioFirstRoutingDirectColorRoutingAndRuntimeCheckRecoveryWorkAsExpected() {
+        // Audio-First pre-transcode triggers for any audio re-encode or non-AAC audio, bypassing Media3 AudioSampleExporter NPE
+        assertTrue(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = true, forceAudioReencode = true, sourceIsAac = true))
+        assertTrue(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = true, forceAudioReencode = false, sourceIsAac = false))
+        assertFalse(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = true, forceAudioReencode = false, sourceIsAac = true))
+        assertFalse(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = false, forceAudioReencode = true, sourceIsAac = false))
+
+        // 10-bit/HDR/wide-gamut -> 8-bit routes to DirectMediaCodec Studio BT.2390 GPU shader (except Hardsub or 10-bit keep-HDR or 8-bit SDR)
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = false,
+                sourceIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = false
+            )
+        )
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = false,
+                sourceIsHdr = false,
+                sourceIsWideGamutSdr = true,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = false
+            )
+        )
+        assertFalse(
+            "8-bit SDR must stay on Media3 Tier 1 with 0% overhead",
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = false,
+                sourceIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = false,
+                hasHardsubOverlay = false
+            )
+        )
+        assertFalse(
+            "Hardsub overlays must stay on Media3 OverlayEffect",
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = false,
+                sourceIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = true
+            )
+        )
+        assertFalse(
+            "10-bit HEVC target stays on 10-bit keep-HDR pipeline",
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = true,
+                sourceIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = false
+            )
+        )
+
+        // ERROR_CODE_FAILED_RUNTIME_CHECK is now recoverable across tiers
+        assertTrue(
+            Media3TurboEngine.isRecoverableAttemptError(
+                Media3TurboResult(
+                    success = false,
+                    errorCodeName = "ERROR_CODE_FAILED_RUNTIME_CHECK",
+                    errorDetail = "Unexpected runtime error"
+                )
+            )
+        )
+
+        // Root cause formatting preserves underlying NullPointerException class & message
+        val wrapped = RuntimeException("Unexpected runtime error", NullPointerException("nextEncoderInputBuffer.data was null"))
+        val detail = Media3TurboEngine.formatExportExceptionDetail(wrapped)
+        assertTrue(detail.contains("Unexpected runtime error"))
+        assertTrue(detail.contains("NullPointerException"))
+        assertTrue(detail.contains("nextEncoderInputBuffer.data was null"))
+    }
 }
 

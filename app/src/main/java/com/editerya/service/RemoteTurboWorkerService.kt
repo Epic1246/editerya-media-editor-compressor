@@ -99,7 +99,10 @@ internal object TurboIpcCodec {
         val colorPrimaries: String?,
         val bitsPerRawSample: Int?,
         val rFrameRate: Double? = null,
-        val sampleAspectRatio: Double? = null
+        val sampleAspectRatio: Double? = null,
+        val colorRange: String? = null,
+        val hdrMasterDisplay: String? = null,
+        val hdrMaxCll: String? = null
     ) {
         fun toMediaInfo(uriResolver: (String) -> Uri = Uri::parse): MediaInfo = MediaInfo(
             uri = uriResolver(uriString),
@@ -122,6 +125,9 @@ internal object TurboIpcCodec {
             colorTransfer = colorTransfer,
             colorSpace = colorSpace,
             colorPrimaries = colorPrimaries,
+            colorRange = colorRange,
+            hdrMasterDisplay = hdrMasterDisplay,
+            hdrMaxCll = hdrMaxCll,
             bitsPerRawSample = bitsPerRawSample,
             rFrameRate = rFrameRate,
             sampleAspectRatio = sampleAspectRatio
@@ -203,6 +209,9 @@ internal object TurboIpcCodec {
             writeNullableInt(out, media.bitsPerRawSample)
             writeNullableDouble(out, media.rFrameRate)
             writeNullableDouble(out, media.sampleAspectRatio)
+            writeNullableUtf8(out, media.colorRange)
+            writeNullableUtf8(out, media.hdrMasterDisplay)
+            writeNullableUtf8(out, media.hdrMaxCll)
 
             // ModeConfigState fields relevant to Media3TurboEngine / DirectMediaCodecTranscoder
             writeUtf8(out, config.mode.name)
@@ -267,7 +276,10 @@ internal object TurboIpcCodec {
                 colorPrimaries = readNullableUtf8(input),
                 bitsPerRawSample = readNullableInt(input),
                 rFrameRate = readNullableDouble(input),
-                sampleAspectRatio = readNullableDouble(input)
+                sampleAspectRatio = readNullableDouble(input),
+                colorRange = readNullableUtf8(input),
+                hdrMasterDisplay = readNullableUtf8(input),
+                hdrMaxCll = readNullableUtf8(input)
             )
 
             val mode = enumOrDefault(readUtf8(input), ProcessingMode.DISCORD_20MB)

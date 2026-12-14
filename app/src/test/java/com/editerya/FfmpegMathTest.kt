@@ -1606,7 +1606,7 @@ class FfmpegMathTest {
         assertTrue(aacArgs.contains("-af") && aacArgs.contains("aresample=async=1:first_pts=0"))
         assertTrue(aacArgs.contains("-avoid_negative_ts") && aacArgs.contains("make_zero"))
 
-        // 4) Explicit HDR10 -> 8-bit SDR with tonemap enabled: downscales first, then zscale+mobius+d=ordered -> BT.709!
+        // 4) Explicit HDR10 -> 8-bit SDR with tonemap enabled: folded spline36 zscale + npl=203 + calibrated Mobius + error_diffusion -> BT.709!
         val trimHdrTo8Bit = trimAacNoSubs.copy(bitDepth = BitDepthOption.BIT_8)
         val hdrToSdrArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
@@ -1619,17 +1619,40 @@ class FfmpegMathTest {
         val vfIdx = hdrToSdrArgs.indexOf("-vf")
         assertTrue(vfIdx >= 0)
         val vfStr = hdrToSdrArgs[vfIdx + 1]
-        assertTrue("Scale must run before HDR->SDR tonemap for speed", vfStr.startsWith("scale=1280:-2,zscale="))
-        assertTrue(
-            "Primaries must convert to bt709 before vibrant Mobius tonemap",
-            vfStr.contains("format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,")
-        )
-        assertTrue(vfStr.endsWith("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered,format=yuv420p"))
+        assertTrue("Resize must fold directly into zscale spline36 for 16-bit/float precision: $vfStr", vfStr.startsWith("zscale=w=1280:h=-2:f=spline36:"))
+        assertTrue("Expected BT.2408 npl=203 reference white in '$vfStr'", vfStr.contains(":t=linear:npl=203,format=gbrpf32le,"))
+        assertTrue("Expected calibrated Mobius tonemap before BT.709 gamut map in '$vfStr'", vfStr.contains("tonemap=tonemap=mobius:param=0.50:desat=0:peak="))
+        assertTrue("Expected error_diffusion dithering + perceptual eq in '$vfStr'", vfStr.endsWith("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p,eq=contrast=1.06:saturation=1.12:gamma=0.97"))
         assertTrue(hdrToSdrArgs.contains("-color_primaries") && hdrToSdrArgs.contains("bt709"))
         assertTrue(hdrToSdrArgs.contains("-color_trc") && hdrToSdrArgs.contains("bt709"))
         assertTrue(hdrToSdrArgs.contains("-colorspace") && hdrToSdrArgs.contains("bt709"))
         assertTrue(hdrToSdrArgs.contains("-color_range") && hdrToSdrArgs.contains("tv"))
         assertTrue(hdrToSdrArgs.contains("-profile:v") && hdrToSdrArgs.contains("main"))
+
+        // 4b) Studio 3D LUT path when hdrLutPath is supplied: folds resize into zscale, runs lut3d tetrahedral, overrides stale HDR metadata to BT.709
+        val hdrLutArgs = FfmpegMath.buildFfmpegSteps(
+            media = sampleHdrMkv,
+            config = trimHdrTo8Bit,
+            inputTokenProvider = { "\$IN" },
+            outputPath = FfmpegMath.computeOutputFileName(sampleHdrMkv, trimHdrTo8Bit),
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            hdrLutPath = "/data/cache/hdr_to_sdr_bt2390.cube"
+        ).single().args
+        val lutVf = hdrLutArgs[hdrLutArgs.indexOf("-vf") + 1]
+        assertTrue("LUT pipeline must fold resize into zscale spline36: $lutVf", lutVf.startsWith("zscale=w=1280:h=-2:f=spline36:min=bt2020nc:rin=tv:m=gbr:r=pc,format=gbrp16le,"))
+        assertTrue("LUT pipeline must invoke tetrahedral lut3d: $lutVf", lutVf.contains("lut3d=file='/data/cache/hdr_to_sdr_bt2390.cube':interp=tetrahedral,"))
+        assertTrue("LUT pipeline must override output frame metadata to bt709 with error_diffusion: $lutVf", lutVf.endsWith("zscale=pin=bt709:tin=bt709:min=gbr:rin=pc:p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p"))
+
+        // 4c) AUDIO_ONLY_AAC includes aresample=async=1:first_pts=0 for clean zero-offset AAC timestamps
+        val audioOnlyArgs = FfmpegMath.buildFfmpegSteps(
+            media = sampleHdrMkv,
+            config = ModeConfigState(mode = ProcessingMode.AUDIO_ONLY_AAC, audioBitrateInput = "128"),
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out_aac.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertTrue(audioOnlyArgs.contains("-af") && audioOnlyArgs.contains("aresample=async=1:first_pts=0"))
 
         // 5) Existing MP4 mov_text subtitles copy losslessly instead of re-encoding mov_text
         val mp4WithMovText = sampleHdrMkv.copy(
@@ -1662,7 +1685,7 @@ class FfmpegMathTest {
             audioBitrateInput = "128"
         )
 
-        // 1) 10-bit HDR MKV missing color_transfer (only bt2020 + Mastering Display SEI) -> automatically triggers Mobius HDR->SDR!
+        // 1) 10-bit HDR MKV missing color_transfer (only bt2020 + Mastering Display SEI) -> automatically triggers calibrated Mobius HDR->SDR!
         val hdrMissingTrc = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "movie_4k_10bit.mkv",
@@ -1694,8 +1717,8 @@ class FfmpegMathTest {
         for (step in hdrSteps) {
             val vf = step.args[step.args.indexOf("-vf") + 1]
             assertTrue("Expected inferred smpte2084 input transfer in '$vf'", vf.contains("tin=smpte2084"))
-            assertTrue("Expected vibrant Mobius curve in '$vf'", vf.contains("zscale=p=bt709,tonemap=tonemap=mobius:desat=0"))
-            assertTrue("Expected ordered Bayer dithering in '$vf'", vf.contains("d=ordered"))
+            assertTrue("Expected BT.2408 npl=203 + calibrated Mobius curve in '$vf'", vf.contains("t=linear:npl=203,format=gbrpf32le,tonemap=tonemap=mobius:param=0.50:desat=0:peak=4.93"))
+            assertTrue("Expected error_diffusion dithering in '$vf'", vf.contains("d=error_diffusion"))
             assertTrue(step.args.contains("-filter_threads") && step.args.contains("0"))
             assertTrue(step.args.contains("-color_primaries") && step.args.contains("-color_trc"))
             assertTrue(step.args.contains("-colorspace") && step.args.contains("-color_range"))
@@ -1717,10 +1740,10 @@ class FfmpegMathTest {
             passLogPrefix = "/tmp/p",
             enableHdrToSdrTonemap = true
         )[1].args.let { it[it.indexOf("-vf") + 1] }
-        assertTrue(wideVf.contains("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered,format=yuv420p"))
+        assertTrue(wideVf.contains("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p"))
         assertFalse("Wide-gamut SDR must not run HDR tonemap compression", wideVf.contains("tonemap="))
 
-        // 3) 10-bit Standard SDR (partial tags: only colorspace=bt709) -> ultra-fast zscale=d=ordered + complete BT.709 VUI!
+        // 3) 10-bit Standard SDR (partial tags: only colorspace=bt709) -> zscale=d=error_diffusion + complete BT.709 VUI!
         val tenBitSdr = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "125829.mkv",
@@ -1747,7 +1770,7 @@ class FfmpegMathTest {
             enableHdrToSdrTonemap = true
         )[1].args
         val sdrVf = sdrPass2[sdrPass2.indexOf("-vf") + 1]
-        assertEquals("zscale=d=ordered,format=yuv420p", sdrVf)
+        assertEquals("zscale=d=error_diffusion,format=yuv420p", sdrVf)
         assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_primaries") + 1])
         assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_trc") + 1])
         assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-colorspace") + 1])

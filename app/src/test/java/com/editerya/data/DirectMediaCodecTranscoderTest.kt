@@ -143,4 +143,68 @@ class DirectMediaCodecTranscoderTest {
         // Backward jump from lossless-cut edit-list advances monotonically
         assertEquals(51_000L, DirectTranscodeMath.sanitizeMonotonicPtsUs(12_000L, 50_000L, 1_000L))
     }
+
+    @Test
+    fun shaderColorModeRoutesTenBitHdrHlgWideGamutAndSdrCorrectly() {
+        assertEquals(
+            DirectShaderColorMode.PASSTHROUGH_8BIT,
+            DirectMediaCodecTranscoder.resolveShaderColorMode(
+                wants10BitHevc = false,
+                inputIsHdr = false,
+                sourceIsHlg = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = false
+            )
+        )
+        assertEquals(
+            DirectShaderColorMode.PASSTHROUGH_10BIT_HDR,
+            DirectMediaCodecTranscoder.resolveShaderColorMode(
+                wants10BitHevc = true,
+                inputIsHdr = true,
+                sourceIsHlg = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true
+            )
+        )
+        assertEquals(
+            DirectShaderColorMode.HDR_PQ_TO_SDR_BT709,
+            DirectMediaCodecTranscoder.resolveShaderColorMode(
+                wants10BitHevc = false,
+                inputIsHdr = true,
+                sourceIsHlg = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true
+            )
+        )
+        assertEquals(
+            DirectShaderColorMode.HDR_HLG_TO_SDR_BT709,
+            DirectMediaCodecTranscoder.resolveShaderColorMode(
+                wants10BitHevc = false,
+                inputIsHdr = true,
+                sourceIsHlg = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true
+            )
+        )
+        assertEquals(
+            DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709,
+            DirectMediaCodecTranscoder.resolveShaderColorMode(
+                wants10BitHevc = false,
+                inputIsHdr = false,
+                sourceIsHlg = false,
+                sourceIsWideGamutSdr = true,
+                sourceIs10Bit = true
+            )
+        )
+        assertEquals(
+            DirectShaderColorMode.TENBIT_SDR_DITHER,
+            DirectMediaCodecTranscoder.resolveShaderColorMode(
+                wants10BitHevc = false,
+                inputIsHdr = false,
+                sourceIsHlg = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true
+            )
+        )
+    }
 }

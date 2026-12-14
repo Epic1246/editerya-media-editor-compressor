@@ -25,6 +25,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
+import com.editerya.domain.HdrSdrColorScience
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -168,6 +169,23 @@ internal class TargetFpsFrameDropper(
     }
 }
 
+data class AudioPreTranscodeResult(
+    val success: Boolean,
+    val audioFile: File? = null,
+    val sharedBaselineUs: Long? = null,
+    val errorDetail: String? = null,
+    val isContainerOpenError: Boolean = false
+)
+
+internal enum class DirectShaderColorMode(val glModeInt: Int) {
+    PASSTHROUGH_8BIT(0),
+    PASSTHROUGH_10BIT_HDR(0),
+    HDR_PQ_TO_SDR_BT709(1),
+    HDR_HLG_TO_SDR_BT709(2),
+    WIDE_GAMUT_BT2020_SDR_TO_BT709(3),
+    TENBIT_SDR_DITHER(4)
+}
+
 data class DirectTranscodeRequest(
     val sourceUri: Uri,
     val outputFile: File,
@@ -194,7 +212,13 @@ data class DirectTranscodeRequest(
     val highestHevcMainLevel: Int = -1,
     val vbrFallbackBitrateBps: Int = videoBitrateBps,
     val sourceIsHdr: Boolean = false,
-    val sourceIs10Bit: Boolean = false
+    val sourceIs10Bit: Boolean = false,
+    val sourceIsWideGamutSdr: Boolean = false,
+    val sourceIsHlg: Boolean = false,
+    val sourceColorRangeFull: Boolean = false,
+    val hdrPeakNits: Double = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS,
+    val preEncodedAudioFile: File? = null,
+    val preEncodedSharedBaselineUs: Long? = null
 )
 
 /**
@@ -204,6 +228,8 @@ data class DirectTranscodeRequest(
  * Mirrors the exact minimal MediaFormat architecture used by standalone Android MediaCodec
  * compressors while supporting:
  * - True 10-bit HEVC Main10 / Main10HDR10 encoding via EGL ES 3.0 RGBA1010102 + COLOR_Format32bitABGR2101010
+ * - Studio ITU-R BT.2390-9 OpenGL ES 3.0 HDR->SDR + BT.2020->BT.709 tone-mapping & triangular dithering
+ * - Audio-First AAC pre-transcoding & verification (failing fast at 0% if source audio is unreadable)
  * - Strict monotonic PTS sanitization for FFmpeg lossless-cut clips
  * - Verified trimmed audio sync (`SEEK_TO_PREVIOUS_SYNC` + written audio sample verification)
  */
@@ -217,6 +243,232 @@ internal object DirectMediaCodecTranscoder {
     private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
     private const val COLOR_FORMAT_32BIT_ABGR2101010 = 0x7F00AAA2
     const val ERROR_HDR_NEEDS_OPENGL = "DIRECT_HDR_NEEDS_OPENGL"
+
+    /**
+     * Resolves the OpenGL shader color pipeline for a [DirectTranscodeRequest] + container [MediaFormat].
+     * Pure helper so unit tests verify exact HDR/HLG/Wide-Gamut/10-bit SDR routing cleanly.
+     */
+    internal fun resolveShaderColorMode(
+        wants10BitHevc: Boolean,
+        inputIsHdr: Boolean,
+        sourceIsHlg: Boolean,
+        sourceIsWideGamutSdr: Boolean,
+        sourceIs10Bit: Boolean
+    ): DirectShaderColorMode = when {
+        wants10BitHevc -> DirectShaderColorMode.PASSTHROUGH_10BIT_HDR
+        inputIsHdr -> if (sourceIsHlg) {
+            DirectShaderColorMode.HDR_HLG_TO_SDR_BT709
+        } else {
+            DirectShaderColorMode.HDR_PQ_TO_SDR_BT709
+        }
+        sourceIsWideGamutSdr -> DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
+        sourceIs10Bit -> DirectShaderColorMode.TENBIT_SDR_DITHER
+        else -> DirectShaderColorMode.PASSTHROUGH_8BIT
+    }
+
+    /**
+     * Fast (~15ms) upfront audio sanity check executed BEFORE video encoding when passing through
+     * an existing AAC track: verifies MediaExtractor can find the audio track and read at least
+     * one valid audio packet/CSD so broken audio fails immediately at 0% rather than 100%.
+     * Returns `null` when healthy (or if the container itself cannot be opened, deferring container
+     * parsing to the remux-aware pipeline), or a diagnostic error string when audio is unreadable.
+     */
+    fun verifyAudioTrackReadable(
+        context: Context,
+        sourceUri: Uri,
+        clipStartUs: Long?
+    ): String? {
+        var extractor: MediaExtractor? = null
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            val opened = runCatching { openExtractor(context, sourceUri) }.getOrNull() ?: return null
+            val (ext, fd) = opened
+            extractor = ext
+            pfd = fd
+            // If container has no video track either, let the video/container layer report it
+            if (findTrackIndex(ext, "video/") < 0) return null
+            val audioIdx = findTrackIndex(ext, "audio/")
+            if (audioIdx < 0) return "No audio track found by MediaExtractor"
+            val fmt = ext.getTrackFormat(audioIdx)
+            val mime = fmt.getString(MediaFormat.KEY_MIME)
+            if (mime.isNullOrBlank() || !mime.startsWith("audio/")) {
+                return "Invalid audio MIME type: $mime"
+            }
+            ext.selectTrack(audioIdx)
+            if (clipStartUs != null && clipStartUs > 0L) {
+                ext.seekTo(clipStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+            val probeBuf = ByteBuffer.allocateDirect(64 * 1024)
+            val sampleSize = ext.readSampleData(probeBuf, 0)
+            if (sampleSize <= 0) {
+                "Source audio track yielded zero readable samples ($mime)"
+            } else {
+                null
+            }
+        } catch (t: Throwable) {
+            "${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+        } finally {
+            runCatching { extractor?.release() }
+            runCatching { pfd?.close() }
+        }
+    }
+
+    /**
+     * Audio-First upfront AAC transcode executed BEFORE video encoding starts:
+     * peeks the video track's initial PTS (for exact untrimmed A/V sync) and transcodes audio into
+     * a clean standalone M4A file. Any audio incompatibility fails immediately at 0% (<1s).
+     */
+    fun preTranscodeAudioToAac(
+        context: Context,
+        sourceUri: Uri,
+        outAudioFile: File,
+        targetBitrateBps: Int,
+        clipStartUs: Long?,
+        clipEndUs: Long?,
+        cancelFlag: AtomicBoolean
+    ): AudioPreTranscodeResult {
+        var initialVideoPtsUs: Long? = null
+        if ((clipStartUs ?: 0L) <= 0L) {
+            var vExt: MediaExtractor? = null
+            var vPfd: ParcelFileDescriptor? = null
+            try {
+                val (ext, fd) = openExtractor(context, sourceUri)
+                vExt = ext
+                vPfd = fd
+                val vIdx = findTrackIndex(ext, "video/")
+                if (vIdx >= 0) {
+                    ext.selectTrack(vIdx)
+                    initialVideoPtsUs = ext.sampleTime.takeIf { it >= 0L }
+                }
+            } catch (_: Throwable) {
+                // Best-effort initial video PTS peek
+            } finally {
+                runCatching { vExt?.release() }
+                runCatching { vPfd?.close() }
+            }
+        }
+        return transcodeAudioToAacFile(
+            context = context,
+            sourceUri = sourceUri,
+            outAudioFile = outAudioFile,
+            targetBitrateBps = targetBitrateBps.coerceIn(32_000, 768_000),
+            clipStartUs = clipStartUs,
+            clipEndUs = clipEndUs,
+            untrimmedVideoFirstPtsUs = initialVideoPtsUs,
+            cancelFlag = cancelFlag
+        )
+    }
+
+    /**
+     * Fast (~40-150ms) zero-reencode native MediaMuxer merge combining a freshly encoded
+     * video-only MP4 with a pre-encoded Audio-First M4A track while preserving exact orientation.
+     */
+    fun muxVideoAndAudioFiles(
+        videoOnlyFile: File,
+        audioFile: File,
+        outputFile: File,
+        cancelFlag: AtomicBoolean
+    ): Boolean {
+        var vExt: MediaExtractor? = null
+        var aExt: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        return try {
+            if (!videoOnlyFile.exists() || videoOnlyFile.length() == 0L) return false
+            if (!audioFile.exists() || audioFile.length() == 0L) return false
+            if (outputFile.exists()) runCatching { outputFile.delete() }
+
+            val videoExtractor = MediaExtractor().apply { setDataSource(videoOnlyFile.absolutePath) }
+            vExt = videoExtractor
+            val vIdx = findTrackIndex(videoExtractor, "video/")
+            if (vIdx < 0) return false
+            val vFmt = videoExtractor.getTrackFormat(vIdx)
+            val rotation = if (vFmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                runCatching { vFmt.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
+            } else 0
+            videoExtractor.selectTrack(vIdx)
+
+            val audioExtractor = MediaExtractor().apply { setDataSource(audioFile.absolutePath) }
+            aExt = audioExtractor
+            val aIdx = findTrackIndex(audioExtractor, "audio/")
+            if (aIdx < 0) return false
+            val aFmt = audioExtractor.getTrackFormat(aIdx)
+            audioExtractor.selectTrack(aIdx)
+
+            val outMux = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = outMux
+            if (rotation != 0) {
+                runCatching { outMux.setOrientationHint(((rotation % 360) + 360) % 360) }
+            }
+            val muxVTrack = outMux.addTrack(vFmt)
+            val muxATrack = outMux.addTrack(aFmt)
+            outMux.start()
+            muxerStarted = true
+
+            val buf = ByteBuffer.allocateDirect(1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var vDone = false
+            var aDone = false
+            var lastVPts = Long.MIN_VALUE
+            var lastAPts = Long.MIN_VALUE
+            var writtenVideo = 0
+            var writtenAudio = 0
+
+            while ((!vDone || !aDone) && !cancelFlag.get()) {
+                val nextV = if (!vDone) videoExtractor.sampleTime else Long.MAX_VALUE
+                val nextA = if (!aDone) audioExtractor.sampleTime else Long.MAX_VALUE
+                if (!vDone && nextV < 0L) {
+                    vDone = true
+                    continue
+                }
+                if (!aDone && nextA < 0L) {
+                    aDone = true
+                    continue
+                }
+                val writeVideo = !vDone && (aDone || nextV <= nextA)
+                val ext = if (writeVideo) videoExtractor else audioExtractor
+                buf.clear()
+                val sz = ext.readSampleData(buf, 0)
+                if (sz < 0) {
+                    if (writeVideo) vDone = true else aDone = true
+                    continue
+                }
+                val rawPts = ext.sampleTime.coerceAtLeast(0L)
+                val safePts = DirectTranscodeMath.sanitizeMonotonicPtsUs(
+                    candidatePtsUs = rawPts,
+                    lastPtsUs = if (writeVideo) lastVPts else lastAPts,
+                    minStepUs = 1_000L
+                )
+                info.offset = 0
+                info.size = sz
+                info.presentationTimeUs = safePts
+                info.flags = mapExtractorFlagsToCodecFlags(ext.sampleFlags)
+                outMux.writeSampleData(if (writeVideo) muxVTrack else muxATrack, buf, info)
+                if (writeVideo) {
+                    lastVPts = safePts
+                    writtenVideo++
+                } else {
+                    lastAPts = safePts
+                    writtenAudio++
+                }
+                ext.advance()
+            }
+
+            if (cancelFlag.get() || writtenVideo == 0 || writtenAudio == 0) {
+                return false
+            }
+            muxerStarted = false
+            outMux.stop()
+            outputFile.exists() && outputFile.length() > 0L
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { vExt?.release() }
+            runCatching { aExt?.release() }
+        }
+    }
 
     fun transcode(
         context: Context,
@@ -269,37 +521,42 @@ internal object DirectMediaCodecTranscoder {
                     elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                 )
 
-            // Guard HDR & 10-bit color fidelity:
-            // - If 10-bit HEVC is requested on HDR content, require Android 13+ RGBA1010102 surface support
-            //   (otherwise hand off to Media3's OpenGL ES 3.0 HDR pipeline).
-            // - If 8-bit SDR is requested on ANY HDR content, ALWAYS route to Media3's OpenGL ES 3.0 GPU
-            //   tone-mapping shader rather than Qualcomm/OEM decoder KEY_COLOR_TRANSFER_REQUEST (which
-            //   frequently silently no-ops and dumps grey, washed-out PQ/BT.2020 frames into 8-bit H.264).
+            // Resolve color pipeline:
+            // - 10-bit HEVC on HDR requires Android 13+ RGBA1010102 surface (else hand off to Media3 HDR).
+            // - 8-bit SDR from 10-bit HDR (PQ/HLG) or wide-gamut BT.2020 SDR runs directly through our
+            //   own Studio ITU-R BT.2390-9 OpenGL ES 3.0 shader (bypassing both OEM decoder tone-map
+            //   no-ops AND Media3's dim sdrMax=500 / green-channel-.y shader bugs!).
+            val inColorTransfer = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+            } else null
+            val inColorRange = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
+            } else null
             val inputIsHdr = DirectTranscodeMath.isMediaFormatHdr(inVideoFormat) || request.sourceIsHdr
+            val inputIsHlg = inColorTransfer == MediaFormat.COLOR_TRANSFER_HLG || request.sourceIsHlg
+            val inputRangeFull = inColorRange == MediaFormat.COLOR_RANGE_FULL || request.sourceColorRangeFull
             val wants10BitHevc = request.wants10BitHevc &&
                 request.videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
             val canUse10BitSurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 request.supportsAbgr2101010
 
-            if (wants10BitHevc) {
-                if (inputIsHdr && !canUse10BitSurface) {
-                    return Media3TurboResult(
-                        success = false,
-                        isUnsupportedFormat = false,
-                        errorCodeName = ERROR_HDR_NEEDS_OPENGL,
-                        errorDetail = "10-bit HDR source requires 10-bit surface / Media3 OpenGL HDR pipeline",
-                        elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
-                    )
-                }
-            } else if (inputIsHdr) {
+            if (wants10BitHevc && inputIsHdr && !canUse10BitSurface) {
                 return Media3TurboResult(
                     success = false,
                     isUnsupportedFormat = false,
                     errorCodeName = ERROR_HDR_NEEDS_OPENGL,
-                    errorDetail = "HDR -> 8-bit SDR routed to Media3 OpenGL GPU tone-mapping for color accuracy",
+                    errorDetail = "10-bit HDR source requires 10-bit surface / Media3 OpenGL HDR pipeline",
                     elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                 )
             }
+
+            val shaderColorMode = resolveShaderColorMode(
+                wants10BitHevc = wants10BitHevc,
+                inputIsHdr = inputIsHdr,
+                sourceIsHlg = inputIsHlg,
+                sourceIsWideGamutSdr = request.sourceIsWideGamutSdr,
+                sourceIs10Bit = request.sourceIs10Bit
+            )
 
             val rotation = resolveVideoRotation(context, request.sourceUri, inVideoFormat)
             val isRotated = rotation == 90 || rotation == 270
@@ -318,8 +575,8 @@ internal object DirectMediaCodecTranscoder {
             }
             val initialVideoPtsUs = if (clipStartUs <= 0L) vExt.sampleTime.takeIf { it >= 0L } else null
 
-            // 2. Prepare audio source track (re-encode to AAC first in a fast isolated pass if needed,
-            //    so MediaMuxer receives the final AAC csd-0 immediately with zero codec deadlocks)
+            // 2. Prepare audio source track FIRST (reusing Audio-First pre-encoded M4A if already
+            //    prepared upfront, or transcoding to AAC before a single video frame is decoded)
             var audioTrackIndexInExtractor = -1
             var audioMuxFormat: MediaFormat? = null
             var audioPtsOffsetUs = 0L
@@ -327,90 +584,110 @@ internal object DirectMediaCodecTranscoder {
             var sharedAvBaselineUs: Long? = null
 
             if (request.hasAudio) {
-                val srcAudioTrackIdx = findTrackIndex(vExt, "audio/")
-                if (srcAudioTrackIdx >= 0) {
-                    val srcAudioFmt = vExt.getTrackFormat(srcAudioTrackIdx)
-                    val srcAudioMime = srcAudioFmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                    val isMp4SafeAudio = srcAudioMime.equals("audio/mp4a-latm", ignoreCase = true) ||
-                        srcAudioMime.equals("audio/mpeg", ignoreCase = true)
-                    val mustTranscodeAudio = request.forceAudioReencode || !isMp4SafeAudio
-
-                    if (mustTranscodeAudio) {
-                        val tmpAudio = File(request.tempDir, "direct_audio_${System.nanoTime()}.m4a")
-                        tempAudioFile = tmpAudio
-                        val (audioOk, computedBaseline) = transcodeAudioToAacFile(
-                            context = context,
-                            sourceUri = request.sourceUri,
-                            outAudioFile = tmpAudio,
-                            targetBitrateBps = request.audioBitrateBps.coerceIn(32_000, 768_000),
-                            clipStartUs = request.clipStartUs,
-                            clipEndUs = request.clipEndUs,
-                            untrimmedVideoFirstPtsUs = initialVideoPtsUs,
-                            cancelFlag = cancelFlag
-                        )
-                        if (cancelFlag.get()) {
-                            return Media3TurboResult(
-                                success = false,
-                                cancelled = true,
-                                elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
-                            )
-                        }
-                        if (audioOk && tmpAudio.exists() && tmpAudio.length() > 0L) {
-                            val aExt = MediaExtractor()
-                            try {
-                                aExt.setDataSource(tmpAudio.absolutePath)
-                                val idx = findTrackIndex(aExt, "audio/")
-                                if (idx >= 0) {
-                                    audioExtractor = aExt
-                                    audioTrackIndexInExtractor = idx
-                                    audioMuxFormat = aExt.getTrackFormat(idx)
-                                    aExt.selectTrack(idx)
-                                    audioPtsOffsetUs = 0L
-                                    audioUsesOriginalTimeline = false
-                                    sharedAvBaselineUs = computedBaseline
-                                } else {
-                                    runCatching { aExt.release() }
-                                }
-                            } catch (t: Throwable) {
-                                runCatching { aExt.release() }
-                                throw t
-                            }
-                        }
-                        // Never silently drop audio or bypass target-size audio bitrate compression
-                        // when audio re-encoding was explicitly required; hand off to Tier 3 / FFmpeg.
-                        if (audioExtractor == null) {
-                            return Media3TurboResult(
-                                success = false,
-                                isUnsupportedFormat = true,
-                                errorCodeName = "DIRECT_AUDIO_TRANSCODE_FAILED",
-                                errorDetail = "Direct audio transcode failed ($srcAudioMime)",
-                                elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
-                            )
-                        }
-                    } else if (isMp4SafeAudio) {
-                        // Pass-through original MP4-safe audio track when re-encode wasn't needed
-                        val (aExt, aPfd) = openExtractor(context, request.sourceUri)
-                        audioExtractor = aExt
-                        audioPfd = aPfd
+                val preAudio = request.preEncodedAudioFile
+                if (preAudio != null && preAudio.exists() && preAudio.length() > 0L) {
+                    val aExt = MediaExtractor()
+                    try {
+                        aExt.setDataSource(preAudio.absolutePath)
                         val idx = findTrackIndex(aExt, "audio/")
                         if (idx >= 0) {
+                            audioExtractor = aExt
                             audioTrackIndexInExtractor = idx
                             audioMuxFormat = aExt.getTrackFormat(idx)
                             aExt.selectTrack(idx)
-                            audioUsesOriginalTimeline = true
-                            if (clipStartUs > 0L) {
-                                // SEEK_TO_PREVIOUS_SYNC guarantees we never jump past clipEndUs on
-                                // short trims or drop the opening audio samples; pumpAudioUpTo trims
-                                // any pre-roll samples cleanly before clipStartUs.
-                                aExt.seekTo(clipStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                                audioPtsOffsetUs = clipStartUs
-                            } else {
-                                val initialAudioPtsUs = aExt.sampleTime.takeIf { it >= 0L }
-                                sharedAvBaselineUs = DirectTranscodeMath.resolveUntrimmedAvBaselineUs(
-                                    firstVideoPtsUs = initialVideoPtsUs,
-                                    firstAudioPtsUs = initialAudioPtsUs
+                            audioPtsOffsetUs = 0L
+                            audioUsesOriginalTimeline = false
+                            sharedAvBaselineUs = request.preEncodedSharedBaselineUs
+                        } else {
+                            runCatching { aExt.release() }
+                        }
+                    } catch (t: Throwable) {
+                        runCatching { aExt.release() }
+                        throw t
+                    }
+                } else {
+                    val srcAudioTrackIdx = findTrackIndex(vExt, "audio/")
+                    if (srcAudioTrackIdx >= 0) {
+                        val srcAudioFmt = vExt.getTrackFormat(srcAudioTrackIdx)
+                        val srcAudioMime = srcAudioFmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                        val isMp4SafeAudio = srcAudioMime.equals("audio/mp4a-latm", ignoreCase = true) ||
+                            srcAudioMime.equals("audio/mpeg", ignoreCase = true)
+                        val mustTranscodeAudio = request.forceAudioReencode || !isMp4SafeAudio
+
+                        if (mustTranscodeAudio) {
+                            val tmpAudio = File(request.tempDir, "direct_audio_${System.nanoTime()}.m4a")
+                            tempAudioFile = tmpAudio
+                            val audioRes = transcodeAudioToAacFile(
+                                context = context,
+                                sourceUri = request.sourceUri,
+                                outAudioFile = tmpAudio,
+                                targetBitrateBps = request.audioBitrateBps.coerceIn(32_000, 768_000),
+                                clipStartUs = request.clipStartUs,
+                                clipEndUs = request.clipEndUs,
+                                untrimmedVideoFirstPtsUs = initialVideoPtsUs,
+                                cancelFlag = cancelFlag
+                            )
+                            if (cancelFlag.get()) {
+                                return Media3TurboResult(
+                                    success = false,
+                                    cancelled = true,
+                                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                                 )
-                                audioPtsOffsetUs = sharedAvBaselineUs ?: 0L
+                            }
+                            if (audioRes.success && tmpAudio.exists() && tmpAudio.length() > 0L) {
+                                val aExt = MediaExtractor()
+                                try {
+                                    aExt.setDataSource(tmpAudio.absolutePath)
+                                    val idx = findTrackIndex(aExt, "audio/")
+                                    if (idx >= 0) {
+                                        audioExtractor = aExt
+                                        audioTrackIndexInExtractor = idx
+                                        audioMuxFormat = aExt.getTrackFormat(idx)
+                                        aExt.selectTrack(idx)
+                                        audioPtsOffsetUs = 0L
+                                        audioUsesOriginalTimeline = false
+                                        sharedAvBaselineUs = audioRes.sharedBaselineUs
+                                    } else {
+                                        runCatching { aExt.release() }
+                                    }
+                                } catch (t: Throwable) {
+                                    runCatching { aExt.release() }
+                                    throw t
+                                }
+                            }
+                            // Never silently drop audio or bypass target-size audio bitrate compression
+                            // when audio re-encoding was explicitly required; fail immediately at 0%!
+                            if (audioExtractor == null) {
+                                return Media3TurboResult(
+                                    success = false,
+                                    isUnsupportedFormat = true,
+                                    errorCodeName = "ERROR_CODE_AUDIO_PROCESSING_FAILED",
+                                    errorDetail = audioRes.errorDetail ?: "Direct audio transcode failed ($srcAudioMime)",
+                                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                                )
+                            }
+                        } else if (isMp4SafeAudio) {
+                            // Pass-through original MP4-safe audio track when re-encode wasn't needed
+                            val (aExt, aPfd) = openExtractor(context, request.sourceUri)
+                            audioExtractor = aExt
+                            audioPfd = aPfd
+                            val idx = findTrackIndex(aExt, "audio/")
+                            if (idx >= 0) {
+                                audioTrackIndexInExtractor = idx
+                                audioMuxFormat = aExt.getTrackFormat(idx)
+                                aExt.selectTrack(idx)
+                                audioUsesOriginalTimeline = true
+                                if (clipStartUs > 0L) {
+                                    aExt.seekTo(clipStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                                    audioPtsOffsetUs = clipStartUs
+                                } else {
+                                    val initialAudioPtsUs = aExt.sampleTime.takeIf { it >= 0L }
+                                    sharedAvBaselineUs = DirectTranscodeMath.resolveUntrimmedAvBaselineUs(
+                                        firstVideoPtsUs = initialVideoPtsUs,
+                                        firstAudioPtsUs = initialAudioPtsUs
+                                    )
+                                    audioPtsOffsetUs = sharedAvBaselineUs ?: 0L
+                                }
                             }
                         }
                     }
@@ -425,10 +702,7 @@ internal object DirectMediaCodecTranscoder {
                 )
             }
 
-            // 3. Configure hardware video encoder (with full 10-bit HEVC Main10/HDR10 metadata when requested)
-            val inColorTransfer = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
-            } else null
+            // 3. Configure hardware video encoder (10-bit HEVC Main10/HDR10 or explicit BT.709 8-bit SDR)
             val (encoder, used10BitSurface) = createAndConfigureVideoEncoder(
                 videoMime = request.videoMime,
                 preferredCodecName = if (wants10BitHevc) (request.hdrEncoderName ?: request.preferredEncoderName) else request.preferredEncoderName,
@@ -442,16 +716,19 @@ internal object DirectMediaCodecTranscoder {
                 sourceFormat = inVideoFormat,
                 inputIsHdr = inputIsHdr,
                 sourceIs10Bit = request.sourceIs10Bit,
+                sourceIsWideGamutSdr = request.sourceIsWideGamutSdr,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
                 vbrFallbackBitrateBps = request.vbrFallbackBitrateBps
             )
             videoEncoder = encoder
 
+            val needsEs3Context = used10BitSurface || shaderColorMode != DirectShaderColorMode.PASSTHROUGH_8BIT
             val encoderSurface = encoder.createInputSurface()
             val inSurf = CodecInputSurface(
                 surface = encoderSurface,
                 use10BitEgl = used10BitSurface,
+                useEs3Context = needsEs3Context,
                 colorTransfer = if (used10BitSurface) inColorTransfer else null
             )
             inputSurface = inSurf
@@ -459,7 +736,14 @@ internal object DirectMediaCodecTranscoder {
             encoder.start()
 
             // 4. Configure hardware video decoder targeting our OpenGL ES external texture surface
-            val outSurf = CodecOutputSurface(encW, encH, use10BitEgl = used10BitSurface)
+            val outSurf = CodecOutputSurface(
+                width = encW,
+                height = encH,
+                use10BitEgl = used10BitSurface,
+                shaderColorMode = shaderColorMode,
+                isFullColorRange = inputRangeFull,
+                hdrPeakNits = request.hdrPeakNits.toFloat()
+            )
             outputSurface = outSurf
 
             // Clear KEY_ROTATION on decoder input format so SurfaceTexture does NOT auto-rotate
@@ -690,20 +974,19 @@ internal object DirectMediaCodecTranscoder {
                             drainEncoder(endOfStream = false)
                         }
                     } else if (decStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        // Catch OEM decoders that silently ignore KEY_COLOR_TRANSFER_REQUEST and emit
-                        // un-tonemapped HDR frames so we hand off to Media3's OpenGL GPU tone-mapper.
-                        if (inputIsHdr &&
-                            request.requestSdrToneMap &&
-                            DirectTranscodeMath.isExplicitHdrTransfer(decoder.outputFormat)
-                        ) {
-                            return Media3TurboResult(
-                                success = false,
-                                isUnsupportedFormat = false,
-                                errorCodeName = ERROR_HDR_NEEDS_OPENGL,
-                                errorDetail = "Hardware decoder ignored SDR tone-map request",
-                                elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
-                            )
-                        }
+                        // Sync exact bitstream color transfer (PQ vs HLG) and range (Limited vs Full)
+                        // detected by the hardware decoder into our Studio ES 3.0 GPU tone-mapping shader.
+                        val decFmt = decoder.outputFormat
+                        val decTransfer = if (decFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                            runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+                        } else null
+                        val decRange = if (decFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                            runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
+                        } else null
+                        outSurf.updateRuntimeColorParams(
+                            colorTransfer = decTransfer,
+                            colorRange = decRange
+                        )
                         drainEncoder(endOfStream = false)
                     } else if (decStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         drainEncoder(endOfStream = false)
@@ -803,6 +1086,7 @@ internal object DirectMediaCodecTranscoder {
         sourceFormat: MediaFormat,
         inputIsHdr: Boolean,
         sourceIs10Bit: Boolean = false,
+        sourceIsWideGamutSdr: Boolean = false,
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps
@@ -856,7 +1140,12 @@ internal object DirectMediaCodecTranscoder {
                 }
                 if (wants10BitHevc) {
                     copyColorMetadata(this, includeHdrStaticInfo = true)
-                } else if (!inputIsHdr) {
+                } else if (inputIsHdr || sourceIsWideGamutSdr) {
+                    // Studio OpenGL ES 3.0 BT.2390 HDR->SDR / BT.2020->BT.709 outputs exact BT.709 SDR!
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                } else {
                     copyColorMetadata(this, includeHdrStaticInfo = false)
                     // Ensure 10-bit SDR -> 8-bit SDR and HD SDR outputs always carry explicit
                     // BT.709 SDR tags so players never fall back to dull BT.601 color decoding.
@@ -980,7 +1269,7 @@ internal object DirectMediaCodecTranscoder {
         clipEndUs: Long?,
         untrimmedVideoFirstPtsUs: Long?,
         cancelFlag: AtomicBoolean
-    ): Pair<Boolean, Long?> {
+    ): AudioPreTranscodeResult {
         var pfd: ParcelFileDescriptor? = null
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
@@ -989,20 +1278,38 @@ internal object DirectMediaCodecTranscoder {
         var muxerStarted = false
 
         return try {
-            val (ext, fd) = openExtractor(context, sourceUri)
+            val (ext, fd) = try {
+                openExtractor(context, sourceUri)
+            } catch (openErr: Throwable) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "${openErr.javaClass.simpleName}: ${openErr.message.orEmpty()}",
+                    isContainerOpenError = true
+                )
+            }
             extractor = ext
             pfd = fd
             val audioIdx = findTrackIndex(ext, "audio/")
-            if (audioIdx < 0) return false to null
+            if (audioIdx < 0) {
+                return AudioPreTranscodeResult(success = false, errorDetail = "No audio track found in source")
+            }
 
             val inFmt = ext.getTrackFormat(audioIdx)
-            val inMime = inFmt.getString(MediaFormat.KEY_MIME) ?: return false to null
+            val inMime = inFmt.getString(MediaFormat.KEY_MIME)
+                ?: return AudioPreTranscodeResult(success = false, errorDetail = "Missing audio MIME type")
             var encSampleRate = if (inFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 48_000)
             } else 48_000
-            var encChannels = if (inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 6)
+            val rawChannels = if (inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else 2
+            if (rawChannels > 6) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "Surround ${rawChannels}-channel audio requires FFmpeg downmix ($inMime)"
+                )
+            }
+            var encChannels = rawChannels.coerceIn(1, 6)
 
             ext.selectTrack(audioIdx)
             val startUs = clipStartUs ?: 0L
@@ -1038,6 +1345,7 @@ internal object DirectMediaCodecTranscoder {
             // and channel count (fixes HE-AAC SBR/PS streams that decode at 2x container rate).
             fun ensureEncoderStarted(sr: Int, ch: Int): MediaCodec {
                 encoder?.let { return it }
+                require(ch <= 6) { "Surround ${ch}-channel decoded PCM requires FFmpeg downmix ($inMime)" }
                 encSampleRate = sr.coerceIn(8_000, 48_000)
                 encChannels = ch.coerceIn(1, 6)
                 val safeFloorBps = if (encChannels > 2) encChannels * 24_000 else 32_000
@@ -1201,14 +1509,29 @@ internal object DirectMediaCodecTranscoder {
                 // Drain AAC encoder output
                 encoder?.let { drainAudioEncoder(it, endOfStream = decoderDone) }
             }
-            if (cancelFlag.get() || !muxerStarted) {
-                return false to null
+            if (cancelFlag.get()) {
+                return AudioPreTranscodeResult(success = false, errorDetail = "Cancelled")
+            }
+            if (!muxerStarted) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "Audio encoder produced zero AAC samples ($inMime)"
+                )
             }
             muxerStarted = false
             outMux.stop()
-            (outAudioFile.exists() && outAudioFile.length() > 0L) to sharedBaselineUs
-        } catch (_: Throwable) {
-            false to null
+            val ok = outAudioFile.exists() && outAudioFile.length() > 0L
+            AudioPreTranscodeResult(
+                success = ok,
+                audioFile = if (ok) outAudioFile else null,
+                sharedBaselineUs = sharedBaselineUs,
+                errorDetail = if (ok) null else "Audio muxer wrote empty M4A ($inMime)"
+            )
+        } catch (t: Throwable) {
+            AudioPreTranscodeResult(
+                success = false,
+                errorDetail = "${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+            )
         } finally {
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
@@ -1305,6 +1628,7 @@ internal object DirectMediaCodecTranscoder {
     private class CodecInputSurface(
         private val surface: Surface,
         private val use10BitEgl: Boolean = false,
+        private val useEs3Context: Boolean = use10BitEgl,
         private val colorTransfer: Int? = null
     ) {
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -1318,26 +1642,39 @@ internal object DirectMediaCodecTranscoder {
                 val version = IntArray(2)
                 require(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "Unable to initialize EGL14" }
 
-                val config = chooseEglConfig(eglDisplay, use10BitEgl)
+                val (config, glVersion) = chooseEglConfig(eglDisplay, use10BitEgl, useEs3Context)
                 val contextAttribs = intArrayOf(
-                    EGL14.EGL_CONTEXT_CLIENT_VERSION, if (use10BitEgl) 3 else 2,
+                    EGL14.EGL_CONTEXT_CLIENT_VERSION, glVersion,
                     EGL14.EGL_NONE
                 )
                 eglContext = EGL14.eglCreateContext(eglDisplay, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-                require(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGL context" }
-
-                val surfaceAttribs = buildWindowSurfaceAttribs(eglDisplay, use10BitEgl, colorTransfer)
-                eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, surface, surfaceAttribs, 0)
-                if (eglSurface == EGL14.EGL_NO_SURFACE && surfaceAttribs.size > 1) {
-                    eglSurface = EGL14.eglCreateWindowSurface(
+                if (eglContext == EGL14.EGL_NO_CONTEXT && !use10BitEgl && glVersion == 3) {
+                    val (cfg2, _) = chooseEglConfig(eglDisplay, wants10Bit = false, wantsEs3 = false)
+                    eglContext = EGL14.eglCreateContext(
                         eglDisplay,
-                        config,
-                        surface,
-                        intArrayOf(EGL14.EGL_NONE),
+                        cfg2,
+                        EGL14.EGL_NO_CONTEXT,
+                        intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
                         0
                     )
+                    require(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGL context" }
+                    eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg2, surface, intArrayOf(EGL14.EGL_NONE), 0)
+                    require(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL window surface" }
+                } else {
+                    require(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGL context" }
+                    val surfaceAttribs = buildWindowSurfaceAttribs(eglDisplay, use10BitEgl, colorTransfer)
+                    eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, surface, surfaceAttribs, 0)
+                    if (eglSurface == EGL14.EGL_NO_SURFACE && surfaceAttribs.size > 1) {
+                        eglSurface = EGL14.eglCreateWindowSurface(
+                            eglDisplay,
+                            config,
+                            surface,
+                            intArrayOf(EGL14.EGL_NONE),
+                            0
+                        )
+                    }
+                    require(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL window surface" }
                 }
-                require(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL window surface" }
             } catch (t: Throwable) {
                 runCatching { release() }
                 throw t
@@ -1362,7 +1699,11 @@ internal object DirectMediaCodecTranscoder {
             }
         }
 
-        private fun chooseEglConfig(display: EGLDisplay, wants10Bit: Boolean): EGLConfig {
+        private fun chooseEglConfig(
+            display: EGLDisplay,
+            wants10Bit: Boolean,
+            wantsEs3: Boolean
+        ): Pair<EGLConfig, Int> {
             val configs = arrayOfNulls<EGLConfig>(1)
             val numConfigs = IntArray(1)
             if (wants10Bit) {
@@ -1378,7 +1719,7 @@ internal object DirectMediaCodecTranscoder {
                 if (EGL14.eglChooseConfig(display, tenBitRecordable, 0, configs, 0, configs.size, numConfigs, 0) &&
                     numConfigs[0] > 0 && configs[0] != null
                 ) {
-                    return configs[0]!!
+                    return configs[0]!! to 3
                 }
                 val tenBitPlain = intArrayOf(
                     EGL14.EGL_RED_SIZE, 10,
@@ -1392,7 +1733,36 @@ internal object DirectMediaCodecTranscoder {
                     EGL14.eglChooseConfig(display, tenBitPlain, 0, configs, 0, configs.size, numConfigs, 0) &&
                         numConfigs[0] > 0 && configs[0] != null
                 ) { "Unable to choose 10-bit RGBA1010102 EGLConfig" }
-                return configs[0]!!
+                return configs[0]!! to 3
+            }
+            if (wantsEs3) {
+                val es3Recordable = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                    EGL_RECORDABLE_ANDROID, 1,
+                    EGL14.EGL_NONE
+                )
+                if (EGL14.eglChooseConfig(display, es3Recordable, 0, configs, 0, configs.size, numConfigs, 0) &&
+                    numConfigs[0] > 0 && configs[0] != null
+                ) {
+                    return configs[0]!! to 3
+                }
+                val es3Plain = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                    EGL14.EGL_NONE
+                )
+                if (EGL14.eglChooseConfig(display, es3Plain, 0, configs, 0, configs.size, numConfigs, 0) &&
+                    numConfigs[0] > 0 && configs[0] != null
+                ) {
+                    return configs[0]!! to 3
+                }
             }
             val recordableAttribs = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
@@ -1406,7 +1776,7 @@ internal object DirectMediaCodecTranscoder {
             if (EGL14.eglChooseConfig(display, recordableAttribs, 0, configs, 0, configs.size, numConfigs, 0) &&
                 numConfigs[0] > 0 && configs[0] != null
             ) {
-                return configs[0]!!
+                return configs[0]!! to 2
             }
             val fallbackAttribs = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
@@ -1420,7 +1790,7 @@ internal object DirectMediaCodecTranscoder {
                 EGL14.eglChooseConfig(display, fallbackAttribs, 0, configs, 0, configs.size, numConfigs, 0) &&
                     numConfigs[0] > 0 && configs[0] != null
             ) { "Unable to choose EGLConfig" }
-            return configs[0]!!
+            return configs[0]!! to 2
         }
 
         fun makeCurrent() {
@@ -1452,12 +1822,15 @@ internal object DirectMediaCodecTranscoder {
 
     /**
      * External OES SurfaceTexture receiver + OpenGL ES 2.0/3.0 quad renderer with dedicated Looper
-     * thread so SurfaceTexture.onFrameAvailable never deadlocks the transcode thread.
+     * thread and Studio ITU-R BT.2390-9 HDR->SDR / BT.2020->BT.709 tone-mapping + IGN dithering.
      */
     private class CodecOutputSurface(
         width: Int,
         height: Int,
-        use10BitEgl: Boolean = false
+        use10BitEgl: Boolean = false,
+        shaderColorMode: DirectShaderColorMode = DirectShaderColorMode.PASSTHROUGH_8BIT,
+        isFullColorRange: Boolean = false,
+        private val hdrPeakNits: Float = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS.toFloat()
     ) : SurfaceTexture.OnFrameAvailableListener {
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         private val frameSyncObject = Object()
@@ -1487,12 +1860,24 @@ internal object DirectMediaCodecTranscoder {
         private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
         private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
+        @Volatile
+        private var activeColorModeInt: Int = shaderColorMode.glModeInt
+
+        @Volatile
+        private var activeFullRange: Boolean = isFullColorRange
+
+        private var usesYuvSampler: Boolean = false
         private var program: Int = 0
         private var textureId: Int = 0
         private val mvpMatrixHandle: Int
         private val stMatrixHandle: Int
         private val positionHandle: Int
         private val textureHandle: Int
+        private val texSamplerHandle: Int
+        private val yuvMatrixHandle: Int
+        private val yuvOffsetHandle: Int
+        private val colorModeHandle: Int
+        private val peakNitsHandle: Int
 
         private val surfaceTexture: SurfaceTexture
         val surface: Surface
@@ -1503,17 +1888,48 @@ internal object DirectMediaCodecTranscoder {
             var createdSt: SurfaceTexture? = null
             var createdSurface: Surface? = null
             try {
-                createdProgram = if (use10BitEgl) {
-                    runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
-                        .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
-                } else {
-                    createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+                val wantsStudioHdrShader = shaderColorMode == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709 ||
+                    shaderColorMode == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709 ||
+                    shaderColorMode == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
+
+                createdProgram = when {
+                    wantsStudioHdrShader -> {
+                        val glExts = runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
+                        val hasYuvTarget = glExts.contains("GL_EXT_YUV_target")
+                        if (hasYuvTarget) {
+                            runCatching {
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3).also {
+                                    usesYuvSampler = true
+                                }
+                            }.getOrElse {
+                                usesYuvSampler = false
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
+                            }
+                        } else {
+                            usesYuvSampler = false
+                            createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
+                        }
+                    }
+                    shaderColorMode == DirectShaderColorMode.TENBIT_SDR_DITHER -> {
+                        runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_SDR_DITHER_ES3) }
+                            .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
+                    }
+                    use10BitEgl -> {
+                        runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
+                            .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
+                    }
+                    else -> createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
                 }
                 program = createdProgram
                 positionHandle = GLES20.glGetAttribLocation(program, "aPosition")
                 textureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
                 mvpMatrixHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
                 stMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
+                texSamplerHandle = GLES20.glGetUniformLocation(program, "sTexture")
+                yuvMatrixHandle = GLES20.glGetUniformLocation(program, "uYuvToRgbMatrix")
+                yuvOffsetHandle = GLES20.glGetUniformLocation(program, "uYuvOffset")
+                colorModeHandle = GLES20.glGetUniformLocation(program, "uColorMode")
+                peakNitsHandle = GLES20.glGetUniformLocation(program, "uPeakNits")
 
                 val textures = IntArray(1)
                 GLES20.glGenTextures(1, textures, 0)
@@ -1540,6 +1956,23 @@ internal object DirectMediaCodecTranscoder {
                 if (createdTexId != 0) runCatching { GLES20.glDeleteTextures(1, intArrayOf(createdTexId), 0) }
                 runCatching { callbackThread.quitSafely() }
                 throw t
+            }
+        }
+
+        fun updateRuntimeColorParams(colorTransfer: Int?, colorRange: Int?) {
+            if (activeColorModeInt == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt ||
+                activeColorModeInt == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt
+            ) {
+                if (colorTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
+                    activeColorModeInt = DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt
+                } else if (colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+                    activeColorModeInt = DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
+                }
+            }
+            if (colorRange == MediaFormat.COLOR_RANGE_FULL) {
+                activeFullRange = true
+            } else if (colorRange == MediaFormat.COLOR_RANGE_LIMITED) {
+                activeFullRange = false
             }
         }
 
@@ -1574,6 +2007,28 @@ internal object DirectMediaCodecTranscoder {
             GLES20.glUseProgram(program)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            if (texSamplerHandle >= 0) {
+                GLES20.glUniform1i(texSamplerHandle, 0)
+            }
+
+            if (usesYuvSampler && yuvMatrixHandle >= 0) {
+                val matrix = if (activeFullRange) {
+                    BT2020_FULL_RANGE_YUV_TO_RGB
+                } else {
+                    BT2020_LIMITED_RANGE_YUV_TO_RGB
+                }
+                GLES20.glUniformMatrix3fv(yuvMatrixHandle, 1, false, matrix, 0)
+                if (yuvOffsetHandle >= 0) {
+                    val yOff = if (activeFullRange) 0.0f else 0.0625f
+                    GLES20.glUniform3f(yuvOffsetHandle, yOff, 0.5f, 0.5f)
+                }
+            }
+            if (colorModeHandle >= 0) {
+                GLES20.glUniform1i(colorModeHandle, activeColorModeInt)
+            }
+            if (peakNitsHandle >= 0) {
+                GLES20.glUniform1f(peakNitsHandle, hdrPeakNits.coerceIn(300f, 4000f))
+            }
 
             triangleVertices.position(0)
             GLES20.glVertexAttribPointer(positionHandle, 3, GLES20.GL_FLOAT, false, 20, triangleVertices)
@@ -1599,6 +2054,18 @@ internal object DirectMediaCodecTranscoder {
         }
 
         companion object {
+            // ITU-R BT.2020 YUV -> RGB column-major matrices (matching Media3 DefaultShaderProgram)
+            private val BT2020_FULL_RANGE_YUV_TO_RGB = floatArrayOf(
+                1.0000f, 1.0000f, 1.0000f,
+                0.0000f, -0.1646f, 1.8814f,
+                1.4746f, -0.5714f, 0.0000f
+            )
+            private val BT2020_LIMITED_RANGE_YUV_TO_RGB = floatArrayOf(
+                1.1689f, 1.1689f, 1.1689f,
+                0.0000f, -0.1881f, 2.1502f,
+                1.6853f, -0.6530f, 0.0000f
+            )
+
             private const val VERTEX_SHADER = """
                 uniform mat4 uMVPMatrix;
                 uniform mat4 uSTMatrix;
@@ -1621,7 +2088,8 @@ internal object DirectMediaCodecTranscoder {
                 }
             """
 
-            private const val VERTEX_SHADER_ES3 = """#version 300 es
+            private val VERTEX_SHADER_ES3 = """
+                #version 300 es
                 uniform mat4 uMVPMatrix;
                 uniform mat4 uSTMatrix;
                 in vec4 aPosition;
@@ -1631,9 +2099,10 @@ internal object DirectMediaCodecTranscoder {
                     gl_Position = uMVPMatrix * aPosition;
                     vTextureCoord = (uSTMatrix * aTextureCoord).xy;
                 }
-            """
+            """.trimIndent()
 
-            private const val FRAGMENT_SHADER_ES3 = """#version 300 es
+            private val FRAGMENT_SHADER_ES3 = """
+                #version 300 es
                 #extension GL_OES_EGL_image_external_essl3 : require
                 precision highp float;
                 in vec2 vTextureCoord;
@@ -1642,7 +2111,239 @@ internal object DirectMediaCodecTranscoder {
                 void main() {
                     fragColor = texture(sTexture, vTextureCoord);
                 }
+            """.trimIndent()
+
+            private val FRAGMENT_SHADER_SDR_DITHER_ES3 = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external_essl3 : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform samplerExternalOES sTexture;
+                out vec4 fragColor;
+                float ign(vec2 p) {
+                    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+                    return fract(magic.z * fract(dot(p, magic.xy)));
+                }
+                void main() {
+                    vec4 c = texture(sTexture, vTextureCoord);
+                    float n1 = ign(gl_FragCoord.xy);
+                    float n2 = ign(gl_FragCoord.xy + vec2(5.588238, 11.176476));
+                    float d = (n1 + n2 - 1.0) / 255.0;
+                    fragColor = vec4(clamp(c.rgb + vec3(d), 0.0, 1.0), 1.0);
+                }
+            """.trimIndent()
+
+            /**
+             * Shared Studio ITU-R BT.2390-9 + Soft BT.2020->BT.709 Gamut Compression +
+             * Stevens/Hunt Perceptual Contrast & Saturation + Exact BT.709 OETF + IGN Dithering
+             * GLSL body (identical math to [HdrSdrColorScience]).
+             */
+            private const val STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS = """
+                const mat3 BT2020_TO_BT709 = mat3(
+                    1.6604910, -0.1245505, -0.0181508,
+                   -0.5876411,  1.1328999, -0.1005789,
+                   -0.0728499, -0.0083494,  1.1187297
+                );
+                const vec3 LUMA_2020 = vec3(0.26270021, 0.67799807, 0.05930172);
+                const vec3 LUMA_709  = vec3(0.21263901, 0.71516868, 0.07219232);
+                const float SDR_WHITE_NITS = 203.0;
+
+                float pqOetfScalar(float nits) {
+                    const float m1 = 2610.0 / 16384.0;
+                    const float m2 = (2523.0 / 4096.0) * 128.0;
+                    const float c1 = 3424.0 / 4096.0;
+                    const float c2 = (2413.0 / 4096.0) * 32.0;
+                    const float c3 = (2392.0 / 4096.0) * 32.0;
+                    float y = clamp(nits / 10000.0, 0.0, 1.0);
+                    float ym1 = pow(max(y, 0.0), m1);
+                    return pow(max((c1 + c2 * ym1) / (1.0 + c3 * ym1), 0.0), m2);
+                }
+
+                float pqEotfScalar(float e) {
+                    const float m1 = 2610.0 / 16384.0;
+                    const float m2 = (2523.0 / 4096.0) * 128.0;
+                    const float c1 = 3424.0 / 4096.0;
+                    const float c2 = (2413.0 / 4096.0) * 32.0;
+                    const float c3 = (2392.0 / 4096.0) * 32.0;
+                    float ep = pow(clamp(e, 0.0, 1.0), 1.0 / m2);
+                    float num = max(ep - c1, 0.0);
+                    float den = max(c2 - c3 * ep, 1e-6);
+                    return 10000.0 * pow(num / den, 1.0 / m1);
+                }
+
+                vec3 pqEotfRgbNits(vec3 pq) {
+                    return vec3(pqEotfScalar(pq.r), pqEotfScalar(pq.g), pqEotfScalar(pq.b));
+                }
+
+                float hlgInvOetfScalar(float e) {
+                    const float a = 0.17883277;
+                    const float b = 0.28466892;
+                    const float c = 0.55991073;
+                    float v = clamp(e, 0.0, 1.0);
+                    return (v <= 0.5) ? (v * v / 3.0) : ((exp((v - c) / a) + b) / 12.0);
+                }
+
+                vec3 hlgEotfRgbNits(vec3 hlg) {
+                    vec3 s = vec3(hlgInvOetfScalar(hlg.r), hlgInvOetfScalar(hlg.g), hlgInvOetfScalar(hlg.b));
+                    float ys = dot(s, LUMA_2020);
+                    float gain = 1000.0 * pow(max(ys, 1e-6), 0.2);
+                    return s * gain;
+                }
+
+                float bt709EotfScalar(float e) {
+                    float v = clamp(e, 0.0, 1.0);
+                    return (v < 0.081) ? (v / 4.5) : pow((v + 0.099) / 1.099, 1.0 / 0.45);
+                }
+
+                float bt709OetfScalar(float l) {
+                    float v = clamp(l, 0.0, 1.0);
+                    return (v < 0.018) ? (4.5 * v) : (1.099 * pow(v, 0.45) - 0.099);
+                }
+
+                vec3 bt709OetfRgb(vec3 lin) {
+                    return vec3(bt709OetfScalar(lin.r), bt709OetfScalar(lin.g), bt709OetfScalar(lin.b));
+                }
+
+                float bt2390Normalized(float valNits, float peakNits) {
+                    if (valNits <= 1e-5) return 0.0;
+                    float safePeak = max(peakNits, SDR_WHITE_NITS + 50.0);
+                    float maxLum = pqOetfScalar(safePeak);
+                    float maxOut = pqOetfScalar(SDR_WHITE_NITS);
+                    float e1 = min(1.0, pqOetfScalar(valNits) / max(maxLum, 1e-6));
+                    float maxL = maxOut / max(maxLum, 1e-6);
+                    float ks = 1.5 * maxL - 0.5;
+                    float e2 = e1;
+                    if (e1 >= ks) {
+                        float t = (e1 - ks) / max(1.0 - ks, 1e-6);
+                        float t2 = t * t;
+                        float t3 = t2 * t;
+                        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                           + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                           + (-2.0 * t3 + 3.0 * t2) * maxL;
+                    }
+                    return clamp(pqEotfScalar(e2 * maxLum) / SDR_WHITE_NITS, 0.0, 1.0);
+                }
+
+                float ign(vec2 p) {
+                    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+                    return fract(magic.z * fract(dot(p, magic.xy)));
+                }
+
+                vec3 applyTriangularDither(vec3 c) {
+                    float n1 = ign(gl_FragCoord.xy);
+                    float n2 = ign(gl_FragCoord.xy + vec2(5.588238, 11.176476));
+                    float d = (n1 + n2 - 1.0) / 255.0;
+                    return clamp(c + vec3(d), 0.0, 1.0);
+                }
+
+                vec3 mapStudioColorToBt709Sdr(vec3 elecRgb2020, int mode, float peakNits) {
+                    if (mode == 3) {
+                        // Wide-gamut BT.2020 SDR (BT.709 transfer) -> BT.709 SDR
+                        vec3 lin2020 = vec3(bt709EotfScalar(elecRgb2020.r), bt709EotfScalar(elecRgb2020.g), bt709EotfScalar(elecRgb2020.b));
+                        vec3 c7 = BT2020_TO_BT709 * lin2020;
+                        float y7 = max(0.0, dot(c7, LUMA_709));
+                        float lo = min(c7.r, min(c7.g, c7.b));
+                        if (lo < 0.0 && y7 > 1e-5) {
+                            float tLuma = y7 / max(y7 - lo, 1e-5);
+                            float t = 0.55 * tLuma + 0.45;
+                            c7 = max(vec3(0.0), vec3(y7) + (c7 - vec3(y7)) * t);
+                        } else {
+                            c7 = max(vec3(0.0), c7);
+                        }
+                        float hi = max(c7.r, max(c7.g, c7.b));
+                        if (hi > 1.0) {
+                            c7 /= hi;
+                        }
+                        return applyTriangularDither(bt709OetfRgb(c7));
+                    }
+
+                    // HDR PQ (mode == 1) or HLG (mode == 2) -> Studio BT.2390-9 SDR
+                    vec3 rgbNits = (mode == 2) ? hlgEotfRgbNits(elecRgb2020) : pqEotfRgbNits(elecRgb2020);
+                    float m2020 = max(rgbNits.r, max(rgbNits.g, rgbNits.b));
+                    if (m2020 <= 1e-5) {
+                        return vec3(0.0);
+                    }
+                    float y2020 = dot(rgbNits, LUMA_2020);
+                    float metric = 0.50 * y2020 + 0.50 * m2020;
+                    float metricOut = bt2390Normalized(metric, peakNits);
+                    vec3 tm = rgbNits * (metricOut / max(metric, 1e-5));
+
+                    vec3 c7 = BT2020_TO_BT709 * tm;
+                    float y7 = max(0.0, dot(c7, LUMA_709));
+
+                    // Step 1: Soft negative-channel gamut mapping preserving vivid chroma
+                    float lo = min(c7.r, min(c7.g, c7.b));
+                    if (lo < 0.0 && y7 > 1e-5) {
+                        float tLuma = y7 / max(y7 - lo, 1e-5);
+                        float t = 0.55 * tLuma + 0.45;
+                        c7 = max(vec3(0.0), vec3(y7) + (c7 - vec3(y7)) * t);
+                    } else {
+                        c7 = max(vec3(0.0), c7);
+                    }
+
+                    // Step 2: Hue-preserving highlight rolloff (crimson stays red, never salmon/pink)
+                    float hi = max(c7.r, max(c7.g, c7.b));
+                    if (hi > 1.0) {
+                        float desatT = clamp((hi - 1.5) * 0.25, 0.0, 0.35);
+                        vec3 sc = c7 / hi;
+                        float ySc = min(1.0, dot(sc, LUMA_709));
+                        c7 = mix(sc, vec3(1.0), desatT * ySc);
+                    }
+
+                    // Step 3: Stevens/Hunt perceptual contrast & saturation compensation
+                    float y7c = clamp(dot(c7, LUMA_709), 0.0, 1.0);
+                    if (y7c > 1e-5) {
+                        float yPow = pow(y7c, 1.06);
+                        float yBoost = clamp((yPow * 1.08) / (1.0 + 0.08 * yPow), 0.0, 1.0);
+                        c7 *= (yBoost / y7c);
+                        c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.12);
+                        float hi2 = max(c7.r, max(c7.g, c7.b));
+                        if (hi2 > 1.0) {
+                            c7 /= hi2;
+                        }
+                    }
+
+                    return applyTriangularDither(bt709OetfRgb(c7));
+                }
             """
+
+            private val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3 = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external : require
+                #extension GL_EXT_YUV_target : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform __samplerExternal2DY2YEXT sTexture;
+                uniform mat3 uYuvToRgbMatrix;
+                uniform vec3 uYuvOffset;
+                uniform int uColorMode;
+                uniform float uPeakNits;
+                out vec4 fragColor;
+                $STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS
+                void main() {
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
+                    vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits);
+                    fragColor = vec4(sdr709, 1.0);
+                }
+            """.trimIndent()
+
+            private val FRAGMENT_SHADER_STUDIO_HDR_OES_ES3 = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external_essl3 : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform samplerExternalOES sTexture;
+                uniform int uColorMode;
+                uniform float uPeakNits;
+                out vec4 fragColor;
+                $STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS
+                void main() {
+                    vec3 elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
+                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits);
+                    fragColor = vec4(sdr709, 1.0);
+                }
+            """.trimIndent()
 
             private fun loadShader(shaderType: Int, source: String): Int {
                 val shader = GLES20.glCreateShader(shaderType)

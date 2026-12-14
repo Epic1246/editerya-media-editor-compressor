@@ -1861,14 +1861,17 @@ object FfmpegMath {
     private fun buildColorAndHdrPlan(
         media: MediaInfo,
         targetBitDepth: BitDepthOption,
-        enableHdrToSdrTonemap: Boolean
+        enableHdrToSdrTonemap: Boolean,
+        hdrLutPath: String? = null
     ): ColorAndHdrPlan {
         val prim = normalizeColorPrimary(media.colorPrimaries)
         val trc = normalizeColorTransfer(media.colorTransfer)
         val space = normalizeColorSpace(media.colorSpace)
         val rangePair = normalizeColorRange(media.colorRange)
 
-        // 1) HDR -> 8-bit SDR vibrant Mobius tone-mapping (automatic for all PQ/HLG/HDR10/DolbyVision sources)
+        // 1) HDR -> 8-bit SDR Studio ITU-R BT.2390-9 tone-mapping (203-nit BT.2408 diffuse white,
+        //    hue-preserving gamut compression, Stevens/Hunt perceptual contrast & saturation,
+        //    and Floyd-Steinberg error-diffusion dithering).
         if (media.needsHdrToSdrTonemap && targetBitDepth == BitDepthOption.BIT_8) {
             if (!enableHdrToSdrTonemap) {
                 return ColorAndHdrPlan()
@@ -1877,13 +1880,23 @@ object FfmpegMath {
             val inPrim = prim ?: "bt2020"
             val inMatrix = space ?: "bt2020nc"
             val inRange = rangePair?.first ?: "tv"
-            val tonemapVf =
-                "zscale=tin=$inTrc:min=$inMatrix:pin=$inPrim:rin=$inRange:t=linear:npl=100," +
-                    "format=gbrpf32le," +
-                    "zscale=p=bt709," +
-                    "tonemap=tonemap=mobius:desat=0," +
-                    "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered," +
+            val tonemapVf = if (!hdrLutPath.isNullOrBlank()) {
+                val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(hdrLutPath)
+                "zscale=min=$inMatrix:rin=$inRange:m=gbr:r=pc," +
+                    "format=gbrp16le," +
+                    "lut3d=file='$escapedLut':interp=tetrahedral," +
+                    "zscale=pin=bt709:tin=bt709:min=gbr:rin=pc:p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
                     "format=yuv420p"
+            } else {
+                val peakNits = HdrSdrColorScience.resolveHdrPeakNits(media)
+                val peakParam = HdrSdrColorScience.formatFfmpegTonemapPeakParam(peakNits)
+                "zscale=tin=$inTrc:min=$inMatrix:pin=$inPrim:rin=$inRange:t=linear:npl=203," +
+                    "format=gbrpf32le," +
+                    "tonemap=tonemap=mobius:param=0.50:desat=0:peak=$peakParam," +
+                    "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
+                    "format=yuv420p," +
+                    "eq=contrast=1.06:saturation=1.12:gamma=0.97"
+            }
             return ColorAndHdrPlan(
                 tonemapFilter = tonemapVf,
                 ffmpegColorArgs = listOf(
@@ -1913,7 +1926,7 @@ object FfmpegMath {
             val gamutVf =
                 "zscale=tin=$inTrc:min=$inMatrix:pin=$inPrim:rin=$inRange:t=linear," +
                     "format=gbrpf32le," +
-                    "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=ordered," +
+                    "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
                     "format=yuv420p"
             return ColorAndHdrPlan(
                 tonemapFilter = gamutVf,
@@ -1937,7 +1950,7 @@ object FfmpegMath {
             return ColorAndHdrPlan()
         }
 
-        // 3) 10-bit / 12-bit Standard SDR -> 8-bit SDR: fast NEON ordered dithering + complete BT.709 tags
+        // 3) 10-bit / 12-bit Standard SDR -> 8-bit SDR: error-diffusion dithering + complete BT.709 tags
         if (media.bitDepthIn != "8bit" && targetBitDepth == BitDepthOption.BIT_8) {
             val isHdOrBt709 = (media.width ?: 0) >= 1280 ||
                 (media.height ?: 0) >= 720 ||
@@ -1965,7 +1978,7 @@ object FfmpegMath {
             ffArgs.addAll(listOf("-color_range", outRange.first))
             x265Params.add("range=${outRange.second}")
             return ColorAndHdrPlan(
-                tonemapFilter = if (enableHdrToSdrTonemap) "zscale=d=ordered,format=yuv420p" else null,
+                tonemapFilter = if (enableHdrToSdrTonemap) "zscale=d=error_diffusion,format=yuv420p" else null,
                 ffmpegColorArgs = ffArgs,
                 x265ColorParams = x265Params
             )
@@ -2013,6 +2026,32 @@ object FfmpegMath {
     private fun joinVideoFilters(vararg filters: String?): String? {
         val parts = filters.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(",")
+    }
+
+    /**
+     * Folds numeric resize filters (`scale=-2:720`, `scale=720:-2`, `scale=1280:720,setsar=1`)
+     * directly into the leading `zscale` filter with `f=spline36` when 10-bit/HDR color conversion
+     * is active, preserving full 16-bit/float precision instead of pre-scaling in swscale.
+     */
+    private fun combineScaleAndColorFilters(
+        scaleVf: String?,
+        tonemapFilter: String?,
+        vararg trailingFilters: String?
+    ): String? {
+        if (scaleVf.isNullOrBlank() || tonemapFilter.isNullOrBlank() || !tonemapFilter.startsWith("zscale=")) {
+            return joinVideoFilters(scaleVf, tonemapFilter, *trailingFilters)
+        }
+        val scaleCore = scaleVf.substringBefore(',')
+        val scaleExtra = if (scaleVf.contains(',')) scaleVf.substringAfter(',') else null
+        val dims = if (scaleCore.startsWith("scale=")) scaleCore.removePrefix("scale=").split(':') else emptyList()
+        val wPart = dims.getOrNull(0)?.toIntOrNull()
+        val hPart = dims.getOrNull(1)?.toIntOrNull()
+        if (dims.size == 2 && wPart != null && hPart != null) {
+            val zscaleRest = tonemapFilter.removePrefix("zscale=")
+            val merged = "zscale=w=$wPart:h=$hPart:f=spline36:$zscaleRest"
+            return joinVideoFilters(merged, scaleExtra, *trailingFilters)
+        }
+        return joinVideoFilters(scaleVf, tonemapFilter, *trailingFilters)
     }
 
     /**
@@ -2213,7 +2252,8 @@ object FfmpegMath {
         subtitleFilePath: String? = null,
         subtitleFontsDirPath: String? = null,
         liveAllowedCpuCount: Int? = null,
-        enableHdrToSdrTonemap: Boolean = false
+        enableHdrToSdrTonemap: Boolean = false,
+        hdrLutPath: String? = null
     ): List<FfmpegStepSpec> {
         val codec = config.codec
         val pixFmt = config.bitDepth.pixFmt
@@ -2230,7 +2270,8 @@ object FfmpegMath {
         val colorPlan = buildColorAndHdrPlan(
             media = media,
             targetBitDepth = config.bitDepth,
-            enableHdrToSdrTonemap = enableHdrToSdrTonemap
+            enableHdrToSdrTonemap = enableHdrToSdrTonemap,
+            hdrLutPath = hdrLutPath
         )
 
         // Closed-GOP (`open-gop=0`) + inline VPS/SPS/PPS (`repeat-headers=1`) has 0% speed impact
@@ -2304,7 +2345,7 @@ object FfmpegMath {
                     needsEvenScale = media.needsEvenScale,
                     sampleAspectRatio = media.sampleAspectRatio
                 )
-                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
                 val fpsVal = config.fps.ffmpegValue
                 // libx265 lacks VFR ratecontrol and divides target ABR bitrate by FFmpeg's `r_frame_rate`
                 // (often 60/120/1000 fps on Android camera/screen-recording VFR, starving outputs by 1.5x-4x).
@@ -2479,7 +2520,7 @@ object FfmpegMath {
                             needsEvenScale = media.needsEvenScale,
                             sampleAspectRatio = media.sampleAspectRatio
                         )
-                        val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                        val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
                         args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
                         if (media.hasAudio) {
                             args.addAll(listOf("-map", "0:a:0?"))
@@ -2534,7 +2575,7 @@ object FfmpegMath {
                             needsEvenScale = media.needsEvenScale,
                             sampleAspectRatio = media.sampleAspectRatio
                         )
-                        val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                        val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
                         args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
                         if (media.hasAudio) {
                             args.addAll(listOf("-map", "0:a:0?"))
@@ -2631,9 +2672,18 @@ object FfmpegMath {
                 if (isIsoBmffOutput && isHevcCodec(media.videoCodec)) {
                     args.addAll(listOf("-tag:v", "hvc1"))
                 }
+                if (media.hasAudio) {
+                    args.addAll(
+                        listOf(
+                            "-c:a", "aac", "-b:a", "${ab}k",
+                            "-af", "aresample=async=1:first_pts=0"
+                        )
+                    )
+                } else {
+                    args.addAll(listOf("-c:a", "aac", "-b:a", "${ab}k"))
+                }
                 args.addAll(
                     listOf(
-                        "-c:a", "aac", "-b:a", "${ab}k",
                         "-avoid_negative_ts", "make_zero",
                         "-max_muxing_queue_size", "1024"
                     )
@@ -2647,7 +2697,7 @@ object FfmpegMath {
 
             ProcessingMode.VIDEO_ONLY_CRF -> {
                 val scaleVf = buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
-                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
                 val args = mutableListOf("-y", "-i", inputTokenProvider())
                 args.addAll(listOf("-map", "0:v:0"))
                 if (media.hasAudio) {
@@ -2701,7 +2751,7 @@ object FfmpegMath {
 
             ProcessingMode.VIDEO_AND_AUDIO_CRF -> {
                 val scaleVf = buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
-                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
                 val args = mutableListOf("-y", "-i", inputTokenProvider())
                 args.addAll(listOf("-map", "0:v:0"))
                 if (media.hasAudio) {
@@ -2868,7 +2918,7 @@ object FfmpegMath {
                             "ass='$escapedAss'"
                         }
                         val evenScale = buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
-                        val fullVf = joinVideoFilters(evenScale, colorPlan.tonemapFilter, assFilter) ?: assFilter
+                        val fullVf = combineScaleAndColorFilters(evenScale, colorPlan.tonemapFilter, assFilter) ?: assFilter
                         val args = mutableListOf("-y", "-i", inputTokenProvider(), "-map", "0:V:0")
                         if (media.hasAudio) {
                             args.addAll(listOf("-map", "0:a:0?"))
