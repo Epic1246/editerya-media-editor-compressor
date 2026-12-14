@@ -217,4 +217,19 @@ class DirectMediaCodecTranscoderTest {
         assertEquals(1280, DirectTranscodeMath.alignDimension(1283, 8))
         assertEquals(16, DirectTranscodeMath.alignDimension(7, 2))
     }
+
+    @Test
+    fun ignDitherDisabledForTargetSizeAndBelow8Mbps() {
+        // Target-size encodes ALWAYS disable IGN spatial dithering regardless of bitrate
+        assertEquals(0.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = true, videoBitrateBps = 1_500_000))
+        assertEquals(0.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = true, videoBitrateBps = 4_000_000))
+        assertEquals(0.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = true, videoBitrateBps = 8_000_000))
+        assertEquals(0.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = true, videoBitrateBps = 16_000_000))
+
+        // Non-target-size (CRF) encodes disable IGN dithering below 8 Mbps and enable it at >= 8 Mbps
+        assertEquals(0.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = false, videoBitrateBps = 2_500_000))
+        assertEquals(0.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = false, videoBitrateBps = 7_999_999))
+        assertEquals(1.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = false, videoBitrateBps = 8_000_000))
+        assertEquals(1.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = false, videoBitrateBps = 14_000_000))
+    }
 }

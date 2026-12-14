@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.4.21
+- **Cleaner 10-Bit & HDR Target-Size Hardware Output Without Spatial Dither Shimmer (`DirectMediaCodecTranscoder`, `Media3TurboEngine`):**
+  - Disabled 1-LSB spatial IGN dithering (`DirectTranscodeMath.resolveIgnDitherStrength` → `0.0f`) on all Target-Size encodes and on any encode below `8 Mbps` so 1-pass hardware encoders never spend bitrate coding random high-frequency dither noise as shimmering macroblocks, while retaining anti-banding dithering strictly on high-bitrate (`≥ 8 Mbps`) CRF encodes.
+  - Preserved the full 10-bit color pipeline (`shouldPreferDirectColorPipeline` covering HDR, wide-gamut BT.2020, and all 10-bit SDR inputs), 2-second GOP, strict anti-overshoot target-size margins, `< 700k` recommendation threshold, and Studio ITU-R BT.2390-9 HDR→SDR shader intact.
+
 ## v2.4.20
 - **Clean 12px Original-Contour App Icon (Adaptive + Legacy Densities):**
   - Applied the approved `12px` original-contour play-triangle launcher icon (`drawable-nodpi/ic_launcher_editorial_pencil.png` + all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets) preserving the exact original peeling curve, flush outer barrel corners, and untouched background/wood-grain artwork.

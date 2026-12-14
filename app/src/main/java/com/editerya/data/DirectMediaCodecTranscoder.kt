@@ -144,6 +144,17 @@ internal object DirectTranscodeMath {
         return aligned.coerceAtLeast(maxOf(16, safeAlign))
     }
 
+    const val IGN_DITHER_MIN_BITRATE_BPS = 8_000_000
+
+    /**
+     * Suppresses 1-LSB spatial IGN dithering on all Target-Size encodes and on any encode below
+     * [IGN_DITHER_MIN_BITRATE_BPS] (`8 Mbps`) so 1-pass hardware encoders never spend bits coding
+     * random high-frequency dither noise as shimmering macroblocks. High-bitrate CRF encodes
+     * (`>= 8 Mbps`) retain full anti-banding dithering.
+     */
+    fun resolveIgnDitherStrength(isTargetSizeMode: Boolean, videoBitrateBps: Int): Float =
+        if (!isTargetSizeMode && videoBitrateBps >= IGN_DITHER_MIN_BITRATE_BPS) 1.0f else 0.0f
+
     private fun readIntOrNull(format: MediaFormat, key: String): Int? =
         if (format.containsKey(key)) runCatching { format.getInteger(key) }.getOrNull() else null
 }
@@ -232,7 +243,8 @@ data class DirectTranscodeRequest(
     val preEncodedSharedBaselineUs: Long? = null,
     val iFrameIntervalSec: Int = 2,
     val widthAlignment: Int = 2,
-    val heightAlignment: Int = 2
+    val heightAlignment: Int = 2,
+    val isTargetSizeMode: Boolean = false
 )
 
 /**
@@ -896,10 +908,13 @@ internal object DirectMediaCodecTranscoder {
             val srcCodedH = if (inVideoFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
                 runCatching { inVideoFormat.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(encH)
             } else encH
-            // On tight low-bitrate target-size encodes (<2.5 Mbps), suppressing 1-LSB spatial dither
-            // prevents wasting hardware encoder bits on high-frequency random noise; CRF / high-bitrate
-            // encodes keep full IGN anti-banding dithering.
-            val ditherStrength = if (request.videoBitrateBps >= 2_500_000) 1.0f else 0.0f
+            // Suppress 1-LSB spatial IGN dither on all Target-Size encodes and below 8 Mbps so
+            // 1-pass hardware encoders never waste bitrate coding random dither noise as shimmering
+            // macroblocks; high-bitrate CRF encodes (>= 8 Mbps) retain full anti-banding dithering.
+            val ditherStrength = DirectTranscodeMath.resolveIgnDitherStrength(
+                isTargetSizeMode = request.isTargetSizeMode,
+                videoBitrateBps = request.videoBitrateBps
+            )
             val outSurf = CodecOutputSurface(
                 width = encW,
                 height = encH,

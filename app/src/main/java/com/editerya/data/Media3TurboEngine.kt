@@ -1418,7 +1418,8 @@ object Media3TurboEngine {
                 preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
                 iFrameIntervalSec = 2,
                 widthAlignment = hwCaps.videoCapabilities?.widthAlignment ?: 2,
-                heightAlignment = hwCaps.videoCapabilities?.heightAlignment ?: 2
+                heightAlignment = hwCaps.videoCapabilities?.heightAlignment ?: 2,
+                isTargetSizeMode = plan.isTargetSizeMode
             )
 
             DirectMediaCodecTranscoder.transcode(
