@@ -80,6 +80,3 @@ Editerya is distributed under **GNU GPL-3.0-or-later** (`SPDX-License-Identifier
 | **Qwen3-ASR 0.6B** | Asian & MENA specialist ASR *(optional download)* | Apache 2.0 |
 | **Balbal-v2-Manas (Eray Yapağcı)** | Turkish specialist ASR *(optional download)* | **balbal Community License 1.1** *(code: Apache 2.0; base encoder: NVIDIA CC BY 4.0)* |
 | **Tencent Hy-MT3-1.8B & LiteRT-LM** | Offline contextual translation (45 curated target languages in-app; 102-language model) *(optional download)* | Apache 2.0 |
-
-> **Balbal-v2-Manas Attribution:** Speech recognition by **balbal-v2-manas (Eray Yapağcı)** — [Powered by balbal](https://github.com/erayyap/balbal). Model weights, tokenizer, and language model are subject to the **balbal Community License 1.1** (free for research, non-commercial use, and qualifying small businesses under US$1M annual revenue / <25 people / <US$250k outside funding; larger commercial use requires a separate license). The encoder was initialized from NVIDIA's `stt_en_fastconformer_ctc_large` (**CC BY 4.0**).
-
