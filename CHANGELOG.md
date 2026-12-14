@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.4.12
+- **New Editorial Amber Pencil App Icon (Full-Bleed Adaptive + Legacy Densities):**
+  - Updated the launcher icon to the new warm golden-amber pencil artwork with untouched visual design, cleanly framed for Android's `108dp` Adaptive Icon standard (`drawable-nodpi/ic_launcher_editorial_pencil.png` at `512×512`, `0dp` foreground inset, matching `#FEC035 → #F28F17 → #E65D00` gradient background) and regenerated all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets for crisp, vivid rendering on both square/squircle and circular launchers.
+- **Refined Stage 3 Waiting Box Copy (`%1` & `%2`):**
+  - Shortened and simplified the Stage 3 translation waiting placeholder (`aiSubFeedWaitingPlaceholder`, TR & EN) to explicitly mention `%1` and `%2` separately while keeping GPU loading context clear.
+
 ## v2.4.11
 - **Hy-MT3-1.8B Zero-Leak Translation & Context/Performance Optimization:**
   - Permanently eliminated translated prompt/instruction leaks (such as `[Arka Plan Bilgileri] [Lütfen metni aşağıdaki arka plan bilgilerini dikkate alarak Türkçe'ye çevirin]`) from Stage 3 subtitle outputs and live previews by removing runtime `[Background Information]` single-line prompts and untrained `Style`/`Personalization` hybrid headers, and hardening `parseGemmaTranslationResponse`, `parseHyMt3BatchResponse`, and `isSuspectedPromptOrContextLeak` with 4-layer multilingual + language-agnostic bracket, numbered-task, custom-prompt echo, CJK-weighted expansion, and repetition-loop filtering plus a strict zero-leak fallback guarantee.

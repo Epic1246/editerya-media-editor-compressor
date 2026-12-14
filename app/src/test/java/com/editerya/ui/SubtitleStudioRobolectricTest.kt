@@ -235,8 +235,11 @@ class SubtitleStudioRobolectricTest {
         assertEquals("0:05", com.editerya.ui.components.formatRibbonRulerSecond(5))
         assertEquals("1:05", com.editerya.ui.components.formatRibbonRulerSecond(65))
         assertEquals("1:01:01", com.editerya.ui.components.formatRibbonRulerSecond(3661))
-        assertTrue(com.editerya.domain.TurkishStrings.aiSubFeedWaitingPlaceholder.startsWith("%1 görünüyorsa sorun etmeyin"))
+        assertTrue(com.editerya.domain.TurkishStrings.aiSubFeedWaitingPlaceholder.startsWith("%1 ve %2"))
+        assertTrue(com.editerya.domain.TurkishStrings.aiSubFeedWaitingPlaceholder.contains("GPU"))
         assertTrue(com.editerya.domain.EnglishStrings.aiSubFeedWaitingPlaceholder.contains("1%"))
+        assertTrue(com.editerya.domain.EnglishStrings.aiSubFeedWaitingPlaceholder.contains("2%"))
+        assertTrue(com.editerya.domain.EnglishStrings.aiSubFeedWaitingPlaceholder.contains("GPU"))
 
         // Tapping AI studio header collapses and re-expands the accordion cleanly
         composeRule.onNodeWithTag("ai_subtitle_studio_header").performClick()
@@ -702,7 +705,7 @@ class SubtitleStudioRobolectricTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
-        composeRule.onNodeWithText("İlk çeviri grubu tamamlandığında", substring = true).assertExists()
+        composeRule.onNodeWithText("GPU belleğine yüklenip", substring = true).assertExists()
         composeRule.onNodeWithTag("ai_active_perf_stamp_box").assertExists()
         composeRule.onNodeWithText("Algılanan konuşma parçaları").assertDoesNotExist()
     }
@@ -740,12 +743,12 @@ class SubtitleStudioRobolectricTest {
             }
         }
 
-        // Stage 1 (EXTRACTING_AUDIO): 1% translation waiting box MUST NOT appear
+        // Stage 1 (EXTRACTING_AUDIO): 1%/2% translation waiting box MUST NOT appear
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
-        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("%1 ve %2", substring = true).assertDoesNotExist()
 
-        // Stage 2 (TRANSCRIBING): 1% translation waiting box MUST NOT appear
+        // Stage 2 (TRANSCRIBING): 1%/2% translation waiting box MUST NOT appear
         composeRule.runOnIdle {
             jobState = jobState.copy(
                 stage = com.editerya.domain.AiSubtitleStage.TRANSCRIBING,
@@ -756,7 +759,7 @@ class SubtitleStudioRobolectricTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
-        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("%1 ve %2", substring = true).assertDoesNotExist()
 
         // Stage 3 (TRANSLATING) with empty previewGroups: waiting box MUST appear
         composeRule.runOnIdle {
@@ -769,7 +772,7 @@ class SubtitleStudioRobolectricTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
-        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertExists()
+        composeRule.onNodeWithText("%1 ve %2", substring = true).assertExists()
 
         // Stage 3 once first preview card arrives: waiting box hides and carousel renders
         composeRule.runOnIdle {

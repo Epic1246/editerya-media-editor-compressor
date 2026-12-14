@@ -1377,7 +1377,7 @@ object TurkishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Algılanan Konuşma Parçaları"
     override val aiSubFeedTitleTranslate = "Tamamlanan Çeviriler"
     override val aiSubFeedSubtitle = "Her tamamlanan grupta güncellenir · performansa yük bindirmez"
-    override val aiSubFeedWaitingPlaceholder = "%1 görünüyorsa sorun etmeyin: çeviri modeli şu anda belleğe yüklenip ilk cümle grubunu çeviriyor, birazdan cümleler görünmeye başlayacak. İlk çeviri grubu tamamlandığında sonuçlar burada kaydırılabilir kartlar hâlinde görünecek."
+    override val aiSubFeedWaitingPlaceholder = "%1 ve %2'de kısa süre beklerse sorun etmeyin: çeviri modeli GPU belleğine yüklenip ilk grubu hazırlıyor, birazdan hızlanacaktır. Tamamlanan çeviriler burada kartlar hâlinde görünecek."
     override val aiSubFeedLatestBadge = "SON GRUP"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "ALGILANAN · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "ÇEVİRİ · $lang" }
@@ -2059,7 +2059,7 @@ object EnglishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Detected Speech Groups"
     override val aiSubFeedTitleTranslate = "Completed Translations"
     override val aiSubFeedSubtitle = "Updates per completed group · zero overhead on inference speed"
-    override val aiSubFeedWaitingPlaceholder = "Don't worry if it shows 1% for a moment: the translation model is loading into memory and translating the first group of sentences, which will appear shortly. Completed translation groups will appear here as swipeable cards as soon as the first group finishes."
+    override val aiSubFeedWaitingPlaceholder = "Don't worry if it pauses briefly at 1% or 2%: the translation model is loading onto the GPU and preparing the first group, and it will speed up shortly. Completed translations will appear here as cards."
     override val aiSubFeedLatestBadge = "LATEST"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "DETECTED · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "TRANSLATION · $lang" }
