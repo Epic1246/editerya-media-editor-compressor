@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.4.10
+- **Third-Party License Compliance & In-App Attribution (`Balbal-v2-Manas`):**
+  - Corrected `Balbal-v2-Manas` (`erayyapagci/balbal-v2-manas`) licensing across `README.md` and `THIRD_PARTY_LICENSES.md` from `Apache 2.0 / MIT` to **balbal Community License 1.1** for optional user-downloaded model weights (code at `github.com/erayyap/balbal`: Apache 2.0), preserving the required visible attribution (`Speech recognition by balbal-v2-manas (Eray Yapağcı)` · `Powered by balbal`) and base-model notice (`NVIDIA stt_en_fastconformer_ctc_large`, CC BY 4.0).
+  - Clarified that no AI model weights are bundled inside the GPL-3.0 APK (models are downloaded optionally on-demand into private app storage) and added dedicated **Offline AI Speech & Translation** and **Balbal-v2-Manas** attribution cards to the in-app Open-Source Credits dialog (`MainActivity.kt` / `AppLocalization.kt`).
+- **README Clarity & Build from Source Guide:**
+  - Clarified the translation language count across `README.md`: **37 spoken ASR inputs** and **45 curated target languages in-app**, powered by the **102-language Tencent Hy-MT3-1.8B** model.
+  - Added a complete **Build from Source & Release Verification** guide to `README.md` (and updated `CONTRIBUTING.md`) detailing prerequisites (JDK 21, Android SDK 36, Gradle 9.3.1), downloading Sherpa-ONNX v2.0.3 AAR, local Debug/unit-test builds, and compiling the custom `FFmpeg 9.0.x` ARM64-O3 SIMD AAR via Nix (`scripts/build_optimized_ffmpegkit_arm64.sh`).
+- **Transparent CI Release Verification (SHA-256 + Sigstore SLSA Provenance):**
+  - Updated `.github/workflows/build-apk.yml` to verify v2/v3 APK signatures via `apksigner verify --print-certs`, publish `Editerya.apk.sha256` alongside every Release APK, embed APK SHA-256, signing certificate SHA-256, source commit, and Actions run URL in the Release notes, and generate cryptographic Sigstore SLSA build provenance attestations via `actions/attest-build-provenance@v4` (`gh attestation verify`). Documented verification steps in `README.md`, `SECURITY.md`, and `docs/ui-and-build.md`.
+
 ## v2.4.9
 - **MediaCodec Hardware Turbo `ERROR_CODE_FAILED_RUNTIME_CHECK` Fix & Audio-First Architecture:**
   - Permanently fixed Media3 1.11.1's `AudioSampleExporter.queueEndOfStreamToEncoder()` `NullPointerException` (`ERROR_CODE_FAILED_RUNTIME_CHECK — Unexpected runtime error`) that crashed Discord / target-size and audio-reencode jobs at 99–100% even on standard H.264 + AAC videos.

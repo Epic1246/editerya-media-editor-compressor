@@ -5,18 +5,22 @@ Thanks for your interest in contributing! Bug reports, translations, codec/filte
 ## Development Setup
 
 - **JDK:** 21
-- **Android SDK:** Compile SDK 36 (Min SDK 24)
-- **Build tool:** Gradle (`./gradlew`)
+- **Android SDK:** Compile SDK 36 (Min SDK 24), CMake 3.22.1+, NDK
+- **Build tool:** Gradle 9.3.1 (`gradle` on `PATH`, or Android Studio — `gradle-wrapper.jar` is intentionally omitted from git)
+- **Required local AAR:** Download `sherpa-onnx-static-link-onnxruntime-2.0.3.aar` into `app/libs/` (see [Build from Source](README.md#build-from-source--release-verification))
+- **Debug keystore:** Generate a local `debug.keystore` at the repository root before running `assembleDebug` (exact command in `README.md`)
 
 ## Running Tests & Builds
 
 ```bash
-# Run all JVM & Robolectric unit tests
-./gradlew :app:testDebugUnitTest
+# Run all JVM & Robolectric unit tests (uses Maven FFmpegKit fallback locally)
+gradle :app:testDebugUnitTest
 
 # Build debug APK
-./gradlew :app:assembleDebug
+gradle :app:assembleDebug
 ```
+
+For compiling the full custom ARM64-O3 FFmpegKit Next (`FFmpeg 9.0.x`) AAR via Nix and building a strict release APK (`-PrequireCustomFfmpeg=true`), follow [README.md#build-from-source--release-verification](README.md#build-from-source--release-verification).
 
 ## Guidelines
 

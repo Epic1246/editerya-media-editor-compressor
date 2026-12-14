@@ -3,8 +3,8 @@ name: Android APK Build & Release
 # Sadece aşağıdaki 3 satırı istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.9"
-  SURUM_BASLIGI: "Editerya v2.4.9"
+  SURUM_ETIKETI: "v2.4.10"
+  SURUM_BASLIGI: "Editerya v2.4.10"
 
 on:
   push:
@@ -20,6 +20,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -93,6 +95,7 @@ jobs:
         run: |
           if [ -f "app/libs/ffmpeg-kit-custom-arm64-gpl.aar" ]; then
             FF_VER="$(grep -E '^detected_ffmpeg_version=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null | cut -d= -f2 || true)"
+            UPSTREAM_COMMIT="$(grep -E '^upstream_commit=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null | cut -d= -f2 || true)"
             if [ -n "$FF_VER" ] && [ "$FF_VER" != "unknown" ]; then
               SUMMARY="FFmpegKit Next (FFmpeg ${FF_VER} · ARM64-O3 Runtime SIMD)"
             else
@@ -100,6 +103,7 @@ jobs:
             fi
             echo "mode=ffmpeg-kit-next" >> "$GITHUB_OUTPUT"
             echo "summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
+            echo "upstream_commit=${UPSTREAM_COMMIT:-unknown}" >> "$GITHUB_OUTPUT"
             echo "Aktif motor: ${SUMMARY}"
             cat app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null || true
           else
@@ -109,6 +113,7 @@ jobs:
             fi
             echo "mode=pr-preview" >> "$GITHUB_OUTPUT"
             echo "summary=PR Onizleme (Maven FFmpegKit)" >> "$GITHUB_OUTPUT"
+            echo "upstream_commit=maven-fallback" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Debug Keystore Olustur
@@ -346,9 +351,6 @@ jobs:
             exit 1
           fi
 
-          echo "=== APK Imza Sertifikasi ==="
-          keytool -printcert -jarfile "dist/${{ env.APK_ADI }}" | grep -E '(Owner:|SHA256:|Valid from:)' | head -n 5 || true
-
           APK_FF_VER="$(strings /tmp/verify-release-apk/lib/arm64-v8a/libavutil.so | grep -oE '^[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?$' | grep -E '^[7-9]\.|^[1-9][0-9]\.' | head -n 1 || echo unknown)"
           echo "Dogrulandi! Release APK aktif FFmpeg surumu: ${APK_FF_VER}"
           echo "=== APK arm64-v8a Derleyici (.comment) ==="
@@ -360,6 +362,51 @@ jobs:
           strings /tmp/verify-release-apk/lib/arm64-v8a/*.so | grep -iE 'DotProd|I8MM|Neon_DotProd|Neon_I8MM|using cpu capabilities' | sort -u | head -n 30 || true
           rm -rf /tmp/verify-release-apk
 
+      - name: SHA-256 Ozeti ve Imza Sertifikasi Olustur
+        id: checksums
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum "${{ env.APK_ADI }}" > "${{ env.APK_ADI }}.sha256"
+          )
+          APK_SHA256="$(awk '{print $1}' "dist/${{ env.APK_ADI }}.sha256")"
+          APK_SIZE_BYTES="$(wc -c < "dist/${{ env.APK_ADI }}")"
+          APK_SIZE_MB="$(awk "BEGIN { printf \"%.2f\", ${APK_SIZE_BYTES} / 1048576 }")"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          CERT_SHA256=""
+          if [ -n "${APKSIGNER}" ] && [ -x "${APKSIGNER}" ]; then
+            echo "=== APK v2/v3 Imza Sertifikasi (apksigner) ==="
+            CERT_INFO="$("${APKSIGNER}" verify --print-certs "dist/${{ env.APK_ADI }}")"
+            echo "${CERT_INFO}"
+            CERT_SHA256="$(printf '%s\n' "${CERT_INFO}" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}' | tr -d ' \r\n')"
+          fi
+          if [ -z "${CERT_SHA256}" ]; then
+            CERT_SHA256="$(keytool -printcert -jarfile "dist/${{ env.APK_ADI }}" 2>/dev/null | awk '/SHA256:/ {print $2; exit}' | tr -d ' \r\n' || true)"
+          fi
+          if [ -z "${CERT_SHA256}" ]; then
+            echo "::error::KRITIK HATA: Release APK imza sertifikasi SHA-256 parmak izi okunamadi!"
+            exit 1
+          fi
+
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "apk_size_mb=${APK_SIZE_MB}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "=== ${{ env.APK_ADI }}.sha256 ==="
+          cat "dist/${{ env.APK_ADI }}.sha256"
+          echo "APK Boyutu: ${APK_SIZE_MB} MB (${APK_SIZE_BYTES} bytes)"
+          echo "Imza Sertifikasi SHA-256: ${CERT_SHA256}"
+
+      - name: Build Provenance Attestation (Sigstore SLSA)
+        id: provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/${{ env.APK_ADI }}
+
       - name: Indirme Linki Olustur (GitHub Release)
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
@@ -369,8 +416,22 @@ jobs:
           name: ${{ env.SURUM_BASLIGI }}
           body: |
             **Package ID:** `com.editerya` (Permanent upgradeable release signature)
-            **FFmpeg Engine:** ${{ steps.engine-info.outputs.summary }}
-            **Build Type:** R8-Optimized Release APK (`arm64-v8a` · 16 KB ELF aligned)
+            **FFmpeg Engine:** ${{ steps.engine-info.outputs.summary }} (`arthenica/ffmpeg-kit-next@${{ steps.engine-info.outputs.upstream_commit }}`)
+            **Build Type:** R8-Optimized Release APK (`arm64-v8a` · 16 KB ELF aligned · `${{ steps.checksums.outputs.apk_size_mb }} MB`)
+            **Source Commit:** `${{ github.sha }}` ([View GitHub Actions Build Log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}))
+
+            ### Verification & Build Provenance
+            - **APK SHA-256:** `${{ steps.checksums.outputs.apk_sha256 }}`
+            - **Signing Certificate SHA-256:** `${{ steps.checksums.outputs.cert_sha256 }}`
+            - **Sigstore SLSA Provenance:** [View Attestation](${{ steps.provenance.outputs.attestation-url }})
+
+            ```bash
+            sha256sum -c ${{ env.APK_ADI }}.sha256
+            gh attestation verify ${{ env.APK_ADI }} -R ${{ github.repository }}
+            apksigner verify --print-certs ${{ env.APK_ADI }}
+            ```
           make_latest: "true"
           fail_on_unmatched_files: true
-          files: dist/${{ env.APK_ADI }}
+          files: |
+            dist/${{ env.APK_ADI }}
+            dist/${{ env.APK_ADI }}.sha256

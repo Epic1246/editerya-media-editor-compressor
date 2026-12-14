@@ -149,6 +149,12 @@ interface AppStrings {
     val creditsForkMaintainer: String
     val creditsMedia3SectionLabel: String
     val creditsMedia3Author: String
+    val creditsAiEnginesSectionLabel: String
+    val creditsAiEnginesAuthor: String
+    val creditsAiEnginesExtraNote: String
+    val creditsBalbalSectionLabel: String
+    val creditsBalbalAuthor: String
+    val creditsBalbalExtraNote: String
     val actionClose: String
 
     // Common actions & intent choosers
@@ -758,6 +764,18 @@ object TurkishStrings : AppStrings {
     override val creditsForkMaintainer = "Sürdürücü: Jokobee & ffmpegkit-maintained Topluluğu"
     override val creditsMedia3SectionLabel = "Donanım Hızlandırma Motoru"
     override val creditsMedia3Author = "Geliştirici: Google / Android Open Source Project (Apache 2.0)"
+    override val creditsAiEnginesSectionLabel = "Çevrimdışı Yapay Zeka & Çeviri"
+    override val creditsAiEnginesAuthor =
+        "Sherpa-ONNX (Apache 2.0) · ONNX Runtime (MIT) · Google LiteRT-LM (Apache 2.0)\n" +
+            "Silero VAD (MIT) · Smart-Turn v3.2 (BSD-2) · Parakeet Ultra 0.6B (CC BY 4.0)\n" +
+            "Qwen3-ASR 0.6B (Apache 2.0) · Tencent Hy-MT3-1.8B (Apache 2.0)"
+    override val creditsAiEnginesExtraNote =
+        "AI model ağırlıkları APK'ya gömülmez; kullanıcı isterse cihazdaki özel uygulama depolamasına indirilir."
+    override val creditsBalbalSectionLabel = "Türkçe Konuşma Tanıma (İsteğe Bağlı Model)"
+    override val creditsBalbalAuthor =
+        "Speech recognition by balbal-v2-manas (Eray Yapağcı) · Powered by balbal (github.com/erayyap/balbal)"
+    override val creditsBalbalExtraNote =
+        "Kod: Apache 2.0 · Ağırlıklar: balbal Community License 1.1 (araştırma, ticari olmayan kullanım ve uygun küçük işletmeler için ücretsiz). The encoder was initialized from NVIDIA's stt_en_fastconformer_ctc_large (CC BY 4.0)."
     override val actionClose = "Kapat"
 
     override val actionBack = "Geri"
@@ -1426,6 +1444,18 @@ object EnglishStrings : AppStrings {
     override val creditsForkMaintainer = "Maintainer: Jokobee & ffmpegkit-maintained Contributors"
     override val creditsMedia3SectionLabel = "Hardware Acceleration Engine"
     override val creditsMedia3Author = "Author: Google / Android Open Source Project (Apache 2.0)"
+    override val creditsAiEnginesSectionLabel = "Offline AI Speech & Translation"
+    override val creditsAiEnginesAuthor =
+        "Sherpa-ONNX (Apache 2.0) · ONNX Runtime (MIT) · Google LiteRT-LM (Apache 2.0)\n" +
+            "Silero VAD (MIT) · Smart-Turn v3.2 (BSD-2) · Parakeet Ultra 0.6B (CC BY 4.0)\n" +
+            "Qwen3-ASR 0.6B (Apache 2.0) · Tencent Hy-MT3-1.8B (Apache 2.0)"
+    override val creditsAiEnginesExtraNote =
+        "AI model weights are not bundled in the APK; they are downloaded optionally on-demand into private app storage."
+    override val creditsBalbalSectionLabel = "Turkish Speech Recognition (Optional Model)"
+    override val creditsBalbalAuthor =
+        "Speech recognition by balbal-v2-manas (Eray Yapağcı) · Powered by balbal (github.com/erayyap/balbal)"
+    override val creditsBalbalExtraNote =
+        "Code: Apache 2.0 · Weights: balbal Community License 1.1 (free for research, non-commercial use, and qualifying small businesses). The encoder was initialized from NVIDIA's stt_en_fastconformer_ctc_large (CC BY 4.0)."
     override val actionClose = "Close"
 
     override val actionBack = "Back"

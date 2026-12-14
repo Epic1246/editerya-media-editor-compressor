@@ -197,6 +197,25 @@ class Media3TurboEngineTest {
     }
 
     @Test
+    fun openSourceCreditsIncludeOfflineAiAndBalbalAttributionInBothLanguages() {
+        listOf(TurkishStrings, EnglishStrings).forEach { strings ->
+            assertTrue(strings.creditsAiEnginesSectionLabel.isNotBlank())
+            assertTrue(strings.creditsAiEnginesAuthor.contains("Hy-MT3-1.8B"))
+            assertTrue(strings.creditsAiEnginesAuthor.contains("Parakeet Ultra 0.6B"))
+            assertTrue(strings.creditsAiEnginesAuthor.contains("Qwen3-ASR 0.6B"))
+            assertTrue(strings.creditsAiEnginesExtraNote.isNotBlank())
+
+            assertTrue(strings.creditsBalbalSectionLabel.isNotBlank())
+            assertTrue(strings.creditsBalbalAuthor.contains("Speech recognition by balbal-v2-manas (Eray Yapağcı)"))
+            assertTrue(strings.creditsBalbalAuthor.contains("Powered by balbal"))
+            assertTrue(strings.creditsBalbalAuthor.contains("github.com/erayyap/balbal"))
+            assertTrue(strings.creditsBalbalExtraNote.contains("balbal Community License 1.1"))
+            assertTrue(strings.creditsBalbalExtraNote.contains("stt_en_fastconformer_ctc_large"))
+            assertTrue(strings.creditsBalbalExtraNote.contains("CC BY 4.0"))
+        }
+    }
+
+    @Test
     fun turboPreventsUpscalingUses8MbCustomDefaultAndShowsAudioCopySpecs() {
         // 720p source with 1080p selected must NOT upscale to 1920x1080
         assertEquals(

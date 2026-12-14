@@ -12,3 +12,22 @@ If you discover a security or data-integrity issue (for example in SAF URI handl
 
 1. Please open a private security advisory via GitHub's **Security → Advisories → Report a vulnerability** page on this repository, or contact the maintainer before publicly disclosing details.
 2. Include reproduction steps, Android version, device model (if hardware-codec related), and affected app version so the issue can be verified and patched quickly.
+
+## Verifying Official Releases
+
+Official `Editerya.apk` releases are compiled transparently in public GitHub Actions (`.github/workflows/build-apk.yml`) directly from this repository's source code and published with three independent integrity checks:
+
+1. **SHA-256 Checksum (`Editerya.apk.sha256`):** Every release attaches an `Editerya.apk.sha256` file alongside the APK and lists the digest in the release notes:
+   ```bash
+   sha256sum -c Editerya.apk.sha256
+   ```
+2. **Sigstore SLSA Build Provenance Attestation:** Release APKs are cryptographically attested via `actions/attest-build-provenance`, proving the exact APK binary was produced by this repository's GitHub Actions workflow from the tagged commit:
+   ```bash
+   gh attestation verify Editerya.apk -R Cres246/editerya-media-editor-compressor
+   ```
+3. **Permanent Android Signing Certificate:** Verify the APK's v2/v3 signing certificate fingerprint matches the SHA-256 certificate digest published in the release notes:
+   ```bash
+   apksigner verify --print-certs Editerya.apk
+   ```
+
+If you prefer not to rely on prebuilt binaries at all, see the **Build from Source** guide in [README.md](README.md#build-from-source--release-verification).

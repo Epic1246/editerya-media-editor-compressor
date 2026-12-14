@@ -4,8 +4,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.9](https://img.shields.io/badge/v2.4.9-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.9)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.9)
+[![v2.4.10](https://img.shields.io/badge/v2.4.10-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.10)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.10)
 
 <p>
   <a href="#why-editerya">
@@ -13,14 +13,14 @@
   </a>
 </p>
 
-<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.9/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.9)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.9" height="64" />
+<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.10/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.10)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.10" height="64" />
 </a>
 
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.9">Release v2.4.9 (Signed APK &amp; Source Code ZIP)</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.10">Release v2.4.10 (Signed APK, SHA-256 &amp; Source Code)</a> · <a href="#build-from-source--release-verification">Verify APK (SHA-256 &amp; Sigstore) / Build from Source</a></sub>
 
 </div>
 
@@ -47,7 +47,7 @@
 ✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
 ✅ **Intact 10-bit HDR color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata or cleanly tone-map to 8-bit SDR.<br/>
 ✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 surface pipeline with instant FFmpeg fallback.<br/>
-✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45-language translation running completely on your phone.<br/>
+✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45 curated target languages in-app (powered by the 102-language Tencent Hy-MT3-1.8B model) running completely on your phone.<br/>
 ✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
 ✅ **Cream & Cello editorial UI** — Warm, crisp 120Hz Jetpack Compose studio with full English & Turkish support.
 
@@ -65,19 +65,78 @@
 
 ---
 
+## Build from Source & Release Verification
+
+### 1. Verify Official Releases (SHA-256 & Sigstore SLSA Provenance)
+
+Every official `Editerya.apk` is compiled transparently on public GitHub Actions ([`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)) straight from this repository and published alongside `Editerya.apk.sha256`, the permanent Android signing certificate SHA-256 fingerprint, and a Sigstore SLSA build provenance attestation (`actions/attest-build-provenance`):
+
+```bash
+# 1. Verify file integrity against the published SHA-256 checksum
+sha256sum -c Editerya.apk.sha256
+
+# 2. Cryptographically verify the APK was built by this repository's GitHub Actions workflow
+gh attestation verify Editerya.apk -R Cres246/editerya-media-editor-compressor
+
+# 3. Inspect the Android v2/v3 signing certificate digest (compare with the release notes)
+apksigner verify --print-certs Editerya.apk
+```
+
+### 2. Fast Local Debug Build & Unit Tests
+
+**Prerequisites:** JDK 21, Android SDK 36 (CMake 3.22.1+ & NDK), and Gradle 9.3.1 (`gradle` on `PATH`, or Android Studio — `gradle-wrapper.jar` is intentionally omitted from git).
+
+```bash
+# 1. Download the required Sherpa-ONNX v2.0.3 static-link AAR (gitignored)
+mkdir -p app/libs
+curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar" \
+  -o app/libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar
+
+# 2. Generate a local debug keystore (gitignored)
+keytool -genkeypair -v -keystore debug.keystore -storepass android -keypass android \
+  -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+  -dname "CN=Android Debug,O=Android,C=US"
+
+# 3. Run unit tests & build a Debug APK (automatically uses Maven FFmpegKit fallback locally)
+gradle testDebugUnitTest
+gradle assembleDebug
+```
+
+### 3. Compile Custom FFmpeg 9 (`ffmpeg-kit-next` ARM64-O3) & Release APK
+
+Official releases replace the Maven fallback with a custom `arm64-v8a` Full-GPL AAR (`FFmpeg 9.0.x`, `-O3`, `LTO-O3`, runtime `NEON + DotProd + I8MM`, 10-bit `libx265`, `libass`, `libzimg`, 16 KB ELF) built via Nix from [`arthenica/ffmpeg-kit-next`](https://github.com/arthenica/ffmpeg-kit-next) using [`scripts/build_optimized_ffmpegkit_arm64.sh`](scripts/build_optimized_ffmpegkit_arm64.sh) and [`scripts/patch_ffmpegkit_arm64_simd.py`](scripts/patch_ffmpegkit_arm64_simd.py):
+
+```bash
+# Requires Linux + Nix (e.g. Determinate Nix) and Android NDK
+bash scripts/build_optimized_ffmpegkit_arm64.sh
+# Produces:
+#   app/libs/ffmpeg-kit-custom-arm64-gpl.aar
+#   app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt
+
+# Build the R8-optimized arm64-v8a Release APK (strictly requires the custom AAR)
+KEYSTORE_PATH=/path/to/your-release.jks STORE_PASSWORD=... KEY_PASSWORD=... \
+  gradle assembleRelease -PrequireCustomFfmpeg=true --no-configuration-cache
+```
+
+> **Note on APK Signatures:** Official releases are signed in CI with the maintainer's private permanent upload key (`com.editerya`) so users receive seamless in-place upgrades. Self-built APKs are signed with your own keystore (so their outer APK hash will differ); to cryptographically verify an official release binary against the public source and CI workflow, use `gh attestation verify` above.
+
+---
 
 ## Licenses & Open-Source Attribution
 
-Editerya is distributed under **GNU GPL-3.0-or-later** (`SPDX-License-Identifier: GPL-3.0-or-later`) due to bundled GPL encoders (`libx264`, `libx265`). See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full notices.
+Editerya is distributed under **GNU GPL-3.0-or-later** (`SPDX-License-Identifier: GPL-3.0-or-later`) due to bundled GPL encoders (`libx264`, `libx265`). **AI model weights are not bundled in the APK** — they are downloaded optionally on-demand by the user into private app storage and remain governed by their respective upstream licenses. See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full notices.
 
 | Component | Purpose | License |
 | :--- | :--- | :--- |
 | **FFmpeg & `ffmpeg-kit-next`** | Core transcoding, muxing, `ffprobe`, `libass`, `libzimg` | LGPL / GPLv3 |
 | **`libx264` & `libx265`** | H.264 & 10-bit HEVC software encoders | GPLv2+ |
 | **AndroidX Media3 & Jetpack Compose** | Hardware Transformer, ExoPlayer, 120Hz UI | Apache 2.0 |
-| **Sherpa-ONNX & ONNX Runtime** | On-device ASR & VAD inference | Apache 2.0 / MIT |
-| **Silero VAD & Smart-Turn v3.2** | Voice activity & natural turn segmentation | MIT / BSD-2 |
-| **Parakeet Ultra 0.6B** | English + 24 European languages ASR | CC BY 4.0 |
-| **Qwen3-ASR 0.6B & Balbal-v2-Manas** | Asian/MENA & Turkish specialist ASR | Apache 2.0 / MIT |
-| **Tencent Hy-MT3-1.8B & LiteRT-LM** | Offline 102-language contextual translation | Apache 2.0 |
+| **Sherpa-ONNX & ONNX Runtime** | On-device ASR & VAD inference runtimes | Apache 2.0 / MIT |
+| **Silero VAD & Smart-Turn v3.2** | Voice activity & natural turn segmentation *(optional download)* | MIT / BSD-2 |
+| **Parakeet Ultra 0.6B** | English + 24 European languages ASR *(optional download)* | CC BY 4.0 |
+| **Qwen3-ASR 0.6B** | Asian & MENA specialist ASR *(optional download)* | Apache 2.0 |
+| **Balbal-v2-Manas (Eray Yapağcı)** | Turkish specialist ASR *(optional download)* | **balbal Community License 1.1** *(code: Apache 2.0; base encoder: NVIDIA CC BY 4.0)* |
+| **Tencent Hy-MT3-1.8B & LiteRT-LM** | Offline contextual translation (45 curated target languages in-app; 102-language model) *(optional download)* | Apache 2.0 |
+
+> **Balbal-v2-Manas Attribution:** Speech recognition by **balbal-v2-manas (Eray Yapağcı)** — [Powered by balbal](https://github.com/erayyap/balbal). Model weights, tokenizer, and language model are subject to the **balbal Community License 1.1** (free for research, non-commercial use, and qualifying small businesses under US$1M annual revenue / <25 people / <US$250k outside funding; larger commercial use requires a separate license). The encoder was initialized from NVIDIA's `stt_en_fastconformer_ctc_large` (**CC BY 4.0**).
 

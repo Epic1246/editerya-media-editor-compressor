@@ -1192,6 +1192,22 @@ private fun OpenSourceCreditsDialog(
                     authorLine = strings.creditsMedia3Author,
                     borderColor = extColors.subtleBorder
                 )
+                CreditEntryCard(
+                    sectionLabel = strings.creditsAiEnginesSectionLabel,
+                    libraryName = "Sherpa-ONNX · ONNX Runtime · LiteRT-LM",
+                    packageTag = "k2-fsa/sherpa-onnx · microsoft/onnxruntime · google-ai-edge/LiteRT-LM",
+                    authorLine = strings.creditsAiEnginesAuthor,
+                    extraNote = strings.creditsAiEnginesExtraNote,
+                    borderColor = extColors.subtleBorder
+                )
+                CreditEntryCard(
+                    sectionLabel = strings.creditsBalbalSectionLabel,
+                    libraryName = "Balbal-v2-Manas (Eray Yapağcı)",
+                    packageTag = "erayyapagci/balbal-v2-manas · balbal Community License 1.1",
+                    authorLine = strings.creditsBalbalAuthor,
+                    extraNote = strings.creditsBalbalExtraNote,
+                    borderColor = extColors.subtleBorder
+                )
             }
         },
         confirmButton = {
