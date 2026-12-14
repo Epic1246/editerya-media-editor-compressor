@@ -68,9 +68,9 @@ object FfmpegMath {
     }
 
     /**
-     * BPP-aware recommendation check that also flags high-resolution / 60fps starvation
-     * (e.g. 1080p60 at 1100 kbps or 4K60 at 1200 kbps where raw bitrate >= 700 kbps but
-     * bits-per-pixel is too low for clean detail).
+     * Recommends 30 FPS and 720p strictly when calculated video bitrate drops below
+     * [LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS] (`700 kbps`). Never recommends resolution or FPS
+     * changes when bitrate is `>= 700 kbps`.
      */
     fun shouldRecommend30Fps720p(
         videoBitrateKbps: Int,
@@ -83,23 +83,15 @@ object FfmpegMath {
         sourceFps: Double?,
         sampleAspectRatio: Double? = null
     ): Boolean {
-        if (videoBitrateKbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS) return true
-        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
-        val rawSrcFps = (sourceFps ?: 30.0).coerceIn(15.0, 120.0)
-        val effFps = if (fpsOption == FpsOption.FPS_30) minOf(rawSrcFps, 30.0) else rawSrcFps
-        val rawBpp = (videoBitrateKbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
-        val effectiveBpp = if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
-        val effShort = minOf(outW, outH)
-        return (effShort >= 1000 && effectiveBpp < 0.023) ||
-            (effFps > 35.0 && effectiveBpp < 0.026)
+        return videoBitrateKbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
     }
 
     /**
-     * Automatically picks clean FPS and Resolution targets for Target-Size modes based on effective
-     * Bits-Per-Pixel (BPP), codec efficiency (H.265 = 1.35x), source resolution/FPS, and audio
-     * bitrate budget. Crispness floors (~1.45 Mbps H.264 / ~1.05 Mbps H.265 for 1080p30;
-     * ~385 kbps H.264 / ~285 kbps H.265 for 720p30) prevent hardware 1-pass macroblocking.
-     * Strictly preserves any axis the user manually touched while still adapting the untouched axis.
+     * Automatically picks 30 FPS and 720p/480p for Target-Size modes strictly when calculated
+     * video bitrate drops below [LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS] (`700 kbps`).
+     * Whenever bitrate is `>= 700 kbps`, untouched axes strictly preserve [FpsOption.ORIGINAL]
+     * and [ResolutionOption.ORIGINAL] without recommending or auto-applying downgrades.
+     * Strictly preserves any axis the user manually touched.
      */
     fun recommendTargetSizeFpsAndResolution(
         media: MediaInfo?,
@@ -120,6 +112,13 @@ object FfmpegMath {
         }
 
         val baseVkbps = calculateTwoPassVideoBitrateKbps(targetMb, dur, audioBitrateKbps)
+        val lowBitrate = baseVkbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
+        if (!lowBitrate) {
+            val keptFps = if (fpsTouched) currentFps else FpsOption.ORIGINAL
+            val keptRes = if (resolutionTouched) currentResolution else ResolutionOption.ORIGINAL
+            return keptFps to keptRes
+        }
+
         val mediaW = media?.width
         val mediaH = media?.height
         val hasDims = mediaW != null && mediaH != null
@@ -138,45 +137,14 @@ object FfmpegMath {
             return if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
         }
 
-        val lowBitrate = baseVkbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
-        val newFps = if (fpsTouched) {
-            currentFps
-        } else {
-            val evalRes = if (resolutionTouched) currentResolution else ResolutionOption.ORIGINAL
-            when {
-                lowBitrate -> FpsOption.FPS_30
-                rawSrcFps > 35.0 && effectiveBppFor(evalRes, FpsOption.ORIGINAL) < 0.026 -> FpsOption.FPS_30
-                else -> FpsOption.ORIGINAL
-            }
-        }
-
+        val newFps = if (fpsTouched) currentFps else FpsOption.FPS_30
         val newResolution = if (resolutionTouched) {
             currentResolution
-        } else if (lowBitrate) {
+        } else {
             when {
                 hasDims && srcShort < 720 -> ResolutionOption.P480
                 effectiveBppFor(ResolutionOption.P720, newFps) < 0.014 -> ResolutionOption.P480
                 else -> ResolutionOption.P720
-            }
-        } else {
-            val origBpp = effectiveBppFor(ResolutionOption.ORIGINAL, newFps)
-            when {
-                srcShort >= 1440 -> when {
-                    origBpp >= 0.024 -> ResolutionOption.ORIGINAL
-                    effectiveBppFor(ResolutionOption.P1080, newFps) >= 0.023 -> ResolutionOption.P1080
-                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.014 -> ResolutionOption.P720
-                    else -> ResolutionOption.P480
-                }
-                srcShort >= 1000 -> when {
-                    origBpp >= 0.023 -> ResolutionOption.ORIGINAL
-                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.014 -> ResolutionOption.P720
-                    else -> ResolutionOption.P480
-                }
-                srcShort >= 720 -> when {
-                    origBpp >= 0.014 -> ResolutionOption.ORIGINAL
-                    else -> ResolutionOption.P480
-                }
-                else -> ResolutionOption.ORIGINAL
             }
         }
         return newFps to newResolution
@@ -1967,175 +1935,24 @@ object FfmpegMath {
         return "G($gx,$gy)B($bx,$by)R($rx,$ry)WP($wpx,$wpy)L($maxL,$minL)"
     }
 
-    private val VALID_COLOR_PRIMARIES = setOf(
-        "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m",
-        "film", "bt2020", "smpte428", "smpte431", "smpte432"
-    )
-    private val VALID_COLOR_TRANSFERS = setOf(
-        "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear",
-        "log100", "log316", "iec61966-2-4", "bt1361e", "iec61966-2-1",
-        "bt2020-10", "bt2020-12", "smpte2084", "smpte428", "arib-std-b67"
-    )
-    private val VALID_COLOR_SPACES = setOf(
-        "gbr", "bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco",
-        "bt2020nc", "bt2020c", "smpte2085", "chroma-derived-nc", "chroma-derived-c", "ictcp"
-    )
-
     private data class ColorAndHdrPlan(
         val tonemapFilter: String? = null,
         val ffmpegColorArgs: List<String> = emptyList(),
         val x265ColorParams: List<String> = emptyList()
     )
 
-    private fun normalizeColorPrimary(raw: String?): String? {
-        val v = raw?.trim()?.lowercase(Locale.US) ?: return null
-        return v.takeIf { it in VALID_COLOR_PRIMARIES }
-    }
-
-    private fun normalizeColorTransfer(raw: String?): String? {
-        val v = raw?.trim()?.lowercase(Locale.US) ?: return null
-        return v.takeIf { it in VALID_COLOR_TRANSFERS }
-    }
-
-    private fun normalizeColorSpace(raw: String?): String? {
-        val v = raw?.trim()?.lowercase(Locale.US) ?: return null
-        return v.takeIf { it in VALID_COLOR_SPACES }
-    }
-
-    private fun normalizeColorRange(raw: String?): Pair<String, String>? {
-        return when (raw?.trim()?.lowercase(Locale.US)) {
-            "tv", "limited", "mpeg" -> "tv" to "limited"
-            "pc", "full", "jpeg" -> "pc" to "full"
-            else -> null
-        }
-    }
-
     /**
-     * Resolves fast, zero-slowdown FFmpeg 10-bit/HDR -> 8-bit SDR color compensation and full
-     * 10-bit VUI/HDR10 metadata preservation:
-     *
-     * 1. **10-bit HDR (PQ `smpte2084` / HLG `arib-std-b67` / untagged HDR) -> 8-bit SDR:**
-     *    Uses pure-YUV `format=yuv420p,eq=contrast=...:brightness=...:saturation=...:gamma=...`
-     *    via [HdrSdrColorScience.buildFastFfmpegHdrEqFilter] (~0.5% CPU, zero `zscale`/`lut3d`/
-     *    `tonemap`/`error_diffusion`/RGB round-trip) plus complete BT.709 VUI tags.
-     * 2. **10-bit Wide-Gamut BT.2020 SDR -> 8-bit SDR:**
-     *    Applies lightweight pure-YUV `format=yuv420p,eq=contrast=1.06:saturation=1.22` + BT.709 tags.
-     * 3. **10-bit / 12-bit Standard SDR -> 8-bit SDR:**
-     *    Zero extra video filter overhead (`-pix_fmt yuv420p`) + complete BT.709 VUI tags.
-     * 4. **10-bit HEVC (`BIT_10`) or 8-bit SDR -> 8-bit:**
-     *    Preserves exact valid source VUI colorimetry + x265 HDR10 SEI at zero overhead.
+     * Returns an empty color/HDR plan for FFmpeg commands.
+     * All later-added FFmpeg 10-bit/HDR color filters (`eq=contrast/brightness/saturation/gamma`,
+     * forced `-color_primaries`/`-color_trc`/`-colorspace`/`-color_range`, and x265 HDR10 SEI
+     * flags) are intentionally omitted so FFmpeg operates raw with standard `-pix_fmt` output.
      */
     private fun buildColorAndHdrPlan(
-        media: MediaInfo,
-        targetBitDepth: BitDepthOption,
-        enableHdrToSdrTonemap: Boolean,
+        @Suppress("UNUSED_PARAMETER") media: MediaInfo,
+        @Suppress("UNUSED_PARAMETER") targetBitDepth: BitDepthOption,
+        @Suppress("UNUSED_PARAMETER") enableHdrToSdrTonemap: Boolean,
         @Suppress("UNUSED_PARAMETER") hdrLutPath: String? = null
-    ): ColorAndHdrPlan {
-        val prim = normalizeColorPrimary(media.colorPrimaries)
-        val trc = normalizeColorTransfer(media.colorTransfer)
-        val space = normalizeColorSpace(media.colorSpace)
-        val rangePair = normalizeColorRange(media.colorRange)
-
-        // 1) HDR or Wide-Gamut BT.2020 SDR -> 8-bit SDR via fast pure-YUV contrast & saturation `eq`
-        if ((media.needsHdrToSdrTonemap || media.isWideGamutSdr) && targetBitDepth == BitDepthOption.BIT_8) {
-            if (!enableHdrToSdrTonemap) {
-                return ColorAndHdrPlan()
-            }
-            val eqFilter = HdrSdrColorScience.buildFastFfmpegHdrEqFilter(media)
-            return ColorAndHdrPlan(
-                tonemapFilter = eqFilter,
-                ffmpegColorArgs = listOf(
-                    "-color_primaries", "bt709",
-                    "-color_trc", "bt709",
-                    "-colorspace", "bt709",
-                    "-color_range", "tv"
-                ),
-                x265ColorParams = listOf(
-                    "colorprim=bt709",
-                    "transfer=bt709",
-                    "colormatrix=bt709",
-                    "range=limited"
-                )
-            )
-        }
-
-        // Do not stamp wide-gamut HDR tags onto an un-compensated 8-bit output
-        if (media.isHdrVideo && targetBitDepth == BitDepthOption.BIT_8) {
-            return ColorAndHdrPlan()
-        }
-
-        // 2) 10-bit / 12-bit Standard SDR -> 8-bit SDR: zero extra filter overhead + complete BT.709 tags
-        if (media.bitDepthIn != "8bit" && targetBitDepth == BitDepthOption.BIT_8) {
-            val isHdOrBt709 = (media.width ?: 0) >= 1280 ||
-                (media.height ?: 0) >= 720 ||
-                prim == "bt709" ||
-                trc == "bt709" ||
-                space == "bt709"
-            val outPrim = prim ?: if (isHdOrBt709) "bt709" else null
-            val outTrc = trc ?: if (isHdOrBt709) "bt709" else null
-            val outSpace = space ?: if (isHdOrBt709) "bt709" else null
-            val outRange = rangePair ?: ("tv" to "limited")
-            val ffArgs = mutableListOf<String>()
-            val x265Params = mutableListOf<String>()
-            if (outPrim != null) {
-                ffArgs.addAll(listOf("-color_primaries", outPrim))
-                x265Params.add("colorprim=$outPrim")
-            }
-            if (outTrc != null) {
-                ffArgs.addAll(listOf("-color_trc", outTrc))
-                x265Params.add("transfer=$outTrc")
-            }
-            if (outSpace != null) {
-                ffArgs.addAll(listOf("-colorspace", outSpace))
-                x265Params.add("colormatrix=$outSpace")
-            }
-            ffArgs.addAll(listOf("-color_range", outRange.first))
-            x265Params.add("range=${outRange.second}")
-            return ColorAndHdrPlan(
-                tonemapFilter = null,
-                ffmpegColorArgs = ffArgs,
-                x265ColorParams = x265Params
-            )
-        }
-
-        val ffArgs = mutableListOf<String>()
-        val x265Params = mutableListOf<String>()
-        if (prim != null) {
-            ffArgs.addAll(listOf("-color_primaries", prim))
-            x265Params.add("colorprim=$prim")
-        }
-        if (trc != null) {
-            ffArgs.addAll(listOf("-color_trc", trc))
-            x265Params.add("transfer=$trc")
-        }
-        if (space != null) {
-            ffArgs.addAll(listOf("-colorspace", space))
-            x265Params.add("colormatrix=$space")
-        }
-        if (rangePair != null) {
-            ffArgs.addAll(listOf("-color_range", rangePair.first))
-            x265Params.add("range=${rangePair.second}")
-        }
-        if (targetBitDepth == BitDepthOption.BIT_10) {
-            if (trc == "smpte2084") {
-                x265Params.add("hdr10=1")
-                x265Params.add("hdr10-opt=1")
-                media.hdrMasterDisplay?.takeIf { it.isNotBlank() }?.let {
-                    x265Params.add("master-display=$it")
-                }
-                media.hdrMaxCll?.takeIf { it.isNotBlank() }?.let {
-                    x265Params.add("max-cll=$it")
-                }
-            } else if (trc == "arib-std-b67") {
-                x265Params.add("atc-sei=18")
-            }
-        }
-        return ColorAndHdrPlan(
-            tonemapFilter = null,
-            ffmpegColorArgs = ffArgs,
-            x265ColorParams = x265Params
-        )
-    }
+    ): ColorAndHdrPlan = ColorAndHdrPlan()
 
     private fun joinVideoFilters(vararg filters: String?): String? {
         val parts = filters.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }

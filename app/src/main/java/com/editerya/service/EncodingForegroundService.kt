@@ -37,7 +37,6 @@ import com.editerya.domain.CustomCommandTool
 import com.editerya.domain.CustomFfmpegParser
 import com.editerya.domain.EncodingState
 import com.editerya.domain.FfmpegMath
-import com.editerya.domain.HdrSdrColorScience
 import com.editerya.domain.LiveCpuStatus
 import com.editerya.domain.Media3CompatibilityAdvisor
 import com.editerya.domain.Media3CompatibilityReport
@@ -1620,8 +1619,7 @@ class EncodingForegroundService : Service() {
                 strings = s,
                 subtitleFilePath = preparedSubs?.subtitleFile?.absolutePath,
                 subtitleFontsDirPath = preparedSubs?.fontsDir?.absolutePath,
-                liveAllowedCpuCount = liveAllowedCpuCount,
-                enableHdrToSdrTonemap = true
+                liveAllowedCpuCount = liveAllowedCpuCount
             )
 
             val executedCommands = mutableListOf<String>()
@@ -2733,7 +2731,6 @@ class EncodingForegroundService : Service() {
             val passLogPrefix = File(prepWorkDir, "ff2pass_prep").absolutePath
             val inputPlaceholder = "__FFMPEG_LAZY_PREP_INPUT__"
             val initialPrepLiveCpu = remoteEncoderSession?.queryInitialLiveCpu()
-            // Fast pure-YUV eq color adjustment needs zero zscale/lut3d probes or .cube file writes.
             val steps = FfmpegMath.buildFfmpegSteps(
                 media = effectivePrepMedia,
                 config = prepConfig,
@@ -2741,8 +2738,7 @@ class EncodingForegroundService : Service() {
                 outputPath = prepFile.absolutePath,
                 passLogPrefix = passLogPrefix,
                 strings = s,
-                liveAllowedCpuCount = initialPrepLiveCpu?.activeCores,
-                enableHdrToSdrTonemap = true
+                liveAllowedCpuCount = initialPrepLiveCpu?.activeCores
             )
 
             for ((idx, step) in steps.withIndex()) {

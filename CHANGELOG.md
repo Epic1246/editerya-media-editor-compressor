@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.4.20
+- **Clean 12px Original-Contour App Icon (Adaptive + Legacy Densities):**
+  - Applied the approved `12px` original-contour play-triangle launcher icon (`drawable-nodpi/ic_launcher_editorial_pencil.png` + all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets) preserving the exact original peeling curve, flush outer barrel corners, and untouched background/wood-grain artwork.
+- **Strict `< 700 kbps` Rule for Resolution & FPS Recommendations (`FfmpegMath`, `ModeConfigScreen`, `EncoderControls`):**
+  - Restricted both automatic FPS/resolution downscaling (`recommendTargetSizeFpsAndResolution`) and UI recommendation banners (`shouldRecommend30Fps720p`, `FpsAndResolutionSection`) strictly to `< 700 kbps` (`LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS`). Whenever calculated video bitrate is `≥ 700 kbps`, untouched resolution and FPS remain `ORIGINAL` with zero downgrade warnings.
+- **Eliminated MediaCodec 10 MB Overshoot (`Media3TurboEngine`):**
+  - Tightened single-pass hardware target-size budget planning (`muxOverheadBytes = 2.2% + 80 KB`, CBR `baseMargin = 0.900`, VBR `baseMargin = 0.855`, `≤10 MB` notch `0.025` → `0.875` effective CBR margin, `≤25 MB` notch `0.015`, VBR fallback trim `0.92`/`0.90`) so 10 MB (and 20/25/100 MB) hardware encodes stay strictly under decimal `targetMb * 1,000,000` bytes in a single pass even under Qualcomm C2 +10–12% CBR rate-control drift.
+- **Removed Later-Added FFmpeg 10-Bit/HDR Color Logic (`FfmpegMath`, `EncodingForegroundService`, `FfmpegEngine`):**
+  - Stripped all later-added FFmpeg 10-bit/HDR color filters and metadata injections (`eq=contrast/brightness/saturation/gamma`, `format=yuv420p` tonemap chain, forced `-color_primaries`/`-color_trc`/`-colorspace`/`-color_range`, and x265 `hdr10=1`/`master-display`/`max-cll`/`atc-sei`) so FFmpeg runs cleanly with standard `-pix_fmt yuv420p` / `-pix_fmt yuv420p10le` while leaving MediaCodec's `HdrSdrColorScience` intact.
+
 ## v2.4.19
 - **Permanent Fix for MediaCodec Double-Encode, 3% Reset & Corrupted Horizontal-Line Output (`Media3TurboEngine`, `DirectMediaCodecTranscoder`):**
   - **Eliminated 3% → 0% Tier 1 Crash & Fallback:** Migrated Media3 1.11.1 `Composition` construction to explicit track-typed `EditedMediaItemSequence.withVideoFrom` / `withAudioAndVideoFrom` (matching `setRemoveAudio(true)` on Audio-First jobs), restored `Composition.HDR_MODE_KEEP_HDR` on standard 8-bit SDR inputs, cleared non-HDR `ColorInfo` in `TurboEncoderFactory.prepareVideoFormat`, restored a 2-second GOP (`iFrameInterval = 2s`), and stopped forcing oversized device maximum levels (such as `AVCLevel62`) into `DefaultEncoderFactory` / `CleanHardwareEncoderFactory` / `DirectMediaCodecTranscoder` (adding `resolveSafeSdrProfileLevel` capped to resolution/FPS spec levels).

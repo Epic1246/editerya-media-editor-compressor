@@ -314,20 +314,18 @@ fun FpsAndResolutionSection(
         (selectedResolution != ResolutionOption.P720 && selectedResolution != ResolutionOption.P480)
     val isStrictlyBelow700k = calculatedVideoBitrateKbps != null &&
         calculatedVideoBitrateKbps < FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
-    val showBanner = recommend30Fps720p && calculatedVideoBitrateKbps != null &&
-        (isStrictlyBelow700k || !recommendedTargetLabel.isNullOrBlank())
+    val showBanner = recommend30Fps720p && isStrictlyBelow700k
 
     ConfigSectionCard(
         title = strings.fpsResSectionTitle,
         subtitle = strings.fpsResSectionSub
     ) {
         if (showBanner && calculatedVideoBitrateKbps != null) {
-            val isWarning = if (isStrictlyBelow700k) needs30FpsOr720p else true
-            val bannerText = when {
-                !isStrictlyBelow700k && !recommendedTargetLabel.isNullOrBlank() ->
-                    strings.recommendLowerResFpsText(calculatedVideoBitrateKbps, recommendedTargetLabel)
-                isWarning -> strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
-                else -> strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)
+            val isWarning = needs30FpsOr720p
+            val bannerText = if (isWarning) {
+                strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
+            } else {
+                strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)
             }
             Surface(
                 modifier = Modifier

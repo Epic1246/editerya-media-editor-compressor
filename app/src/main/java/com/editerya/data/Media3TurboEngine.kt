@@ -319,7 +319,7 @@ object Media3TurboEngine {
 
     internal fun computeVbrFallbackBitrateBps(plan: TurboBitratePlan): Int {
         if (!plan.isTargetSizeMode || !plan.useCbr) return plan.videoBitrateBps
-        val vbrFactor = if (plan.stressTier >= 3) 0.93 else 0.95
+        val vbrFactor = if (plan.stressTier >= 3) 0.90 else 0.92
         return (plan.videoBitrateBps * vbrFactor).roundToInt().coerceAtLeast(64_000)
     }
 
@@ -339,7 +339,7 @@ object Media3TurboEngine {
         }
         val dur = plan.effectiveDurationSec.coerceAtLeast(0.5)
         val strictTargetBytes = targetMb * 1_000_000.0
-        val muxOverheadBytes = strictTargetBytes * 0.015 + 64_000.0
+        val muxOverheadBytes = strictTargetBytes * 0.022 + 80_000.0
         val baseAvailableVideoBytes = (strictTargetBytes - muxOverheadBytes - measuredAudioBytes.toDouble())
             .coerceAtLeast(dur * 8_000.0)
         val availableVideoBytes = if (plan.stressTier >= 6) {
@@ -347,7 +347,7 @@ object Media3TurboEngine {
         } else {
             baseAvailableVideoBytes.coerceAtLeast(dur * 12_500.0)
         }
-        val margin = plan.hwRateControlMargin.coerceIn(0.72, 0.97)
+        val margin = plan.hwRateControlMargin.coerceIn(0.68, 0.92)
         val rawVideoBps = ((availableVideoBytes * margin * 8.0) / dur).roundToInt()
         val codecHardCeiling = if (config.codec == VideoCodecOption.H264) 28_000_000 else 34_000_000
         val hwCeiling = minOf(hwCaps.maxBitrateBps, codecHardCeiling).coerceAtLeast(2_000_000)
@@ -381,7 +381,7 @@ object Media3TurboEngine {
 
         val dur = effectiveDurationSec.coerceAtLeast(0.5)
         val strictTargetBytes = targetMb * 1_000_000.0
-        val muxOverheadBytes = strictTargetBytes * 0.015 + 64_000.0
+        val muxOverheadBytes = strictTargetBytes * 0.022 + 80_000.0
         val safeAudioBytes = estimatedAudioBytes.coerceAtLeast(0L).toDouble()
         val allowedVideoBytes = (strictTargetBytes - muxOverheadBytes - safeAudioBytes)
             .coerceAtLeast(dur * 6_000.0)
@@ -502,9 +502,9 @@ object Media3TurboEngine {
             }
 
             // Strict decimal MB target (10 MB = 10,000,000 bytes, 20 MB = 20,000,000 bytes) with
-            // realistic MP4 mux overhead (1.5% + 64 KB) and single-pass CBR/VBR budget accounting.
+            // conservative MP4 mux overhead (2.2% + 80 KB) and single-pass anti-overshoot budget.
             val strictTargetBytes = targetMb * 1_000_000.0
-            val muxOverheadBytes = strictTargetBytes * 0.015 + 64_000.0
+            val muxOverheadBytes = strictTargetBytes * 0.022 + 80_000.0
 
             // Evaluate 10-tier bitrate stress against actual encoded resolution & FPS.
             val (outW, outH) = if (probe.displayDims != null) {
@@ -556,17 +556,18 @@ object Media3TurboEngine {
                 baseAvailableVideoBytes.coerceAtLeast(effectiveDurationSec * 12_500.0)
             }
 
-            // Prefer single-pass hardware CBR on non-MediaTek encoders (matching proven Android
-            // Media3 compressor behavior): Qualcomm/Exynos CBR tracks targetMb accurately in one
-            // pass while keeping ~96% of the video budget usable without ever needing a second
-            // encode pass. MediaTek encoders degrade/fail muxing in CBR and use hardware VBR.
+            // Prefer single-pass hardware CBR on non-MediaTek encoders while reserving enough
+            // headroom against Qualcomm c2.qti.* (+7% to +11%) and Exynos 1-pass CBR rate-control
+            // overshoot so strict decimal MB targets (especially 10 MB = 10,000,000 bytes) never
+            // overflow without needing a second encode pass. MediaTek uses hardware VBR.
             val useCbr = hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
-            val baseMargin = if (useCbr) 0.960 else 0.910
+            val baseMargin = if (useCbr) 0.900 else 0.855
             val smallTargetNotch = when {
-                targetMb <= 1.0 + 1e-6 -> 0.045
-                targetMb <= 2.0 + 1e-6 -> 0.030
-                targetMb <= 5.0 + 1e-6 -> 0.015
-                targetMb <= 10.0 + 1e-6 -> 0.010
+                targetMb <= 1.0 + 1e-6 -> 0.055
+                targetMb <= 2.0 + 1e-6 -> 0.040
+                targetMb <= 5.0 + 1e-6 -> 0.030
+                targetMb <= 10.0 + 1e-6 -> 0.025
+                targetMb <= 25.0 + 1e-6 -> 0.015
                 else -> 0.0
             }
             val effectiveStressDrop = if (useCbr) {
@@ -575,7 +576,7 @@ object Media3TurboEngine {
                 stress.turboExtraMarginDrop
             }
             val hwRateControlMargin = (baseMargin - smallTargetNotch - effectiveStressDrop)
-                .coerceAtLeast(if (useCbr) 0.84 else 0.72)
+                .coerceAtLeast(if (useCbr) 0.78 else 0.68)
             val rawVideoBps = ((availableVideoBytes * hwRateControlMargin * 8.0) / effectiveDurationSec).roundToInt()
 
             // Protect Qualcomm/Exynos/MTK encoders (e.g. AVC Level 5.1) from extreme bitrates on short clips

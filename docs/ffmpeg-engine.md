@@ -18,7 +18,8 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 ## Encoding Invariants (`FfmpegMath.kt`)
 
 ### 1. Adaptive 2-Pass ABR, 10-Tier Anti-Overshoot & VFR Ratecontrol
-- Target-size modes (`DISCORD_20MB`, `WHATSAPP_100MB`, `GMAIL_25MB`, `CUSTOM_SIZE`) reserve a container overhead factor and split remaining bitrate across video and AAC audio using a **10-tier anti-overshoot** BPP ladder (`recommendTargetSizeFpsAndResolution` / `computeTargetSizePlan`) with sharpened crispness floors (`0.023` BPP for 1080p, `0.014` for 720p, `0.026` for `>35 fps`; H.265 modeled at `1.35×` efficiency). Any axis (resolution or FPS) manually selected by the user is strictly preserved while the untouched axis and video bitrate recalculate automatically whenever target MB, codec, audio bitrate, resolution, or FPS changes.
+- Target-size modes (`DISCORD_20MB`, `WHATSAPP_100MB`, `GMAIL_25MB`, `CUSTOM_SIZE`) reserve a container overhead factor and split remaining bitrate across video and AAC audio using a **10-tier anti-overshoot** budget model (`computeTargetSizePlan`).
+- **Strict `< 700 kbps` Recommendation Rule:** Resolution and FPS downgrades (`recommendTargetSizeFpsAndResolution` / `shouldRecommend30Fps720p`) are recommended or auto-applied **only** when calculated video bitrate drops strictly below `700 kbps` (`LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS`). At `≥ 700 kbps`, untouched resolution and FPS stay strictly at `ORIGINAL` with zero downgrade warnings; any axis manually chosen by the user is always preserved.
 - When `FpsOption.ORIGINAL` is selected, both Pass 1 (`/dev/null`) and Pass 2 use `-fps_mode vfr` so frame counts and 2-pass stats indices match exactly.
 - For VFR inputs where `r_frame_rate` diverges >3% from average playback FPS (`MediaInfo.hasVfrRateMismatch`), `libx265` 2-Pass appends `:fps=<avg>` to `-x265-params` so ratecontrol matches real playback duration.
 
@@ -26,18 +27,10 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 - 4-way symmetric scaling prevents both portrait and ultrawide (e.g. `3840x1600`) pixel-count overflows while guaranteeing even dimensions (`-2` or `scale=trunc(iw/2)*2:trunc(ih/2)*2`).
 - Anamorphic inputs (`SAR != 1:1`, >2% deviation) normalize to square pixels (`scale=<outW>:<outH>,setsar=1`).
 
-### 3. Closed-GOP `libx265`, 10-Bit HDR10 VUI+SEI, and Fast Pure-YUV 10-Bit → 8-Bit Color Compensation
+### 3. Closed-GOP `libx265` & Clean Raw FFmpeg Pixel-Format Handling
 - Every `libx265` encode emits `-profile:v main10` (`BIT_10`) or `-profile:v main` (`BIT_8`) and `open-gop=0:repeat-headers=1` in `-x265-params` (0% speed penalty; ensures Android `MediaCodec` hardware decoders initialize and seek reliably).
-- `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, HDR10 `side_data_list` (`Mastering display metadata` → `master-display=...`, `Content light level metadata` → `max-cll=...`), and Dolby Vision (`dovi`) side-data. Whenever a 10/12-bit source omits `color_transfer`/`color_primaries`/`color_space` in container headers, a lightweight ~3 ms `MediaExtractor` fallback (`probeVideoColorWithExtractor`) recovers bitstream colorimetry automatically.
-- **10-bit HEVC (`BIT_10`) outputs:** Preserve valid container and x265 VUI color flags plus HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG (`atc-sei=18`) at 0% speed cost.
-- **Fast Pure-YUV 10-Bit/12-Bit → 8-Bit (`BIT_8`) Compensation (`HdrSdrColorScience.buildFastFfmpegHdrEqFilter` + `buildColorAndHdrPlan`):**
-  - *Real-Device Finding:* While MediaCodec's OpenGL ES 3.0 Studio ITU-R BT.2390-9 shader preserved vivid HDR → SDR colors on hardware encodes, software FFmpeg's `zscale` + `lut3d` / `tonemap=mobius` RGB round-trips significantly slowed CPU encoding without achieving matching color fidelity on device. FFmpeg 10-bit → 8-bit therefore removed heavy `zscale`/`lut3d`/`tonemap` tone-mapping filters in favor of ultra-fast pure-YUV `eq` 256-entry 1D LUT presets (~0.5% CPU, zero RGB conversion) plus complete BT.709 VUI tags:
-    - **10-bit PQ HDR / Dolby Vision / untagged 10-bit BT.2020 (`FFMPEG_PQ_*`):** `format=yuv420p,eq=contrast=1.72:brightness=0.14:saturation=1.45:gamma=0.80`
-    - **10-bit HLG (`FFMPEG_HLG_*`):** `format=yuv420p,eq=contrast=1.18:brightness=0.02:saturation=1.28:gamma=0.95`
-    - **10-bit Wide-Gamut BT.2020 SDR (`FFMPEG_WIDE_GAMUT_*`):** `format=yuv420p,eq=contrast=1.06:saturation=1.22`
-    - All `FFMPEG_*` constants live centrally in `HdrSdrColorScience.kt` so contrast, brightness, saturation, and gamma can be iteratively tuned directly from real-device comparison screenshots.
-  - **10-bit/12-bit Standard SDR → 8-bit SDR:** Clean `format=yuv420p` conversion with complete BT.709 VUI tags (`primaries` + `trc` + `colorspace` + `range`) so players never fall back to BT.601.
-  - **8-bit SDR → 8-bit SDR:** Untouched zero-overhead pass-through.
+- `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, HDR10 `side_data_list` (`Mastering display metadata`, `Content light level metadata`), and Dolby Vision (`dovi`) side-data (used for MediaInfo inspection and MediaCodec HDR handling).
+- **Zero Extra FFmpeg 10-Bit/HDR Color Filters (`buildColorAndHdrPlan`):** All later-added FFmpeg 10-bit/HDR color manipulation (`eq=contrast/brightness/saturation/gamma`, `format=yuv420p` tonemap chains, forced `-color_primaries`/`-color_trc`/`-colorspace`/`-color_range`, and x265 `hdr10=1`/`master-display`/`max-cll`/`atc-sei` injections) has been removed so FFmpeg commands stay strictly raw with standard `-pix_fmt yuv420p` / `-pix_fmt yuv420p10le` output (ready for future custom manual color tuning).
 
 ### 4. Hardsub `libass` Fontconfig & Multilingual Script Support
 - `FfmpegEngine.prepareSubtitleWorkFiles` extracts all 9 bundled static bold UTF-8 subtitle fonts (`app/src/main/assets/subtitle_fonts/`) into `workDir/fonts` and registers `resolveLibassFontDirectories(fontsDir)` with `FFmpegKitConfig.setFontDirectoryList`: `workDir/fonts` comes **first** (so the user's selected bundled font always takes precedence for Latin/Turkish/Cyrillic/Greek/Arabic/Hindi/Thai), followed by readable Android system font directories (`/system/fonts`, `/product/fonts`, `/system/font`).

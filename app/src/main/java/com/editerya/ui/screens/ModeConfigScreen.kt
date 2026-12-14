@@ -386,34 +386,6 @@ fun ModeConfigScreen(
                                 sourceFps = media.fps,
                                 sampleAspectRatio = media.sampleAspectRatio
                             )
-                        val recommendedTargetLabel = if (
-                            shouldRecommend &&
-                            effectiveVkbps != null &&
-                            dur != null &&
-                            effectiveVkbps >= FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
-                        ) {
-                            val (recFps, recRes) = FfmpegMath.recommendTargetSizeFpsAndResolution(
-                                media = media,
-                                targetMb = targetMb,
-                                durationSec = dur,
-                                audioBitrateKbps = abps,
-                                codec = config.codec,
-                                fpsTouched = false,
-                                resolutionTouched = false,
-                                currentFps = config.fps,
-                                currentResolution = config.resolution
-                            )
-                            val needsRecFps = recFps == com.editerya.domain.FpsOption.FPS_30 &&
-                                config.fps != com.editerya.domain.FpsOption.FPS_30
-                            val needsRecRes = recRes != com.editerya.domain.ResolutionOption.ORIGINAL &&
-                                recRes != config.resolution
-                            val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
-                            val parts = buildList {
-                                if (needsRecFps) add("30 FPS")
-                                if (needsRecRes) add(recRes.localizedLabel(strings))
-                            }
-                            parts.takeIf { it.isNotEmpty() }?.joinToString(if (isTurkish) " ve " else " and ")
-                        } else null
 
                         FpsAndResolutionSection(
                             media = media,
@@ -423,7 +395,7 @@ fun ModeConfigScreen(
                             onSelectResolution = viewModel::updateResolution,
                             recommend30Fps720p = shouldRecommend,
                             calculatedVideoBitrateKbps = effectiveVkbps,
-                            recommendedTargetLabel = recommendedTargetLabel
+                            recommendedTargetLabel = null
                         )
                     }
                     if (media.hasAudio) {

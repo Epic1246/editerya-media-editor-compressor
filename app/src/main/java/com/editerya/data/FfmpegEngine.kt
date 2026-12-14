@@ -20,7 +20,6 @@ import com.editerya.domain.ActiveEncoderSimdReport
 import com.editerya.domain.AppLanguageController
 import com.editerya.domain.EncoderCapabilities
 import com.editerya.domain.FfmpegMath
-import com.editerya.domain.HdrSdrColorScience
 import com.editerya.domain.KeyframePointResult
 import com.editerya.domain.MediaInfo
 import com.editerya.domain.ModeConfigState

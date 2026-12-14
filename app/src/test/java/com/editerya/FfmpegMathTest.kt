@@ -705,7 +705,7 @@ class FfmpegMathTest {
             fps = 60.0
         )
 
-        // 1) 60s 1080p60 -> 10 MB H.264 @ 128k audio (1152k, 1080p30 BPP=0.0185 < 0.023): auto-picks crisp 720p30!
+        // 1) 60s 1080p60 -> 10 MB H.264 @ 128k audio (~1152k >= 700k): NEVER recommends or auto-lowers FPS/resolution!
         val (fps60sH264, res60sH264) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
@@ -717,44 +717,44 @@ class FfmpegMathTest {
             currentFps = FpsOption.ORIGINAL,
             currentResolution = ResolutionOption.ORIGINAL
         )
-        assertEquals(FpsOption.FPS_30, fps60sH264)
-        assertEquals(ResolutionOption.P720, res60sH264)
+        assertEquals(FpsOption.ORIGINAL, fps60sH264)
+        assertEquals(ResolutionOption.ORIGINAL, res60sH264)
 
-        // 2) Switching codec to H.265 (+35% efficiency -> eff BPP=0.0250 >= 0.023) automatically restores crisp 1080p30!
-        val (fps60sH265, res60sH265) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+        // 2) 120s 1080p60 -> 10 MB H.264 @ 128k audio (~512k < 700k): strictly < 700k -> auto-picks 30 FPS + 720p
+        val (fps150sLow, res150sLow) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
-            durationSec = 60.0,
+            durationSec = 120.0,
             audioBitrateKbps = 128,
-            codec = VideoCodecOption.H265,
+            codec = VideoCodecOption.H264,
             fpsTouched = false,
             resolutionTouched = false,
-            currentFps = fps60sH264,
-            currentResolution = res60sH264
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
         )
-        assertEquals(FpsOption.FPS_30, fps60sH265)
-        assertEquals(ResolutionOption.ORIGINAL, res60sH265)
+        assertEquals(FpsOption.FPS_30, fps150sLow)
+        assertEquals(ResolutionOption.P720, res150sLow)
 
-        // 3) Raising audio bitrate to 320k on H.265 cuts video budget to 960k (eff BPP=0.0208 < 0.023) -> auto-steps to 720p30!
-        val (fpsHighAudioH265, resHighAudioH265) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+        // 3) 400s 1080p60 -> 10 MB H.264 @ 64k audio (~128k < 700k, very low 720p BPP) -> auto-steps to 480p30
+        val (fpsVeryLow, resVeryLow) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
-            durationSec = 60.0,
-            audioBitrateKbps = 320,
-            codec = VideoCodecOption.H265,
+            durationSec = 400.0,
+            audioBitrateKbps = 64,
+            codec = VideoCodecOption.H264,
             fpsTouched = false,
             resolutionTouched = false,
-            currentFps = fps60sH265,
-            currentResolution = res60sH265
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
         )
-        assertEquals(FpsOption.FPS_30, fpsHighAudioH265)
-        assertEquals(ResolutionOption.P720, resHighAudioH265)
+        assertEquals(FpsOption.FPS_30, fpsVeryLow)
+        assertEquals(ResolutionOption.P480, resVeryLow)
 
-        // 4) Locking FPS to Original (60fps) on 45s 1080p60 -> 10 MB H.264 adapts untouched resolution to 720p60
+        // 4) Locking FPS to Original (60fps) when bitrate < 700k keeps Original FPS and still adapts untouched resolution
         val (fpsLocked60, resAdapted60) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
-            durationSec = 45.0,
+            durationSec = 150.0,
             audioBitrateKbps = 128,
             codec = VideoCodecOption.H264,
             fpsTouched = true,
@@ -763,7 +763,7 @@ class FfmpegMathTest {
             currentResolution = ResolutionOption.ORIGINAL
         )
         assertEquals(FpsOption.ORIGINAL, fpsLocked60)
-        assertEquals(ResolutionOption.P720, resAdapted60)
+        assertEquals(ResolutionOption.P480, resAdapted60)
     }
 
     @Test
@@ -1360,8 +1360,8 @@ class FfmpegMathTest {
         assertFalse(FfmpegMath.shouldRecommend30Fps720p(850, VideoCodecOption.H265, 900.0))
         assertEquals(700, FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS)
 
-        // 4K 30fps at 2895k is >= 700k, so it must recommend 1080p via BPP copy (never "below 700k")
-        assertTrue(
+        // 4K 30fps at 2895k (and 1080p60 at 700k) are >= 700k -> NEVER recommend resolution or FPS changes
+        assertFalse(
             FfmpegMath.shouldRecommend30Fps720p(
                 videoBitrateKbps = 2895,
                 codec = VideoCodecOption.H264,
@@ -1375,22 +1375,28 @@ class FfmpegMathTest {
         )
         assertFalse(
             FfmpegMath.shouldRecommend30Fps720p(
-                videoBitrateKbps = 2895,
+                videoBitrateKbps = 700,
                 codec = VideoCodecOption.H264,
-                durationSec = 26.0,
-                width = 3840,
-                height = 2160,
-                resolution = ResolutionOption.P1080,
+                durationSec = 60.0,
+                width = 1920,
+                height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 60.0
+            )
+        )
+        assertTrue(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 699,
+                codec = VideoCodecOption.H264,
+                durationSec = 60.0,
+                width = 1920,
+                height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
                 fpsOption = FpsOption.ORIGINAL,
                 sourceFps = 30.0
             )
         )
-        listOf(TurkishStrings, EnglishStrings).forEach { strings ->
-            val msg = strings.recommendLowerResFpsText(2895, "1080p")
-            assertTrue(msg.contains("2895k"))
-            assertTrue(msg.contains("1080p"))
-            assertFalse(msg.contains("700k"))
-        }
     }
 
     @Test
@@ -1709,19 +1715,16 @@ class FfmpegMathTest {
         assertFalse("MKV must not include MP4-only -movflags", argsWithSubs.contains("-movflags"))
         assertTrue(argsWithSubs.contains("-avoid_negative_ts") && argsWithSubs.contains("make_zero"))
         assertTrue(argsWithSubs.contains("-profile:v") && argsWithSubs.contains("main10"))
-        assertTrue(argsWithSubs.contains("-color_primaries") && argsWithSubs.contains("bt2020"))
-        assertTrue(argsWithSubs.contains("-color_trc") && argsWithSubs.contains("smpte2084"))
-        assertTrue(argsWithSubs.contains("-colorspace") && argsWithSubs.contains("bt2020nc"))
+        assertFalse(argsWithSubs.contains("-color_primaries"))
+        assertFalse(argsWithSubs.contains("-color_trc"))
+        assertFalse(argsWithSubs.contains("-colorspace"))
         val x265Idx = argsWithSubs.indexOf("-x265-params")
         assertTrue(x265Idx >= 0)
         val x265Str = argsWithSubs[x265Idx + 1]
         assertTrue(x265Str.contains("open-gop=0:repeat-headers=1"))
-        assertTrue(x265Str.contains("colorprim=bt2020"))
-        assertTrue(x265Str.contains("transfer=smpte2084"))
-        assertTrue(x265Str.contains("colormatrix=bt2020nc"))
-        assertTrue(x265Str.contains("hdr10=1:hdr10-opt=1"))
-        assertTrue(x265Str.contains("master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)"))
-        assertTrue(x265Str.contains("max-cll=1000,400"))
+        assertFalse(x265Str.contains("hdr10=1"))
+        assertFalse(x265Str.contains("colorprim="))
+        assertFalse(x265Str.contains("master-display="))
 
         // 2) Precise Trim (CRF_AUDIO_COPY) WITHOUT subtitles -> MKV+eac3 STILL stays .mkv so Android HW
         //    never chokes on broken MP4 eac3 frame size (`track 1: codec frame size is not set`).
@@ -1745,7 +1748,7 @@ class FfmpegMathTest {
         assertTrue(aacArgs.contains("-af") && aacArgs.contains("aresample=async=1:first_pts=0"))
         assertTrue(aacArgs.contains("-avoid_negative_ts") && aacArgs.contains("make_zero"))
 
-        // 4) Explicit HDR10 -> 8-bit SDR uses fast pure-YUV eq contrast/saturation + BT.709 VUI (zero slow zscale/lut3d/tonemap!)
+        // 4) Explicit HDR10 -> 8-bit SDR emits pure scale filter and -pix_fmt yuv420p with ZERO eq/color/tonemap filters
         val trimHdrTo8Bit = trimAacNoSubs.copy(bitDepth = BitDepthOption.BIT_8)
         val hdrToSdrArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
@@ -1758,16 +1761,15 @@ class FfmpegMathTest {
         val vfIdx = hdrToSdrArgs.indexOf("-vf")
         assertTrue(vfIdx >= 0)
         val vfStr = hdrToSdrArgs[vfIdx + 1]
-        assertTrue("Expected scale + fast pure-YUV eq filter in '$vfStr'", vfStr.startsWith("scale=1280:-2,format=yuv420p,eq="))
-        assertTrue("Expected PQ contrast/saturation boost in '$vfStr'", vfStr.contains("contrast=1.72") && vfStr.contains("saturation=1.45"))
-        assertFalse("FFmpeg HDR->SDR must never emit slow zscale/lut3d/tonemap/error_diffusion: '$vfStr'", vfStr.contains("zscale") || vfStr.contains("lut3d") || vfStr.contains("tonemap=") || vfStr.contains("error_diffusion"))
-        assertTrue(hdrToSdrArgs.contains("-color_primaries") && hdrToSdrArgs.contains("bt709"))
-        assertTrue(hdrToSdrArgs.contains("-color_trc") && hdrToSdrArgs.contains("bt709"))
-        assertTrue(hdrToSdrArgs.contains("-colorspace") && hdrToSdrArgs.contains("bt709"))
-        assertTrue(hdrToSdrArgs.contains("-color_range") && hdrToSdrArgs.contains("tv"))
+        assertEquals("scale=1280:-2", vfStr)
+        assertFalse(hdrToSdrArgs.contains("-color_primaries"))
+        assertFalse(hdrToSdrArgs.contains("-color_trc"))
+        assertFalse(hdrToSdrArgs.contains("-colorspace"))
+        assertFalse(hdrToSdrArgs.contains("-color_range"))
+        assertTrue(hdrToSdrArgs.contains("-pix_fmt") && hdrToSdrArgs.contains("yuv420p"))
         assertTrue(hdrToSdrArgs.contains("-profile:v") && hdrToSdrArgs.contains("main"))
 
-        // 4b) Even if a legacy hdrLutPath is passed, FFmpeg stays on the fast pure-YUV eq path with zero lut3d/zscale
+        // 4b) Even if a legacy hdrLutPath is passed, FFmpeg emits zero eq/lut3d/zscale color filters
         val hdrLutArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
             config = trimHdrTo8Bit,
@@ -1778,7 +1780,7 @@ class FfmpegMathTest {
             hdrLutPath = "/data/cache/hdr_to_sdr_bt2390.cube"
         ).single().args
         val lutVf = hdrLutArgs[hdrLutArgs.indexOf("-vf") + 1]
-        assertEquals(vfStr, lutVf)
+        assertEquals("scale=1280:-2", lutVf)
 
         // 4c) AUDIO_ONLY_AAC includes aresample=async=1:first_pts=0 for clean zero-offset AAC timestamps
         val audioOnlyArgs = FfmpegMath.buildFfmpegSteps(
@@ -1810,7 +1812,7 @@ class FfmpegMathTest {
     }
 
     @Test
-    fun tenBitToEightBitColorAccuracyHandlesHdrMissingTransferWideGamutAndSdr() {
+    fun tenBitToEightBitFfmpegEmitsCleanRawOutputWithoutColorFilters() {
         val discordH264 = ModeConfigState(
             mode = ProcessingMode.DISCORD_20MB,
             codec = VideoCodecOption.H264,
@@ -1821,7 +1823,7 @@ class FfmpegMathTest {
             audioBitrateInput = "128"
         )
 
-        // 1) 10-bit HDR MKV missing color_transfer (only bt2020 + Mastering Display SEI) -> fast pure-YUV PQ eq + BT.709 VUI!
+        // 1) 10-bit HDR MKV missing color_transfer -> FFmpeg omits eq/tonemap/colorimetry tags completely
         val hdrMissingTrc = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "movie_4k_10bit.mkv",
@@ -1851,15 +1853,15 @@ class FfmpegMathTest {
         )
         assertEquals(2, hdrSteps.size)
         for (step in hdrSteps) {
-            val vf = step.args[step.args.indexOf("-vf") + 1]
-            assertTrue("Expected fast pure-YUV PQ eq in '$vf'", vf.startsWith("format=yuv420p,eq=contrast=1.72"))
-            assertFalse("Must never run slow zscale/lut3d/tonemap/error_diffusion in '$vf'", vf.contains("zscale") || vf.contains("lut3d") || vf.contains("tonemap=") || vf.contains("error_diffusion"))
-            assertTrue(step.args.contains("-filter_threads") && step.args.contains("0"))
-            assertTrue(step.args.contains("-color_primaries") && step.args.contains("-color_trc"))
-            assertTrue(step.args.contains("-colorspace") && step.args.contains("-color_range"))
+            assertFalse("FFmpeg must not emit -vf eq/tonemap without scaling", step.args.contains("-vf"))
+            assertFalse(step.args.contains("-color_primaries"))
+            assertFalse(step.args.contains("-color_trc"))
+            assertFalse(step.args.contains("-colorspace"))
+            assertFalse(step.args.contains("-color_range"))
+            assertTrue(step.args.contains("-pix_fmt") && step.args.contains("yuv420p"))
         }
 
-        // 2) 10-bit Wide-Gamut SDR (bt2020 + explicit bt709 transfer) -> gentle contrast/saturation boost, NO zscale/tonemap!
+        // 2) 10-bit Wide-Gamut SDR -> zero eq/color filters
         val wideGamutSdr = hdrMissingTrc.copy(
             colorTransfer = "bt709",
             hdrMasterDisplay = null,
@@ -1867,17 +1869,18 @@ class FfmpegMathTest {
         )
         assertFalse(wideGamutSdr.needsHdrToSdrTonemap)
         assertTrue(wideGamutSdr.isWideGamutSdr)
-        val wideVf = FfmpegMath.buildFfmpegSteps(
+        val widePass2 = FfmpegMath.buildFfmpegSteps(
             media = wideGamutSdr,
             config = discordH264,
             inputTokenProvider = { "\$IN" },
             outputPath = "out.mp4",
             passLogPrefix = "/tmp/p",
             enableHdrToSdrTonemap = true
-        )[1].args.let { it[it.indexOf("-vf") + 1] }
-        assertEquals("format=yuv420p,eq=contrast=1.06:saturation=1.22", wideVf)
+        )[1].args
+        assertFalse("10-bit wide-gamut SDR without resize must not emit -vf", widePass2.contains("-vf"))
+        assertFalse(widePass2.contains("-color_primaries"))
 
-        // 3) 10-bit Standard SDR (partial tags: only colorspace=bt709) -> zero filter overhead + complete BT.709 VUI!
+        // 3) 10-bit Standard SDR -> zero filter overhead and no forced colorimetry tags
         val tenBitSdr = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "125829.mkv",
@@ -1904,9 +1907,9 @@ class FfmpegMathTest {
             enableHdrToSdrTonemap = true
         )[1].args
         assertFalse("10-bit standard SDR without resize must not emit an unnecessary -vf chain", sdrPass2.contains("-vf"))
-        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_primaries") + 1])
-        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_trc") + 1])
-        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-colorspace") + 1])
-        assertEquals("tv", sdrPass2[sdrPass2.indexOf("-color_range") + 1])
+        assertFalse(sdrPass2.contains("-color_primaries"))
+        assertFalse(sdrPass2.contains("-color_trc"))
+        assertFalse(sdrPass2.contains("-colorspace"))
+        assertFalse(sdrPass2.contains("-color_range"))
     }
 }

@@ -631,8 +631,8 @@ class Media3TurboEngineTest {
         )
         assertTrue("Non-MediaTek target-size plan should use single-pass hardware CBR", plan60s.useCbr)
         assertTrue(
-            "Expected healthy CBR bitrate >= 2.30 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
-            plan60s.videoBitrateBps >= 2_300_000
+            "Expected healthy CBR bitrate >= 2.05 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
+            plan60s.videoBitrateBps >= 2_050_000
         )
         val projected60s = ((plan60s.videoBitrateBps + plan60s.audioBitrateBps).toDouble() / 8.0) * 60.0
         assertTrue("Expected projected bytes ($projected60s) strictly below 20,000,000", projected60s < 20_000_000.0)
@@ -693,6 +693,13 @@ class Media3TurboEngineTest {
             probe = probe,
             hwCaps = caps,
             aacCaps = defaultAudioCaps()
+        )
+        // 10 MB CBR plan must reserve strong headroom against Qualcomm +10-12% hardware CBR drift
+        val projected10MbWith11PctVideoDrift =
+            ((basePlan.videoBitrateBps * 1.11 + basePlan.audioBitrateBps) / 8.0) * 60.0 + 220_000.0
+        assertTrue(
+            "10 MB plan with +11% HW CBR drift ($projected10MbWith11PctVideoDrift bytes) must stay strictly < 10,000,000",
+            projected10MbWith11PctVideoDrift < 10_000_000.0
         )
 
         // 1) If actual Audio-First .m4a file came out larger than estimated (e.g. 1.4 MB instead of 0.96 MB),
