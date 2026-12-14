@@ -67,6 +67,120 @@ object FfmpegMath {
         return videoBitrateKbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
     }
 
+    /**
+     * BPP-aware recommendation check that also flags high-resolution / 60fps starvation
+     * (e.g. 1080p60 at 1100 kbps or 4K60 at 1200 kbps where raw bitrate >= 700 kbps but
+     * bits-per-pixel is too low for clean detail).
+     */
+    fun shouldRecommend30Fps720p(
+        videoBitrateKbps: Int,
+        codec: VideoCodecOption,
+        durationSec: Double,
+        width: Int?,
+        height: Int?,
+        resolution: ResolutionOption,
+        fpsOption: FpsOption,
+        sourceFps: Double?,
+        sampleAspectRatio: Double? = null
+    ): Boolean {
+        if (videoBitrateKbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS) return true
+        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
+        val rawSrcFps = (sourceFps ?: 30.0).coerceIn(15.0, 120.0)
+        val effFps = if (fpsOption == FpsOption.FPS_30) minOf(rawSrcFps, 30.0) else rawSrcFps
+        val rawBpp = (videoBitrateKbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
+        val effectiveBpp = if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
+        val effShort = minOf(outW, outH)
+        return (effShort >= 1000 && effectiveBpp < 0.018) ||
+            (effFps > 35.0 && effectiveBpp < 0.022)
+    }
+
+    /**
+     * Automatically picks clean FPS and Resolution targets for Target-Size modes based on effective
+     * Bits-Per-Pixel (BPP), codec efficiency (H.265 = 1.35x), source resolution/FPS, and audio
+     * bitrate budget. Strictly preserves any axis the user manually touched while still adapting
+     * the untouched axis against the locked choice.
+     */
+    fun recommendTargetSizeFpsAndResolution(
+        media: MediaInfo?,
+        targetMb: Double?,
+        durationSec: Double?,
+        audioBitrateKbps: Int,
+        codec: VideoCodecOption,
+        fpsTouched: Boolean,
+        resolutionTouched: Boolean,
+        currentFps: FpsOption,
+        currentResolution: ResolutionOption
+    ): Pair<FpsOption, ResolutionOption> {
+        val dur = durationSec?.takeIf { it.isFinite() && it > 0.0 }
+        if (targetMb == null || targetMb <= 0.0 || dur == null) {
+            val fallbackFps = if (fpsTouched) currentFps else FpsOption.ORIGINAL
+            val fallbackRes = if (resolutionTouched) currentResolution else ResolutionOption.ORIGINAL
+            return fallbackFps to fallbackRes
+        }
+
+        val baseVkbps = calculateTwoPassVideoBitrateKbps(targetMb, dur, audioBitrateKbps)
+        val mediaW = media?.width
+        val mediaH = media?.height
+        val hasDims = mediaW != null && mediaH != null
+        val (dispW, dispH) = if (hasDims) {
+            resolveDisplayDimensions(mediaW, mediaH, media.sampleAspectRatio)
+        } else {
+            1920 to 1080
+        }
+        val srcShort = minOf(dispW, dispH)
+        val rawSrcFps = (media?.fps ?: 30.0).coerceIn(15.0, 120.0)
+
+        fun effectiveBppFor(res: ResolutionOption, fps: FpsOption): Double {
+            val (w, h) = resolveEffectiveOutputDimensions(media?.width, media?.height, res, media?.sampleAspectRatio)
+            val effFps = if (fps == FpsOption.FPS_30) minOf(rawSrcFps, 30.0) else rawSrcFps
+            val rawBpp = (baseVkbps * 1000.0) / (w.toDouble() * h.toDouble() * effFps).coerceAtLeast(1.0)
+            return if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
+        }
+
+        val lowBitrate = baseVkbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
+        val newFps = if (fpsTouched) {
+            currentFps
+        } else {
+            val evalRes = if (resolutionTouched) currentResolution else ResolutionOption.ORIGINAL
+            when {
+                lowBitrate -> FpsOption.FPS_30
+                rawSrcFps > 35.0 && effectiveBppFor(evalRes, FpsOption.ORIGINAL) < 0.022 -> FpsOption.FPS_30
+                else -> FpsOption.ORIGINAL
+            }
+        }
+
+        val newResolution = if (resolutionTouched) {
+            currentResolution
+        } else if (lowBitrate) {
+            when {
+                hasDims && srcShort < 720 -> ResolutionOption.P480
+                effectiveBppFor(ResolutionOption.P720, newFps) < 0.011 -> ResolutionOption.P480
+                else -> ResolutionOption.P720
+            }
+        } else {
+            val origBpp = effectiveBppFor(ResolutionOption.ORIGINAL, newFps)
+            when {
+                srcShort >= 1440 -> when {
+                    origBpp >= 0.022 -> ResolutionOption.ORIGINAL
+                    effectiveBppFor(ResolutionOption.P1080, newFps) >= 0.018 -> ResolutionOption.P1080
+                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.011 -> ResolutionOption.P720
+                    else -> ResolutionOption.P480
+                }
+                srcShort >= 1000 -> when {
+                    origBpp >= 0.018 -> ResolutionOption.ORIGINAL
+                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.011 -> ResolutionOption.P720
+                    else -> ResolutionOption.P480
+                }
+                srcShort >= 720 -> when {
+                    origBpp >= 0.011 -> ResolutionOption.ORIGINAL
+                    else -> ResolutionOption.P480
+                }
+                else -> ResolutionOption.ORIGINAL
+            }
+        }
+        return newFps to newResolution
+    }
+
     data class AspectRatioDescriptor(
         val ratioTag: String,
         val categoryTr: String,
@@ -270,13 +384,13 @@ object FfmpegMath {
     }
 
     /**
-     * 6-Tier fine-grained anti-overshoot stress classifier for Target-Size encoding:
-     * - Normal/safe encodes (Tier 0) stay 100% at baseline `0.96` (~19.2 MB payload + mux ≈ ~19.4 MB on 20 MB).
-     * - Mild/moderate pressure (Tiers 1–2) trim only 0.8%–1.8% on 2-Pass FFmpeg (~18.9–19.3 MB instead of ~17 MB),
-     *   because 2-Pass libx264/libx265 already measured exact frame complexity in Pass 1 and tracks ABR within ~1%.
-     * - Heavy through Critical QP-51 starvation (Tiers 3–6) ramp smoothly up to `-0.085` (and audio-share trim on
-     *   Tiers 5–6) so extreme 4K60 / audio-choked encodes still stay strictly below target MB without 20.3 MB accidents.
-     * - Hardware 1-pass MediaCodec (`turboExtraMarginDrop`) keeps its proven 1-pass safety curve (`0.000..0.105`).
+     * 10-Tier fine-grained anti-overshoot stress classifier for Target-Size encoding:
+     * - Normal/safe encodes (Tier 0) stay at baseline (`0.954` for `<= 10 MB`, `0.960` for `> 10 MB`).
+     * - Mild through moderate pressure (Tiers 1–4) apply gentle 0.4%–1.8% steps on 2-Pass FFmpeg and
+     *   1.2%–4.2% steps on 1-pass MediaCodec VBR so files land cleanly just under target MB without
+     *   overshooting (e.g. never 10.4 MB on a 10 MB target).
+     * - Heavy through Critical QP-51 starvation (Tiers 5–10) ramp smoothly up to `-9.8%` (FFmpeg) and
+     *   `-13.5%` (MediaCodec VBR), with audio-share trimming on Tiers 8–10 when video is choked below 120 kbps.
      * - Runs once in pure Kotlin arithmetic before encoding starts (0 ms runtime impact).
      */
     fun assessTargetSizeBitrateStress(
@@ -303,65 +417,99 @@ object FfmpegMath {
         val effectiveBpp = if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
 
         return when {
-            // Tier 6: Critical QP-51 floor / audio-choked extreme starvation (e.g. 4K60 @ 540k, 5 min -> 5 MB)
-            baseVideoBitrateKbps < 180 ||
-                effectiveBpp < 0.0028 ||
+            // Tier 10: Critical QP-51 floor / audio-choked extreme starvation (e.g. 4K60 @ <350k, 5 min -> 5 MB)
+            baseVideoBitrateKbps < 160 ||
+                effectiveBpp < 0.0024 ||
                 (baseVideoBitrateKbps < 350 && isUltraHighResolution) ->
                 TargetSizeStressAssessment(
-                    tier = 6,
-                    ffmpegExtraMarginDrop = 0.085,
-                    turboExtraMarginDrop = 0.105
+                    tier = 10,
+                    ffmpegExtraMarginDrop = 0.098,
+                    turboExtraMarginDrop = 0.135
                 )
 
-            // Tier 5: Extreme starvation (e.g. 4K30 @ 500k, 4 min 1080p60 -> 20 MB)
-            baseVideoBitrateKbps < 250 ||
-                effectiveBpp < 0.0045 ||
-                (baseVideoBitrateKbps < 480 && isUltraHighResolution) ->
+            // Tier 9: Near-critical starvation (e.g. 4K60 @ <460k, long 1080p60 -> tiny target)
+            baseVideoBitrateKbps < 220 ||
+                effectiveBpp < 0.0036 ||
+                (baseVideoBitrateKbps < 460 && isUltraHighResolution) ->
                 TargetSizeStressAssessment(
-                    tier = 5,
-                    ffmpegExtraMarginDrop = 0.062,
-                    turboExtraMarginDrop = 0.090
+                    tier = 9,
+                    ffmpegExtraMarginDrop = 0.078,
+                    turboExtraMarginDrop = 0.116
                 )
 
-            // Tier 4: Severe QP saturation (e.g. 3 min 1080p60 -> 20 MB, 1440p @ <650k)
-            baseVideoBitrateKbps < 340 ||
-                effectiveBpp < 0.0065 ||
-                (baseVideoBitrateKbps < 650 && isUltraHighResolution) ->
+            // Tier 8: Extreme starvation (e.g. 4K30 @ <620k, 4 min 1080p60 -> 20 MB)
+            baseVideoBitrateKbps < 300 ||
+                effectiveBpp < 0.0052 ||
+                (baseVideoBitrateKbps < 620 && isUltraHighResolution) ->
                 TargetSizeStressAssessment(
-                    tier = 4,
-                    ffmpegExtraMarginDrop = 0.044,
-                    turboExtraMarginDrop = 0.075
+                    tier = 8,
+                    ffmpegExtraMarginDrop = 0.060,
+                    turboExtraMarginDrop = 0.098
                 )
 
-            // Tier 3: Heavy pressure (e.g. 120s 1080p30 -> 10 MB @ 512k, 1440p/4K under pressure)
-            baseVideoBitrateKbps < 460 ||
-                effectiveBpp < 0.0085 ||
+            // Tier 7: Severe QP saturation (e.g. 1440p/4K @ <820k, 3 min 1080p60 -> 20 MB)
+            baseVideoBitrateKbps < 400 ||
+                effectiveBpp < 0.0070 ||
+                (baseVideoBitrateKbps < 820 && isUltraHighResolution) ->
+                TargetSizeStressAssessment(
+                    tier = 7,
+                    ffmpegExtraMarginDrop = 0.045,
+                    turboExtraMarginDrop = 0.082
+                )
+
+            // Tier 6: Heavy pressure (e.g. 120s 1080p30 -> 10 MB, 1440p/4K under pressure)
+            baseVideoBitrateKbps < 520 ||
+                effectiveBpp < 0.0090 ||
                 (lowBitratePressure && isUltraHighResolution) ->
                 TargetSizeStressAssessment(
-                    tier = 3,
-                    ffmpegExtraMarginDrop = 0.028,
-                    turboExtraMarginDrop = 0.060
+                    tier = 6,
+                    ffmpegExtraMarginDrop = 0.034,
+                    turboExtraMarginDrop = 0.068
                 )
 
-            // Tier 2: Moderate pressure (e.g. 120s 1080p60 -> 20 MB @ 1152k -> ~19.1 MB on 2-pass)
-            effectiveBpp < 0.0110 ||
+            // Tier 5: High pressure (e.g. 120s 1080p60 -> 20 MB @ 1152k)
+            effectiveBpp < 0.0115 ||
                 (lowBitratePressure && isHighResolution && isHighFps) ->
                 TargetSizeStressAssessment(
-                    tier = 2,
-                    ffmpegExtraMarginDrop = 0.018,
-                    turboExtraMarginDrop = 0.045
+                    tier = 5,
+                    ffmpegExtraMarginDrop = 0.025,
+                    turboExtraMarginDrop = 0.054
                 )
 
-            // Tier 1: Mild pressure (e.g. 90s 1080p30 -> 10 MB, 180s 1080p30 -> 20 MB -> ~19.3 MB on 2-pass)
+            // Tier 4: Moderate-high pressure (e.g. 90s 1080p30 -> 10 MB, 180s 1080p30 -> 20 MB)
             effectiveBpp < 0.0145 ||
                 (lowBitratePressure && (isHighResolution || isHighFps)) ->
                 TargetSizeStressAssessment(
-                    tier = 1,
-                    ffmpegExtraMarginDrop = 0.008,
-                    turboExtraMarginDrop = 0.028
+                    tier = 4,
+                    ffmpegExtraMarginDrop = 0.018,
+                    turboExtraMarginDrop = 0.042
                 )
 
-            // Tier 0: Healthy / Safe BPP -> full 0.96 baseline (~19.4 MB on 20 MB target)
+            // Tier 3: Moderate pressure (e.g. 60s 1080p30 -> 10 MB @ ~1150k)
+            effectiveBpp < 0.0180 ->
+                TargetSizeStressAssessment(
+                    tier = 3,
+                    ffmpegExtraMarginDrop = 0.013,
+                    turboExtraMarginDrop = 0.032
+                )
+
+            // Tier 2: Mild-moderate pressure (e.g. 45s 1080p30 -> 10 MB, 60s 720p60 -> 10 MB)
+            effectiveBpp < 0.0240 ->
+                TargetSizeStressAssessment(
+                    tier = 2,
+                    ffmpegExtraMarginDrop = 0.008,
+                    turboExtraMarginDrop = 0.022
+                )
+
+            // Tier 1: Mild pressure (e.g. 35s 1080p30 -> 10 MB, 90s 720p30 -> 10 MB)
+            effectiveBpp < 0.0320 ->
+                TargetSizeStressAssessment(
+                    tier = 1,
+                    ffmpegExtraMarginDrop = 0.004,
+                    turboExtraMarginDrop = 0.012
+                )
+
+            // Tier 0: Healthy / Safe BPP -> full baseline without extra drop
             else ->
                 TargetSizeStressAssessment(
                     tier = 0,
@@ -372,12 +520,13 @@ object FfmpegMath {
     }
 
     /**
-     * Context-aware 2-Pass ABR bitrate planner using the 6-tier adaptive stress ladder:
-     * - Normal/safe scenarios (Tier 0): returns the EXACT baseline bitrate (`0.96` → ~19.2 MB payload).
-     * - Mild/moderate pressure (Tiers 1–2): trims only 0.8%–1.8% so safe 20 MB encodes finish right around ~19 MB.
-     * - Heavy–Critical QP starvation (Tiers 3–6): steps up protection up to `-8.5%`, and in extreme
-     *   audio-choked starvation (Tiers 5–6 where video falls below 120 kbps) trims audio share so total
-     *   output stays strictly below target MB.
+     * Context-aware 2-Pass ABR bitrate planner using the 10-tier adaptive stress ladder:
+     * - Normal/safe scenarios (Tier 0): stays at baseline (`0.954` for `<= 10 MB`, `0.960` for `> 10 MB`).
+     * - Mild/moderate pressure (Tiers 1–4): applies fine-grained 0.4%–1.8% steps so tight 10 MB/20 MB
+     *   encodes stay crisp and strictly below target MB.
+     * - Heavy–Critical QP starvation (Tiers 5–10): ramps protection smoothly up to `-9.8%`, and in
+     *   extreme audio-choked starvation (Tiers 8–10 where video falls below 120 kbps) trims audio share
+     *   so total output stays strictly below target MB.
      */
     fun calculateAdaptiveTwoPassPlan(
         targetMb: Double,
@@ -393,9 +542,10 @@ object FfmpegMath {
     ): AdaptiveTwoPassPlan {
         val safeDur = if (durationSec <= 0.0) 1.0 else durationSec
         val baseSafety = when {
-            targetMb <= 1.0 + 1e-6 -> 0.91
+            targetMb <= 1.0 + 1e-6 -> 0.905
             targetMb <= 2.0 + 1e-6 -> 0.935
-            else -> 0.96
+            targetMb <= 10.0 + 1e-6 -> 0.954
+            else -> 0.960
         }
         val baseVkbps = calculateTwoPassVideoBitrateKbps(targetMb, safeDur, audioBitrateKbps)
         val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
@@ -410,7 +560,7 @@ object FfmpegMath {
             outputHeight = outH,
             outputFps = effFps
         )
-        if (stress.tier == 0) {
+        if (stress.tier == 0 && baseSafety >= 0.960 - 1e-6) {
             return AdaptiveTwoPassPlan(
                 videoBitrateKbps = baseVkbps,
                 audioBitrateKbps = audioBitrateKbps,
@@ -418,11 +568,11 @@ object FfmpegMath {
             )
         }
 
-        val adjustedSafety = (baseSafety - stress.ffmpegExtraMarginDrop).coerceAtLeast(0.78)
+        val adjustedSafety = (baseSafety - stress.ffmpegExtraMarginDrop).coerceAtLeast(0.74)
         val totalKb = targetMb * 8000.0 * adjustedSafety
         val totalBudgetKbps = totalKb / safeDur
         val effectiveAudioKbps = if (
-            stress.tier >= 5 &&
+            stress.tier >= 8 &&
             audioBitrateKbps > 32 &&
             (totalBudgetKbps - audioBitrateKbps) < 120.0
         ) {
@@ -432,7 +582,7 @@ object FfmpegMath {
             audioBitrateKbps
         }
         val rawV = floor(totalBudgetKbps - effectiveAudioKbps).toInt()
-        val floorKbps = if (stress.tier >= 3) 48 else 80
+        val floorKbps = if (stress.tier >= 6) 48 else 80
         return AdaptiveTwoPassPlan(
             videoBitrateKbps = rawV.coerceAtLeast(floorKbps),
             audioBitrateKbps = effectiveAudioKbps,
@@ -822,6 +972,27 @@ object FfmpegMath {
         targetMb < 5.0 - 1e-6 -> 64
         targetMb < 10.0 - 1e-6 -> 96
         else -> 128
+    }
+
+    /**
+     * Single source of truth for Target-Size audio bitrate across UI preview, FFmpeg 2-Pass,
+     * and MediaCodec Turbo: honors explicit user input, or falls back to source-capped mode default.
+     */
+    fun resolveEffectiveTargetSizeAudioBitrateKbps(
+        media: MediaInfo?,
+        config: ModeConfigState,
+        targetMb: Double
+    ): Int {
+        if (media?.hasAudio == false) return 0
+        val baseDefault = defaultAudioBitrateForTwoPass(targetMb)
+        val sourceDefault = resolveDefaultAudioBitrate(
+            baseDefaultKbps = baseDefault,
+            sourceKbps = media?.audioBitrateKbps,
+            isLosslessSource = media?.isLosslessAudio == true,
+            maxKbps = 768,
+            sourceCodec = media?.audioCodec
+        )
+        return normalizeAudioBitrate(config.audioBitrateInput, sourceDefault)
     }
 
     /**
@@ -1839,22 +2010,17 @@ object FfmpegMath {
     }
 
     /**
-     * Resolves automatic 10-bit/HDR -> 8-bit SDR color accuracy (at the speed/quality sweet spot)
-     * and full 10-bit VUI/HDR10 metadata preservation:
+     * Resolves fast, zero-slowdown FFmpeg 10-bit/HDR -> 8-bit SDR color compensation and full
+     * 10-bit VUI/HDR10 metadata preservation:
      *
-     * 1. **10-bit HDR (`smpte2084` / `arib-std-b67` / Dolby Vision / HDR10 SEI / BT.2020) -> 8-bit SDR:**
-     *    Runs after any downscale (4x–9x fewer pixels!) with `-filter_threads 0` slice-threading:
-     *    `zscale(linear, npl=100)` -> `gbrpf32le` -> `zscale(p=bt709)` -> `tonemap=mobius:desat=0`
-     *    -> `zscale(p=bt709:t=bt709:m=bt709:r=tv:d=ordered)` -> `yuv420p` + complete BT.709 VUI tags.
-     *    Mobius keeps 1:1 vivid SDR midtone brightness (unlike Hable's darker midtone roll-off),
-     *    `desat=0` preserves rich highlights, `p=bt709` before tonemap keeps gamut accurate, and
-     *    `d=ordered` eliminates 8-bit gradient banding at near-zero ARM64 NEON cost.
-     * 2. **10-bit Wide-Gamut SDR (`bt2020` + explicit SDR transfer) -> 8-bit SDR:**
-     *    Performs linear BT.2020->BT.709 gamut mapping + `d=ordered` without HDR luminance compression.
+     * 1. **10-bit HDR (PQ `smpte2084` / HLG `arib-std-b67` / untagged HDR) -> 8-bit SDR:**
+     *    Uses pure-YUV `format=yuv420p,eq=contrast=...:brightness=...:saturation=...:gamma=...`
+     *    via [HdrSdrColorScience.buildFastFfmpegHdrEqFilter] (~0.5% CPU, zero `zscale`/`lut3d`/
+     *    `tonemap`/`error_diffusion`/RGB round-trip) plus complete BT.709 VUI tags.
+     * 2. **10-bit Wide-Gamut BT.2020 SDR -> 8-bit SDR:**
+     *    Applies lightweight pure-YUV `format=yuv420p,eq=contrast=1.06:saturation=1.22` + BT.709 tags.
      * 3. **10-bit / 12-bit Standard SDR -> 8-bit SDR:**
-     *    Applies fast NEON ordered Bayer dithering (`zscale=d=ordered,format=yuv420p`, <1.5% CPU)
-     *    plus complete BT.709 VUI tags (`primaries` + `trc` + `colorspace` + `range`) so players
-     *    never fall back to washed-out BT.601 matrices or banded bit-truncation.
+     *    Zero extra video filter overhead (`-pix_fmt yuv420p`) + complete BT.709 VUI tags.
      * 4. **10-bit HEVC (`BIT_10`) or 8-bit SDR -> 8-bit:**
      *    Preserves exact valid source VUI colorimetry + x265 HDR10 SEI at zero overhead.
      */
@@ -1862,43 +2028,21 @@ object FfmpegMath {
         media: MediaInfo,
         targetBitDepth: BitDepthOption,
         enableHdrToSdrTonemap: Boolean,
-        hdrLutPath: String? = null
+        @Suppress("UNUSED_PARAMETER") hdrLutPath: String? = null
     ): ColorAndHdrPlan {
         val prim = normalizeColorPrimary(media.colorPrimaries)
         val trc = normalizeColorTransfer(media.colorTransfer)
         val space = normalizeColorSpace(media.colorSpace)
         val rangePair = normalizeColorRange(media.colorRange)
 
-        // 1) HDR -> 8-bit SDR Studio ITU-R BT.2390-9 tone-mapping (203-nit BT.2408 diffuse white,
-        //    hue-preserving gamut compression, Stevens/Hunt perceptual contrast & saturation,
-        //    and Floyd-Steinberg error-diffusion dithering).
-        if (media.needsHdrToSdrTonemap && targetBitDepth == BitDepthOption.BIT_8) {
+        // 1) HDR or Wide-Gamut BT.2020 SDR -> 8-bit SDR via fast pure-YUV contrast & saturation `eq`
+        if ((media.needsHdrToSdrTonemap || media.isWideGamutSdr) && targetBitDepth == BitDepthOption.BIT_8) {
             if (!enableHdrToSdrTonemap) {
                 return ColorAndHdrPlan()
             }
-            val inTrc = trc ?: "smpte2084"
-            val inPrim = prim ?: "bt2020"
-            val inMatrix = space ?: "bt2020nc"
-            val inRange = rangePair?.first ?: "tv"
-            val tonemapVf = if (!hdrLutPath.isNullOrBlank()) {
-                val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(hdrLutPath)
-                "zscale=min=$inMatrix:rin=$inRange:m=gbr:r=pc," +
-                    "format=gbrp16le," +
-                    "lut3d=file='$escapedLut':interp=tetrahedral," +
-                    "zscale=pin=bt709:tin=bt709:min=gbr:rin=pc:p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
-                    "format=yuv420p"
-            } else {
-                val peakNits = HdrSdrColorScience.resolveHdrPeakNits(media)
-                val peakParam = HdrSdrColorScience.formatFfmpegTonemapPeakParam(peakNits)
-                "zscale=tin=$inTrc:min=$inMatrix:pin=$inPrim:rin=$inRange:t=linear:npl=203," +
-                    "format=gbrpf32le," +
-                    "tonemap=tonemap=mobius:param=0.50:desat=0:peak=$peakParam," +
-                    "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
-                    "format=yuv420p," +
-                    "eq=contrast=1.06:saturation=1.12:gamma=0.97"
-            }
+            val eqFilter = HdrSdrColorScience.buildFastFfmpegHdrEqFilter(media)
             return ColorAndHdrPlan(
-                tonemapFilter = tonemapVf,
+                tonemapFilter = eqFilter,
                 ffmpegColorArgs = listOf(
                     "-color_primaries", "bt709",
                     "-color_trc", "bt709",
@@ -1914,43 +2058,12 @@ object FfmpegMath {
             )
         }
 
-        // 2) Wide-gamut BT.2020 SDR (explicit SDR transfer curve) -> 8-bit BT.709 SDR gamut mapping
-        if (media.isWideGamutSdr && targetBitDepth == BitDepthOption.BIT_8) {
-            if (!enableHdrToSdrTonemap) {
-                return ColorAndHdrPlan()
-            }
-            val inTrc = trc ?: "bt709"
-            val inPrim = prim ?: "bt2020"
-            val inMatrix = space ?: "bt2020nc"
-            val inRange = rangePair?.first ?: "tv"
-            val gamutVf =
-                "zscale=tin=$inTrc:min=$inMatrix:pin=$inPrim:rin=$inRange:t=linear," +
-                    "format=gbrpf32le," +
-                    "zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion," +
-                    "format=yuv420p"
-            return ColorAndHdrPlan(
-                tonemapFilter = gamutVf,
-                ffmpegColorArgs = listOf(
-                    "-color_primaries", "bt709",
-                    "-color_trc", "bt709",
-                    "-colorspace", "bt709",
-                    "-color_range", "tv"
-                ),
-                x265ColorParams = listOf(
-                    "colorprim=bt709",
-                    "transfer=bt709",
-                    "colormatrix=bt709",
-                    "range=limited"
-                )
-            )
-        }
-
-        // Do not stamp wide-gamut HDR tags onto an un-tonemapped 8-bit output
+        // Do not stamp wide-gamut HDR tags onto an un-compensated 8-bit output
         if (media.isHdrVideo && targetBitDepth == BitDepthOption.BIT_8) {
             return ColorAndHdrPlan()
         }
 
-        // 3) 10-bit / 12-bit Standard SDR -> 8-bit SDR: error-diffusion dithering + complete BT.709 tags
+        // 2) 10-bit / 12-bit Standard SDR -> 8-bit SDR: zero extra filter overhead + complete BT.709 tags
         if (media.bitDepthIn != "8bit" && targetBitDepth == BitDepthOption.BIT_8) {
             val isHdOrBt709 = (media.width ?: 0) >= 1280 ||
                 (media.height ?: 0) >= 720 ||
@@ -1978,7 +2091,7 @@ object FfmpegMath {
             ffArgs.addAll(listOf("-color_range", outRange.first))
             x265Params.add("range=${outRange.second}")
             return ColorAndHdrPlan(
-                tonemapFilter = if (enableHdrToSdrTonemap) "zscale=d=error_diffusion,format=yuv420p" else null,
+                tonemapFilter = null,
                 ffmpegColorArgs = ffArgs,
                 x265ColorParams = x265Params
             )
@@ -2028,31 +2141,11 @@ object FfmpegMath {
         return parts.takeIf { it.isNotEmpty() }?.joinToString(",")
     }
 
-    /**
-     * Folds numeric resize filters (`scale=-2:720`, `scale=720:-2`, `scale=1280:720,setsar=1`)
-     * directly into the leading `zscale` filter with `f=spline36` when 10-bit/HDR color conversion
-     * is active, preserving full 16-bit/float precision instead of pre-scaling in swscale.
-     */
     private fun combineScaleAndColorFilters(
         scaleVf: String?,
         tonemapFilter: String?,
         vararg trailingFilters: String?
-    ): String? {
-        if (scaleVf.isNullOrBlank() || tonemapFilter.isNullOrBlank() || !tonemapFilter.startsWith("zscale=")) {
-            return joinVideoFilters(scaleVf, tonemapFilter, *trailingFilters)
-        }
-        val scaleCore = scaleVf.substringBefore(',')
-        val scaleExtra = if (scaleVf.contains(',')) scaleVf.substringAfter(',') else null
-        val dims = if (scaleCore.startsWith("scale=")) scaleCore.removePrefix("scale=").split(':') else emptyList()
-        val wPart = dims.getOrNull(0)?.toIntOrNull()
-        val hPart = dims.getOrNull(1)?.toIntOrNull()
-        if (dims.size == 2 && wPart != null && hPart != null) {
-            val zscaleRest = tonemapFilter.removePrefix("zscale=")
-            val merged = "zscale=w=$wPart:h=$hPart:f=spline36:$zscaleRest"
-            return joinVideoFilters(merged, scaleExtra, *trailingFilters)
-        }
-        return joinVideoFilters(scaleVf, tonemapFilter, *trailingFilters)
-    }
+    ): String? = joinVideoFilters(scaleVf, tonemapFilter, *trailingFilters)
 
     /**
      * Non-blocking container/codec compatibility hint for [ProcessingMode.REMUX_FORMAT].
@@ -2322,8 +2415,7 @@ object FfmpegMath {
                     else -> parsePositiveDouble(config.targetMbInput) ?: 10.0
                 }
                 val dur = media.durationSec ?: parsePositiveDouble(config.manualDurationInput) ?: 1.0
-                val defAb = defaultAudioBitrateForTwoPass(targetMb)
-                val reqAbps = if (!media.hasAudio) 0 else normalizeAudioBitrate(config.audioBitrateInput, defAb)
+                val reqAbps = resolveEffectiveTargetSizeAudioBitrateKbps(media, config, targetMb)
                 val plan = calculateAdaptiveTwoPassPlan(
                     targetMb = targetMb,
                     durationSec = dur,

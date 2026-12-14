@@ -34,6 +34,63 @@ object HdrSdrColorScience {
     const val DEFAULT_HDR_PEAK_NITS = 1000.0
     const val STUDIO_LUT_GRID_SIZE = 65
 
+    // Tunable fast pure-YUV FFmpeg `eq` color-compensation presets for 10-bit HDR / Wide-Gamut -> 8-bit SDR.
+    // Runs directly on planar `yuv420p` via 256-entry 1D LUTs (~0.5% CPU, zero zscale/lut3d/RGB round-trip)
+    // and can be fine-tuned directly from real-device comparison screenshots.
+    const val FFMPEG_PQ_CONTRAST = 1.72
+    const val FFMPEG_PQ_BRIGHTNESS = 0.14
+    const val FFMPEG_PQ_SATURATION = 1.45
+    const val FFMPEG_PQ_GAMMA = 0.80
+
+    const val FFMPEG_HLG_CONTRAST = 1.18
+    const val FFMPEG_HLG_BRIGHTNESS = 0.02
+    const val FFMPEG_HLG_SATURATION = 1.28
+    const val FFMPEG_HLG_GAMMA = 0.95
+
+    const val FFMPEG_WIDE_GAMUT_CONTRAST = 1.06
+    const val FFMPEG_WIDE_GAMUT_SATURATION = 1.22
+
+    /**
+     * Builds an ultra-fast, pure-YUV FFmpeg `eq` filter string for 10-bit HDR (PQ / HLG) or
+     * Wide-Gamut BT.2020 SDR -> 8-bit SDR conversion (zero `zscale`, zero `lut3d`, zero `tonemap`,
+     * zero `error_diffusion`, zero RGB conversion overhead).
+     */
+    fun buildFastFfmpegHdrEqFilter(media: MediaInfo): String? {
+        if (media.needsHdrToSdrTonemap) {
+            val isHlg = media.colorTransfer?.lowercase(Locale.US)?.let {
+                it.contains("arib-std-b67") || it.contains("hlg")
+            } == true
+            return if (isHlg) {
+                String.format(
+                    Locale.US,
+                    "format=yuv420p,eq=contrast=%.2f:brightness=%.2f:saturation=%.2f:gamma=%.2f",
+                    FFMPEG_HLG_CONTRAST,
+                    FFMPEG_HLG_BRIGHTNESS,
+                    FFMPEG_HLG_SATURATION,
+                    FFMPEG_HLG_GAMMA
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "format=yuv420p,eq=contrast=%.2f:brightness=%.2f:saturation=%.2f:gamma=%.2f",
+                    FFMPEG_PQ_CONTRAST,
+                    FFMPEG_PQ_BRIGHTNESS,
+                    FFMPEG_PQ_SATURATION,
+                    FFMPEG_PQ_GAMMA
+                )
+            }
+        }
+        if (media.isWideGamutSdr) {
+            return String.format(
+                Locale.US,
+                "format=yuv420p,eq=contrast=%.2f:saturation=%.2f",
+                FFMPEG_WIDE_GAMUT_CONTRAST,
+                FFMPEG_WIDE_GAMUT_SATURATION
+            )
+        }
+        return null
+    }
+
     // ITU-R BT.2020 -> BT.709 linear RGB matrix (D65 white point)
     private const val M00 = 1.6604910
     private const val M01 = -0.5876411

@@ -459,7 +459,7 @@ class FfmpegMathTest {
         assertEquals(normalBase60, normalPlan60.videoBitrateKbps)
         assertEquals(128, normalPlan60.audioBitrateKbps)
 
-        val safe120Base = FfmpegMath.calculateTwoPassVideoBitrateKbps(20.0, 120.0, 128)
+        // Tier 2: 120s 1080p30 -> 20 MB (BPP=0.0185) gets gentle -0.8% (~19.04 MB payload)
         val safe120Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 20.0,
             durationSec = 120.0,
@@ -471,13 +471,11 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 30.0
         )
-        assertEquals(0, safe120Plan.stress.tier)
-        assertEquals(safe120Base, safe120Plan.videoBitrateKbps)
+        assertEquals(2, safe120Plan.stress.tier)
         val safe120PayloadMb = ((safe120Plan.videoBitrateKbps + safe120Plan.audioBitrateKbps) * 120.0) / 8000.0
-        assertTrue("Safe 20 MB encode should target ~19.2 MB payload (got $safe120PayloadMb)", safe120PayloadMb in 19.0..19.3)
+        assertTrue("Tier 2 20 MB encode should target ~19.0 MB payload (got $safe120PayloadMb)", safe120PayloadMb in 18.90..19.15)
 
-        // User followed warning (90s 720p30 -> 10 MB): stays Tier 0, 100% untouched
-        val heededBase = FfmpegMath.calculateTwoPassVideoBitrateKbps(10.0, 90.0, 128)
+        // Tier 1: Mild pressure (90s 720p30 -> 10 MB, BPP=0.0262) gets gentler margin than 1080p30 (Tier 4)
         val heededPlan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 10.0,
             durationSec = 90.0,
@@ -489,11 +487,25 @@ class FfmpegMathTest {
             fpsOption = FpsOption.FPS_30,
             sourceFps = 30.0
         )
-        assertEquals(0, heededPlan.stress.tier)
-        assertEquals(heededBase, heededPlan.videoBitrateKbps)
+        assertEquals(1, heededPlan.stress.tier)
+        assertEquals(128, heededPlan.audioBitrateKbps)
 
-        // Tier 1: Mild pressure (90s 1080p30 -> 10 MB, 180s 1080p30 -> 20 MB) trims only 0.8% (~19.04 MB payload on 20 MB)
-        val tier1Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        // Tier 3: Moderate pressure (62s 1080p30 -> 10 MB @ 1110k, BPP=0.0178)
+        val tier3Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+            targetMb = 10.0,
+            durationSec = 62.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            width = 1920,
+            height = 1080,
+            resolution = ResolutionOption.ORIGINAL,
+            fpsOption = FpsOption.ORIGINAL,
+            sourceFps = 30.0
+        )
+        assertEquals(3, tier3Plan.stress.tier)
+
+        // Tier 4: Moderate-high pressure (90s 1080p30 -> 10 MB, BPP=0.0117) -> tighter than 720p30
+        val tier4Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 10.0,
             durationSec = 90.0,
             audioBitrateKbps = 128,
@@ -504,27 +516,12 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 30.0
         )
-        assertEquals(1, tier1Plan.stress.tier)
-        assertTrue(tier1Plan.videoBitrateKbps < heededBase)
-        assertEquals(128, tier1Plan.audioBitrateKbps)
+        assertEquals(4, tier4Plan.stress.tier)
+        assertTrue(tier4Plan.videoBitrateKbps < heededPlan.videoBitrateKbps)
+        assertEquals(128, tier4Plan.audioBitrateKbps)
 
-        val tier1On20Mb = FfmpegMath.calculateAdaptiveTwoPassPlan(
-            targetMb = 20.0,
-            durationSec = 180.0,
-            audioBitrateKbps = 128,
-            codec = VideoCodecOption.H264,
-            width = 1920,
-            height = 1080,
-            resolution = ResolutionOption.ORIGINAL,
-            fpsOption = FpsOption.ORIGINAL,
-            sourceFps = 30.0
-        )
-        assertEquals(1, tier1On20Mb.stress.tier)
-        val tier1PayloadMb = ((tier1On20Mb.videoBitrateKbps + tier1On20Mb.audioBitrateKbps) * 180.0) / 8000.0
-        assertTrue("Tier 1 20 MB encode should stay right near ~19 MB (got $tier1PayloadMb)", tier1PayloadMb in 18.95..19.15)
-
-        // Tier 2: Moderate pressure (120s 1080p60 -> 20 MB @ 1152k, BPP=0.0093) -> gentle -1.8% (~18.84 MB payload)
-        val tier2Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        // Tier 5: High pressure (120s 1080p60 -> 20 MB @ 1152k, BPP=0.0093)
+        val tier5Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 20.0,
             durationSec = 120.0,
             audioBitrateKbps = 128,
@@ -535,11 +532,11 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 60.0
         )
-        assertEquals(2, tier2Plan.stress.tier)
-        val tier2PayloadMb = ((tier2Plan.videoBitrateKbps + tier2Plan.audioBitrateKbps) * 120.0) / 8000.0
-        assertTrue("Tier 2 20 MB encode should stay near ~18.84 MB payload (got $tier2PayloadMb)", tier2PayloadMb in 18.75..18.95)
+        assertEquals(5, tier5Plan.stress.tier)
+        val tier5PayloadMb = ((tier5Plan.videoBitrateKbps + tier5Plan.audioBitrateKbps) * 120.0) / 8000.0
+        assertTrue("Tier 5 20 MB encode should stay strictly below 19 MB (got $tier5PayloadMb)", tier5PayloadMb in 18.55..18.85)
 
-        // Tier 3: Heavy pressure (120s 1080p30 -> 10 MB @ 512k, BPP=0.0082) -> -2.8%, NO VBV clamp
+        // Tier 6: Heavy pressure (120s 1080p30 -> 10 MB @ 512k, BPP=0.0082) -> NO VBV clamp on 2-pass!
         val media1080 = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "long.mp4",
@@ -555,7 +552,7 @@ class FfmpegMathTest {
             audioBitrateKbps = 128,
             fps = 30.0
         )
-        val tier3Cfg = ModeConfigState(
+        val tier6Cfg = ModeConfigState(
             mode = ProcessingMode.CUSTOM_SIZE,
             targetMbInput = "10",
             codec = VideoCodecOption.H264,
@@ -563,7 +560,7 @@ class FfmpegMathTest {
             fps = FpsOption.ORIGINAL,
             audioBitrateInput = "128"
         )
-        val tier3Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        val tier6Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 10.0,
             durationSec = 120.0,
             audioBitrateKbps = 128,
@@ -574,33 +571,33 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 30.0
         )
-        assertEquals(3, tier3Plan.stress.tier)
-        val tier3Steps = FfmpegMath.buildFfmpegSteps(
+        assertEquals(6, tier6Plan.stress.tier)
+        val tier6Steps = FfmpegMath.buildFfmpegSteps(
             media = media1080,
-            config = tier3Cfg,
+            config = tier6Cfg,
             inputTokenProvider = { "in.mp4" },
             outputPath = "/tmp/out.mp4",
             passLogPrefix = "/tmp/p"
         )
-        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -maxrate", tier3Steps[0].args.contains("-maxrate"))
-        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -bufsize", tier3Steps[0].args.contains("-bufsize"))
-        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -maxrate", tier3Steps[1].args.contains("-maxrate"))
-        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -bufsize", tier3Steps[1].args.contains("-bufsize"))
+        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -maxrate", tier6Steps[0].args.contains("-maxrate"))
+        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -bufsize", tier6Steps[0].args.contains("-bufsize"))
+        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -maxrate", tier6Steps[1].args.contains("-maxrate"))
+        assertFalse("2-Pass H.264 must never clamp inter-scene bursts with -bufsize", tier6Steps[1].args.contains("-bufsize"))
 
-        val tier3HevcSteps = FfmpegMath.buildFfmpegSteps(
+        val tier6HevcSteps = FfmpegMath.buildFfmpegSteps(
             media = media1080,
-            config = tier3Cfg.copy(codec = VideoCodecOption.H265),
+            config = tier6Cfg.copy(codec = VideoCodecOption.H265),
             inputTokenProvider = { "in.mp4" },
             outputPath = "/tmp/out.mp4",
             passLogPrefix = "/tmp/p"
         )
         assertFalse(
             "2-Pass H.265 must never emit vbv-maxrate/vbv-bufsize",
-            tier3HevcSteps.any { step -> step.args.any { it.contains("vbv-maxrate") || it.contains("vbv-bufsize") } }
+            tier6HevcSteps.any { step -> step.args.any { it.contains("vbv-maxrate") || it.contains("vbv-bufsize") } }
         )
 
-        // Tier 4: Severe QP saturation (180s 1080p60 -> 20 MB @ 725k, BPP=0.0058)
-        val tier4Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        // Tier 7: Severe QP saturation (180s 1080p60 -> 20 MB @ 725k, BPP=0.0058)
+        val tier7Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 20.0,
             durationSec = 180.0,
             audioBitrateKbps = 128,
@@ -611,10 +608,10 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 60.0
         )
-        assertEquals(4, tier4Plan.stress.tier)
+        assertEquals(7, tier7Plan.stress.tier)
 
-        // Tier 5: Extreme starvation (240s 1080p60 -> 20 MB @ 512k, BPP=0.0041)
-        val tier5Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        // Tier 8: Extreme starvation (240s 1080p60 -> 20 MB @ 512k, BPP=0.0041)
+        val tier8Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 20.0,
             durationSec = 240.0,
             audioBitrateKbps = 128,
@@ -625,10 +622,24 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 60.0
         )
-        assertEquals(5, tier5Plan.stress.tier)
+        assertEquals(8, tier8Plan.stress.tier)
 
-        // Tier 6: Critical QP-51 floor (210s 4K60 -> 20 MB, BPP=0.0012) & audio-choked (300s 1080p -> 5 MB)
-        val tier64k60Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        // Tier 9: Near-critical starvation (300s 1080p60 -> 20 MB @ 384k, BPP=0.0031)
+        val tier9Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
+            targetMb = 20.0,
+            durationSec = 300.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            width = 1920,
+            height = 1080,
+            resolution = ResolutionOption.ORIGINAL,
+            fpsOption = FpsOption.ORIGINAL,
+            sourceFps = 60.0
+        )
+        assertEquals(9, tier9Plan.stress.tier)
+
+        // Tier 10: Critical QP-51 floor (210s 4K60 -> 20 MB, BPP=0.0012) & audio-choked (300s 1080p -> 5 MB)
+        val tier104k60Plan = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 20.0,
             durationSec = 210.0,
             audioBitrateKbps = 128,
@@ -639,10 +650,11 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 60.0
         )
-        assertEquals(6, tier64k60Plan.stress.tier)
-        assertEquals(0.085, tier64k60Plan.stress.ffmpegExtraMarginDrop, 1e-6)
+        assertEquals(10, tier104k60Plan.stress.tier)
+        assertEquals(0.098, tier104k60Plan.stress.ffmpegExtraMarginDrop, 1e-6)
+        assertEquals(0.135, tier104k60Plan.stress.turboExtraMarginDrop, 1e-6)
 
-        val tier6AudioChoked = FfmpegMath.calculateAdaptiveTwoPassPlan(
+        val tier10AudioChoked = FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = 5.0,
             durationSec = 300.0,
             audioBitrateKbps = 128,
@@ -653,10 +665,103 @@ class FfmpegMathTest {
             fpsOption = FpsOption.ORIGINAL,
             sourceFps = 30.0
         )
-        assertEquals(6, tier6AudioChoked.stress.tier)
-        assertTrue("Expected critical starvation to trim 128k audio share (got ${tier6AudioChoked.audioBitrateKbps}k)", tier6AudioChoked.audioBitrateKbps < 128)
-        val totalEstimatedMb = ((tier6AudioChoked.videoBitrateKbps + tier6AudioChoked.audioBitrateKbps) * 300.0) / 8000.0
+        assertEquals(10, tier10AudioChoked.stress.tier)
+        assertTrue("Expected critical starvation to trim 128k audio share (got ${tier10AudioChoked.audioBitrateKbps}k)", tier10AudioChoked.audioBitrateKbps < 128)
+        val totalEstimatedMb = ((tier10AudioChoked.videoBitrateKbps + tier10AudioChoked.audioBitrateKbps) * 300.0) / 8000.0
         assertTrue("Expected total estimated MB ($totalEstimatedMb) strictly below 5.0 MB", totalEstimatedMb < 5.0)
+
+        // Verify strict monotonicity across all 10 tiers (0..10)
+        val tierPlans = listOf(normalPlan60, heededPlan, safe120Plan, tier3Plan, tier4Plan, tier5Plan, tier6Plan, tier7Plan, tier8Plan, tier9Plan, tier104k60Plan)
+        assertEquals((0..10).toList(), tierPlans.map { it.stress.tier })
+        for (i in 1 until tierPlans.size) {
+            assertTrue(
+                "FFmpeg margin drop must strictly increase from tier ${i - 1} to $i",
+                tierPlans[i].stress.ffmpegExtraMarginDrop > tierPlans[i - 1].stress.ffmpegExtraMarginDrop
+            )
+            assertTrue(
+                "Turbo margin drop must strictly increase from tier ${i - 1} to $i",
+                tierPlans[i].stress.turboExtraMarginDrop > tierPlans[i - 1].stress.turboExtraMarginDrop
+            )
+        }
+    }
+
+    @Test
+    fun bppAwareTargetSizeRecommendationRespondsToCodecAudioFpsAndResolutionChanges() {
+        val media1080p60 = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "clip60.mp4",
+            baseName = "clip60",
+            extension = "mp4",
+            sizeBytes = 90_000_000L,
+            durationSec = 60.0,
+            videoCodec = "h264",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            fps = 60.0
+        )
+
+        // 1) 60s 1080p60 -> 10 MB H.264 @ 128k audio (1152k): auto-drops FPS to 30fps, keeps sharp 1080p30
+        val (fps60s, res60s) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 60.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.FPS_30, fps60s)
+        assertEquals(ResolutionOption.ORIGINAL, res60s)
+
+        // 2) Raising audio bitrate to 320k cuts video budget to 960k -> automatically steps untouched resolution to 720p30!
+        val (fpsHighAudio, resHighAudio) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 60.0,
+            audioBitrateKbps = 320,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = fps60s,
+            currentResolution = res60s
+        )
+        assertEquals(FpsOption.FPS_30, fpsHighAudio)
+        assertEquals(ResolutionOption.P720, resHighAudio)
+
+        // 3) Switching codec to H.265 (+35% efficiency) restores crisp 1080p30 at the same 320k audio!
+        val (fpsH265, resH265) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 60.0,
+            audioBitrateKbps = 320,
+            codec = VideoCodecOption.H265,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = fpsHighAudio,
+            currentResolution = resHighAudio
+        )
+        assertEquals(FpsOption.FPS_30, fpsH265)
+        assertEquals(ResolutionOption.ORIGINAL, resH265)
+
+        // 4) Locking FPS to Original (60fps) on 60s 1080p60 -> 10 MB H.264 adapts untouched resolution to 720p60
+        val (fpsLocked60, resAdapted60) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 60.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = true,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fpsLocked60)
+        assertEquals(ResolutionOption.P720, resAdapted60)
     }
 
     @Test
@@ -1606,7 +1711,7 @@ class FfmpegMathTest {
         assertTrue(aacArgs.contains("-af") && aacArgs.contains("aresample=async=1:first_pts=0"))
         assertTrue(aacArgs.contains("-avoid_negative_ts") && aacArgs.contains("make_zero"))
 
-        // 4) Explicit HDR10 -> 8-bit SDR with tonemap enabled: folded spline36 zscale + npl=203 + calibrated Mobius + error_diffusion -> BT.709!
+        // 4) Explicit HDR10 -> 8-bit SDR uses fast pure-YUV eq contrast/saturation + BT.709 VUI (zero slow zscale/lut3d/tonemap!)
         val trimHdrTo8Bit = trimAacNoSubs.copy(bitDepth = BitDepthOption.BIT_8)
         val hdrToSdrArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
@@ -1619,17 +1724,16 @@ class FfmpegMathTest {
         val vfIdx = hdrToSdrArgs.indexOf("-vf")
         assertTrue(vfIdx >= 0)
         val vfStr = hdrToSdrArgs[vfIdx + 1]
-        assertTrue("Resize must fold directly into zscale spline36 for 16-bit/float precision: $vfStr", vfStr.startsWith("zscale=w=1280:h=-2:f=spline36:"))
-        assertTrue("Expected BT.2408 npl=203 reference white in '$vfStr'", vfStr.contains(":t=linear:npl=203,format=gbrpf32le,"))
-        assertTrue("Expected calibrated Mobius tonemap before BT.709 gamut map in '$vfStr'", vfStr.contains("tonemap=tonemap=mobius:param=0.50:desat=0:peak="))
-        assertTrue("Expected error_diffusion dithering + perceptual eq in '$vfStr'", vfStr.endsWith("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p,eq=contrast=1.06:saturation=1.12:gamma=0.97"))
+        assertTrue("Expected scale + fast pure-YUV eq filter in '$vfStr'", vfStr.startsWith("scale=1280:-2,format=yuv420p,eq="))
+        assertTrue("Expected PQ contrast/saturation boost in '$vfStr'", vfStr.contains("contrast=1.72") && vfStr.contains("saturation=1.45"))
+        assertFalse("FFmpeg HDR->SDR must never emit slow zscale/lut3d/tonemap/error_diffusion: '$vfStr'", vfStr.contains("zscale") || vfStr.contains("lut3d") || vfStr.contains("tonemap=") || vfStr.contains("error_diffusion"))
         assertTrue(hdrToSdrArgs.contains("-color_primaries") && hdrToSdrArgs.contains("bt709"))
         assertTrue(hdrToSdrArgs.contains("-color_trc") && hdrToSdrArgs.contains("bt709"))
         assertTrue(hdrToSdrArgs.contains("-colorspace") && hdrToSdrArgs.contains("bt709"))
         assertTrue(hdrToSdrArgs.contains("-color_range") && hdrToSdrArgs.contains("tv"))
         assertTrue(hdrToSdrArgs.contains("-profile:v") && hdrToSdrArgs.contains("main"))
 
-        // 4b) Studio 3D LUT path when hdrLutPath is supplied: folds resize into zscale, runs lut3d tetrahedral, overrides stale HDR metadata to BT.709
+        // 4b) Even if a legacy hdrLutPath is passed, FFmpeg stays on the fast pure-YUV eq path with zero lut3d/zscale
         val hdrLutArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
             config = trimHdrTo8Bit,
@@ -1640,9 +1744,7 @@ class FfmpegMathTest {
             hdrLutPath = "/data/cache/hdr_to_sdr_bt2390.cube"
         ).single().args
         val lutVf = hdrLutArgs[hdrLutArgs.indexOf("-vf") + 1]
-        assertTrue("LUT pipeline must fold resize into zscale spline36: $lutVf", lutVf.startsWith("zscale=w=1280:h=-2:f=spline36:min=bt2020nc:rin=tv:m=gbr:r=pc,format=gbrp16le,"))
-        assertTrue("LUT pipeline must invoke tetrahedral lut3d: $lutVf", lutVf.contains("lut3d=file='/data/cache/hdr_to_sdr_bt2390.cube':interp=tetrahedral,"))
-        assertTrue("LUT pipeline must override output frame metadata to bt709 with error_diffusion: $lutVf", lutVf.endsWith("zscale=pin=bt709:tin=bt709:min=gbr:rin=pc:p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p"))
+        assertEquals(vfStr, lutVf)
 
         // 4c) AUDIO_ONLY_AAC includes aresample=async=1:first_pts=0 for clean zero-offset AAC timestamps
         val audioOnlyArgs = FfmpegMath.buildFfmpegSteps(
@@ -1685,7 +1787,7 @@ class FfmpegMathTest {
             audioBitrateInput = "128"
         )
 
-        // 1) 10-bit HDR MKV missing color_transfer (only bt2020 + Mastering Display SEI) -> automatically triggers calibrated Mobius HDR->SDR!
+        // 1) 10-bit HDR MKV missing color_transfer (only bt2020 + Mastering Display SEI) -> fast pure-YUV PQ eq + BT.709 VUI!
         val hdrMissingTrc = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "movie_4k_10bit.mkv",
@@ -1716,15 +1818,14 @@ class FfmpegMathTest {
         assertEquals(2, hdrSteps.size)
         for (step in hdrSteps) {
             val vf = step.args[step.args.indexOf("-vf") + 1]
-            assertTrue("Expected inferred smpte2084 input transfer in '$vf'", vf.contains("tin=smpte2084"))
-            assertTrue("Expected BT.2408 npl=203 + calibrated Mobius curve in '$vf'", vf.contains("t=linear:npl=203,format=gbrpf32le,tonemap=tonemap=mobius:param=0.50:desat=0:peak=4.93"))
-            assertTrue("Expected error_diffusion dithering in '$vf'", vf.contains("d=error_diffusion"))
+            assertTrue("Expected fast pure-YUV PQ eq in '$vf'", vf.startsWith("format=yuv420p,eq=contrast=1.72"))
+            assertFalse("Must never run slow zscale/lut3d/tonemap/error_diffusion in '$vf'", vf.contains("zscale") || vf.contains("lut3d") || vf.contains("tonemap=") || vf.contains("error_diffusion"))
             assertTrue(step.args.contains("-filter_threads") && step.args.contains("0"))
             assertTrue(step.args.contains("-color_primaries") && step.args.contains("-color_trc"))
             assertTrue(step.args.contains("-colorspace") && step.args.contains("-color_range"))
         }
 
-        // 2) 10-bit Wide-Gamut SDR (bt2020 + explicit bt709 transfer) -> gamut-only mapping, NO HDR tonemap compression!
+        // 2) 10-bit Wide-Gamut SDR (bt2020 + explicit bt709 transfer) -> gentle contrast/saturation boost, NO zscale/tonemap!
         val wideGamutSdr = hdrMissingTrc.copy(
             colorTransfer = "bt709",
             hdrMasterDisplay = null,
@@ -1740,10 +1841,9 @@ class FfmpegMathTest {
             passLogPrefix = "/tmp/p",
             enableHdrToSdrTonemap = true
         )[1].args.let { it[it.indexOf("-vf") + 1] }
-        assertTrue(wideVf.contains("zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p"))
-        assertFalse("Wide-gamut SDR must not run HDR tonemap compression", wideVf.contains("tonemap="))
+        assertEquals("format=yuv420p,eq=contrast=1.06:saturation=1.22", wideVf)
 
-        // 3) 10-bit Standard SDR (partial tags: only colorspace=bt709) -> zscale=d=error_diffusion + complete BT.709 VUI!
+        // 3) 10-bit Standard SDR (partial tags: only colorspace=bt709) -> zero filter overhead + complete BT.709 VUI!
         val tenBitSdr = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "125829.mkv",
@@ -1769,8 +1869,7 @@ class FfmpegMathTest {
             passLogPrefix = "/tmp/p",
             enableHdrToSdrTonemap = true
         )[1].args
-        val sdrVf = sdrPass2[sdrPass2.indexOf("-vf") + 1]
-        assertEquals("zscale=d=error_diffusion,format=yuv420p", sdrVf)
+        assertFalse("10-bit standard SDR without resize must not emit an unnecessary -vf chain", sdrPass2.contains("-vf"))
         assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_primaries") + 1])
         assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_trc") + 1])
         assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-colorspace") + 1])

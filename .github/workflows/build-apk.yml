@@ -3,8 +3,8 @@ name: Android APK Build & Release
 # Sadece aşağıdaki 3 satırı istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.12"
-  SURUM_BASLIGI: "Editerya v2.4.12"
+  SURUM_ETIKETI: "v2.4.13"
+  SURUM_BASLIGI: "Editerya v2.4.13"
 
 on:
   push:

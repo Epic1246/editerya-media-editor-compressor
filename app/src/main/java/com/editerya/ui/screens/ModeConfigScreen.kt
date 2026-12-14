@@ -352,13 +352,7 @@ fun ModeConfigScreen(
                             else -> FfmpegMath.parsePositiveDouble(config.targetMbInput) ?: 10.0
                         }
                         val dur = media.durationSec ?: FfmpegMath.parsePositiveDouble(config.manualDurationInput)
-                        val defAb = FfmpegMath.resolveDefaultAudioBitrate(
-                            baseDefaultKbps = FfmpegMath.defaultAudioBitrateForTwoPass(targetMb),
-                            sourceKbps = media.audioBitrateKbps,
-                            isLosslessSource = media.isLosslessAudio,
-                            sourceCodec = media.audioCodec
-                        )
-                        val abps = if (!media.hasAudio) 0 else FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+                        val abps = FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, targetMb)
                         val baseVkbps = if (dur != null && dur > 0.0) {
                             FfmpegMath.calculateTwoPassVideoBitrateKbps(targetMb, dur, abps)
                         } else null
@@ -377,7 +371,17 @@ fun ModeConfigScreen(
                             ).first
                         } else null
                         val shouldRecommend = baseVkbps != null && dur != null &&
-                            FfmpegMath.shouldRecommend30Fps720p(baseVkbps, config.codec, dur)
+                            FfmpegMath.shouldRecommend30Fps720p(
+                                videoBitrateKbps = baseVkbps,
+                                codec = config.codec,
+                                durationSec = dur,
+                                width = media.width,
+                                height = media.height,
+                                resolution = config.resolution,
+                                fpsOption = config.fps,
+                                sourceFps = media.fps,
+                                sampleAspectRatio = media.sampleAspectRatio
+                            )
 
                         FpsAndResolutionSection(
                             media = media,
@@ -846,13 +850,7 @@ private fun TwoPassTargetSummaryCard(
         else -> FfmpegMath.parsePositiveDouble(config.targetMbInput) ?: 10.0
     }
     val dur = media.durationSec ?: FfmpegMath.parsePositiveDouble(config.manualDurationInput)
-    val defAb = FfmpegMath.resolveDefaultAudioBitrate(
-        baseDefaultKbps = FfmpegMath.defaultAudioBitrateForTwoPass(targetMb),
-        sourceKbps = media.audioBitrateKbps,
-        isLosslessSource = media.isLosslessAudio,
-        sourceCodec = media.audioCodec
-    )
-    val reqAbps = if (!media.hasAudio) 0 else FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+    val reqAbps = FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, targetMb)
     val adaptivePlan = if (dur != null && dur > 0.0) {
         FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = targetMb,

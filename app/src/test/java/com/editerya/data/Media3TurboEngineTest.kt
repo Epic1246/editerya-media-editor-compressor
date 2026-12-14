@@ -95,7 +95,7 @@ class Media3TurboEngineTest {
             aacCaps = defaultAudioCaps()
         )
         assertTrue(plan.isTargetSizeMode)
-        assertTrue(plan.useCbr)
+        assertFalse("Target-size MediaCodec must prefer VBR over blocky CBR", plan.useCbr)
         assertTrue(plan.forceAudioReencode)
         assertEquals(128_000, plan.audioBitrateBps)
         val projectedBytes = ((plan.videoBitrateBps + plan.audioBitrateBps).toDouble() / 8.0) * 60.0
@@ -307,7 +307,7 @@ class Media3TurboEngineTest {
         )
         assertEquals(0, normalPlan.stressTier)
 
-        // 90s -> 10 MB: 720p30 (heeded warning) stays Tier 0; 1080p30 (ignored warning) gets Tier 1 tighter bitrate
+        // 90s -> 10 MB: 720p30 (Tier 1) gets higher video bitrate than 1080p30 (Tier 4)
         val probe90s = baseProbe.copy(durationSec = 90.0)
         val plan720 = Media3TurboEngine.computeTurboBitratePlan(
             media = sampleMedia(durationSec = 90.0, fps = 30.0),
@@ -335,15 +335,15 @@ class Media3TurboEngineTest {
             hwCaps = defaultVideoCaps(supportsCbr = true),
             aacCaps = defaultAudioCaps()
         )
-        assertEquals(0, plan720.stressTier)
-        assertEquals(1, plan1080Ignored.stressTier)
+        assertEquals(1, plan720.stressTier)
+        assertEquals(4, plan1080Ignored.stressTier)
         assertTrue(
             "Ignored-warning 1080p bitrate (${plan1080Ignored.videoBitrateBps}) must be tighter than 720p (${plan720.videoBitrateBps})",
             plan1080Ignored.videoBitrateBps < plan720.videoBitrateBps
         )
 
-        // 120s 1080p30 -> 10 MB hits Tier 3 (heavy pressure)
-        val planTier3 = Media3TurboEngine.computeTurboBitratePlan(
+        // 120s 1080p30 -> 10 MB hits Tier 6 (heavy pressure)
+        val planTier6 = Media3TurboEngine.computeTurboBitratePlan(
             media = sampleMedia(durationSec = 120.0, fps = 30.0),
             config = ModeConfigState(
                 mode = ProcessingMode.CUSTOM_SIZE,
@@ -356,10 +356,10 @@ class Media3TurboEngineTest {
             hwCaps = defaultVideoCaps(supportsCbr = true),
             aacCaps = defaultAudioCaps()
         )
-        assertEquals(3, planTier3.stressTier)
+        assertEquals(6, planTier6.stressTier)
 
-        // Extreme audio-choked 300s 1080p30 -> 5 MB hits Tier 6, trims audio share, forces audio re-encode, stays < 5 MB
-        val planTier6 = Media3TurboEngine.computeTurboBitratePlan(
+        // Extreme audio-choked 300s 1080p30 -> 5 MB hits Tier 10, trims audio share, forces audio re-encode, stays < 5 MB
+        val planTier10 = Media3TurboEngine.computeTurboBitratePlan(
             media = sampleMedia(durationSec = 300.0, fps = 30.0),
             config = ModeConfigState(
                 mode = ProcessingMode.CUSTOM_SIZE,
@@ -372,11 +372,11 @@ class Media3TurboEngineTest {
             hwCaps = defaultVideoCaps(supportsCbr = true).copy(minBitrateBps = 64_000),
             aacCaps = defaultAudioCaps()
         )
-        assertEquals(6, planTier6.stressTier)
-        assertTrue("Expected Tier 6 audio cap below 128k (got ${planTier6.audioBitrateBps})", planTier6.audioBitrateBps < 128_000)
-        assertTrue("Expected forceAudioReencode when Tier 6 caps AAC below source", planTier6.forceAudioReencode)
-        val projectedBytes = ((planTier6.videoBitrateBps + planTier6.audioBitrateBps).toDouble() / 8.0) * 300.0
-        assertTrue("Expected Tier 6 projected bytes ($projectedBytes) strictly below 5,000,000", projectedBytes < 5_000_000.0)
+        assertEquals(10, planTier10.stressTier)
+        assertTrue("Expected Tier 10 audio cap below 128k (got ${planTier10.audioBitrateBps})", planTier10.audioBitrateBps < 128_000)
+        assertTrue("Expected forceAudioReencode when Tier 10 caps AAC below source", planTier10.forceAudioReencode)
+        val projectedBytes = ((planTier10.videoBitrateBps + planTier10.audioBitrateBps).toDouble() / 8.0) * 300.0
+        assertTrue("Expected Tier 10 projected bytes ($projectedBytes) strictly below 5,000,000", projectedBytes < 5_000_000.0)
 
         // Tall portrait 9:20 (1080x2400 -> 1080p / 720p) caps long edge symmetrically to maxLong
         val tallPortraitMedia = sampleMedia().copy(width = 1080, height = 2400)
@@ -603,17 +603,106 @@ class Media3TurboEngineTest {
             hwCaps = defaultVideoCaps(supportsCbr = true),
             aacCaps = defaultAudioCaps()
         )
+        assertFalse("Target-size plan must use hardware VBR for clean detail", plan60s.useCbr)
         assertTrue(
-            "Expected healthy CBR bitrate >= 2.35 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
-            plan60s.videoBitrateBps >= 2_350_000
+            "Expected healthy VBR bitrate >= 2.15 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
+            plan60s.videoBitrateBps >= 2_150_000
         )
         val projected60s = ((plan60s.videoBitrateBps + plan60s.audioBitrateBps).toDouble() / 8.0) * 60.0
         assertTrue("Expected projected bytes ($projected60s) strictly below 20,000,000", projected60s < 20_000_000.0)
 
-        val vbrFallback = Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s)
+        // Changing audio bitrate (128k -> 320k) on a 320k source must automatically lower MediaCodec video bitrate
+        val probe60sHighSrcAudio = probe60s.copy(sourceAudioBitrateBps = 320_000)
+        val plan60sLowAudio = Media3TurboEngine.computeTurboBitratePlan(
+            media = sampleMedia(durationSec = 60.0, fps = 30.0),
+            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "128"),
+            probe = probe60sHighSrcAudio,
+            hwCaps = defaultVideoCaps(supportsCbr = true),
+            aacCaps = defaultAudioCaps()
+        )
+        val plan60sHighAudio = Media3TurboEngine.computeTurboBitratePlan(
+            media = sampleMedia(durationSec = 60.0, fps = 30.0),
+            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "320"),
+            probe = probe60sHighSrcAudio,
+            hwCaps = defaultVideoCaps(supportsCbr = true),
+            aacCaps = defaultAudioCaps()
+        )
+        assertEquals(128_000, plan60sLowAudio.audioBitrateBps)
+        assertEquals(320_000, plan60sHighAudio.audioBitrateBps)
         assertTrue(
-            "Expected gentle VBR fallback (~95% of CBR, got $vbrFallback vs ${plan60s.videoBitrateBps})",
-            vbrFallback in ((plan60s.videoBitrateBps * 0.94).toInt())..((plan60s.videoBitrateBps * 0.96).toInt())
+            "Higher audio bitrate must automatically lower video bitrate (${plan60sHighAudio.videoBitrateBps} < ${plan60sLowAudio.videoBitrateBps})",
+            plan60sHighAudio.videoBitrateBps < plan60sLowAudio.videoBitrateBps
+        )
+
+        // Since plan60s is already VBR, computeVbrFallbackBitrateBps keeps the planned VBR bitrate intact
+        assertEquals(plan60s.videoBitrateBps, Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s))
+    }
+
+    @Test
+    fun audioFirstMeasuredBytesAndOvershootCalibrationGuaranteeUnderTargetMb() {
+        val probe = SourceTrackProbe(
+            displayDims = 1920 to 1080,
+            durationSec = 60.0,
+            sourceTotalBitrateBps = 12_000_000,
+            sourceAudioBitrateBps = 192_000,
+            sourceAudioMime = "audio/opus",
+            sourceAudioChannels = 2,
+            sourceAudioSampleRate = 48_000,
+            sourceVideoFps = 30.0
+        )
+        val cfg = ModeConfigState(
+            mode = ProcessingMode.CUSTOM_SIZE,
+            targetMbInput = "10",
+            codec = VideoCodecOption.H264,
+            audioBitrateInput = "128"
+        )
+        val caps = defaultVideoCaps(supportsCbr = true)
+        val basePlan = Media3TurboEngine.computeTurboBitratePlan(
+            media = sampleMedia(durationSec = 60.0, fps = 30.0, audioCodec = "opus"),
+            config = cfg,
+            probe = probe,
+            hwCaps = caps,
+            aacCaps = defaultAudioCaps()
+        )
+
+        // 1) If actual Audio-First .m4a file came out larger than estimated (e.g. 1.4 MB instead of 0.96 MB),
+        //    adjustPlanForMeasuredAudioBytes must tighten video bitrate so total still fits < 10 MB!
+        val syncedHeavierAudio = Media3TurboEngine.adjustPlanForMeasuredAudioBytes(
+            plan = basePlan,
+            targetMb = 10.0,
+            measuredAudioBytes = 1_400_000L,
+            hwCaps = caps,
+            config = cfg
+        )
+        assertTrue(
+            "Heavier measured audio file must reduce video bitrate (${syncedHeavierAudio.videoBitrateBps} < ${basePlan.videoBitrateBps})",
+            syncedHeavierAudio.videoBitrateBps < basePlan.videoBitrateBps
+        )
+
+        // 2) Self-calibrating overshoot guard: 9.8 MB output needs NO retry (returns null)
+        assertEquals(
+            null,
+            Media3TurboEngine.computeOvershootCorrectedVideoBitrateBps(
+                actualFileBytes = 9_800_000L,
+                targetMb = 10.0,
+                currentVideoBitrateBps = basePlan.videoBitrateBps,
+                effectiveDurationSec = 60.0,
+                estimatedAudioBytes = 960_000L
+            )
+        )
+
+        // 3) Overshot 10.4 MB output on 10 MB target computes a calibrated lower video bitrate strictly < current
+        val correctedBps = Media3TurboEngine.computeOvershootCorrectedVideoBitrateBps(
+            actualFileBytes = 10_400_000L,
+            targetMb = 10.0,
+            currentVideoBitrateBps = basePlan.videoBitrateBps,
+            effectiveDurationSec = 60.0,
+            estimatedAudioBytes = 960_000L
+        )
+        assertTrue("Expected non-null overshoot correction for 10.4 MB > 10 MB", correctedBps != null)
+        assertTrue(
+            "Corrected bitrate ($correctedBps) must be strictly lower than original (${basePlan.videoBitrateBps})",
+            correctedBps!! < basePlan.videoBitrateBps
         )
     }
 
@@ -637,6 +726,14 @@ class Media3TurboEngineTest {
         assertTrue(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = true, forceAudioReencode = false, sourceIsAac = false))
         assertFalse(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = true, forceAudioReencode = false, sourceIsAac = true))
         assertFalse(Media3TurboEngine.shouldPreTranscodeAudioFirst(hasAudio = false, forceAudioReencode = true, sourceIsAac = false))
+
+        // Media3 setAudioMimeType must NEVER be set on compatible AAC pass-through (e.g. Target-Size after "Audio Convert Only")
+        // or when Audio-First already pre-encoded audio, preventing 99% EOS AudioSampleExporter crash & double-encode
+        assertFalse(Media3TurboEngine.shouldConfigureMedia3AudioMimeType(usePreEncodedAudio = false, hasAudio = true, forceAudioReencode = false, sourceIsAac = true))
+        assertFalse(Media3TurboEngine.shouldConfigureMedia3AudioMimeType(usePreEncodedAudio = true, hasAudio = true, forceAudioReencode = true, sourceIsAac = false))
+        assertFalse(Media3TurboEngine.shouldConfigureMedia3AudioMimeType(usePreEncodedAudio = false, hasAudio = false, forceAudioReencode = true, sourceIsAac = false))
+        assertTrue(Media3TurboEngine.shouldConfigureMedia3AudioMimeType(usePreEncodedAudio = false, hasAudio = true, forceAudioReencode = true, sourceIsAac = true))
+        assertTrue(Media3TurboEngine.shouldConfigureMedia3AudioMimeType(usePreEncodedAudio = false, hasAudio = true, forceAudioReencode = false, sourceIsAac = false))
 
         // 10-bit/HDR/wide-gamut -> 8-bit routes to DirectMediaCodec Studio BT.2390 GPU shader (except Hardsub or 10-bit keep-HDR or 8-bit SDR)
         assertTrue(

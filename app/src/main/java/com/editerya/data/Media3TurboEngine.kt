@@ -95,7 +95,8 @@ data class TurboBitratePlan(
     val sourceIsAac: Boolean,
     val isTargetSizeMode: Boolean,
     val resolvedDisplayDims: Pair<Int, Int>? = null,
-    val stressTier: Int = 0
+    val stressTier: Int = 0,
+    val hwRateControlMargin: Double = 0.91
 )
 
 internal data class HardwareVideoEncoderCaps(
@@ -282,8 +283,82 @@ object Media3TurboEngine {
 
     internal fun computeVbrFallbackBitrateBps(plan: TurboBitratePlan): Int {
         if (!plan.isTargetSizeMode || !plan.useCbr) return plan.videoBitrateBps
-        val vbrFactor = if (plan.stressTier >= 2) 0.93 else 0.95
+        val vbrFactor = if (plan.stressTier >= 3) 0.93 else 0.95
         return (plan.videoBitrateBps * vbrFactor).roundToInt().coerceAtLeast(64_000)
+    }
+
+    /**
+     * Re-computes the Target-Size video bitrate using the EXACT measured byte size of the
+     * Audio-First pre-transcoded `.m4a` file already on disk, eliminating audio VBR guesswork.
+     */
+    internal fun adjustPlanForMeasuredAudioBytes(
+        plan: TurboBitratePlan,
+        targetMb: Double?,
+        measuredAudioBytes: Long,
+        hwCaps: HardwareVideoEncoderCaps,
+        config: ModeConfigState
+    ): TurboBitratePlan {
+        if (!plan.isTargetSizeMode || targetMb == null || targetMb <= 0.0 || measuredAudioBytes <= 0L) {
+            return plan
+        }
+        val dur = plan.effectiveDurationSec.coerceAtLeast(0.5)
+        val strictTargetBytes = targetMb * 1_000_000.0
+        val muxOverheadBytes = strictTargetBytes * 0.015 + 64_000.0
+        val baseAvailableVideoBytes = (strictTargetBytes - muxOverheadBytes - measuredAudioBytes.toDouble())
+            .coerceAtLeast(dur * 8_000.0)
+        val availableVideoBytes = if (plan.stressTier >= 6) {
+            baseAvailableVideoBytes
+        } else {
+            baseAvailableVideoBytes.coerceAtLeast(dur * 12_500.0)
+        }
+        val margin = plan.hwRateControlMargin.coerceIn(0.72, 0.95)
+        val rawVideoBps = ((availableVideoBytes * margin * 8.0) / dur).roundToInt()
+        val codecHardCeiling = if (config.codec == VideoCodecOption.H264) 28_000_000 else 34_000_000
+        val hwCeiling = minOf(hwCaps.maxBitrateBps, codecHardCeiling).coerceAtLeast(2_000_000)
+        val minVideoFloorBps = if (plan.stressTier >= 6) 64_000 else 100_000
+        val maxUpper = minOf(hwCeiling, (plan.videoBitrateBps * 1.15).roundToInt().coerceAtLeast(plan.videoBitrateBps))
+        val clampedVideoBps = rawVideoBps.coerceIn(
+            maxOf(minVideoFloorBps, hwCaps.minBitrateBps),
+            maxUpper.coerceAtLeast(maxOf(minVideoFloorBps, hwCaps.minBitrateBps))
+        )
+        val measuredAudioBps = ((measuredAudioBytes * 8.0) / dur).roundToInt().coerceAtLeast(16_000)
+        return plan.copy(
+            videoBitrateBps = clampedVideoBps,
+            audioBitrateBps = measuredAudioBps
+        )
+    }
+
+    /**
+     * Self-calibrating 1-shot overshoot guard: if a 1-pass hardware VBR encoder overshoots
+     * [targetMb] (e.g. 10.4 MB on a 10 MB target), computes the exact proportional video bitrate
+     * correction (with an additional 0.94 safety cushion) so a single fast retry lands strictly
+     * below [targetMb]. Returns `null` when [actualFileBytes] is already within budget.
+     */
+    internal fun computeOvershootCorrectedVideoBitrateBps(
+        actualFileBytes: Long,
+        targetMb: Double,
+        currentVideoBitrateBps: Int,
+        effectiveDurationSec: Double,
+        estimatedAudioBytes: Long,
+        minBitrateBps: Int = 48_000
+    ): Int? {
+        if (targetMb <= 0.0 || actualFileBytes <= 0L || currentVideoBitrateBps <= 0) return null
+        val maxAllowedBytes = (targetMb * 1_000_000.0).toLong()
+        if (actualFileBytes <= maxAllowedBytes) return null
+
+        val dur = effectiveDurationSec.coerceAtLeast(0.5)
+        val strictTargetBytes = targetMb * 1_000_000.0
+        val muxOverheadBytes = strictTargetBytes * 0.015 + 64_000.0
+        val safeAudioBytes = estimatedAudioBytes.coerceAtLeast(0L).toDouble()
+        val allowedVideoBytes = (strictTargetBytes - muxOverheadBytes - safeAudioBytes)
+            .coerceAtLeast(dur * 6_000.0)
+        val actualVideoBytes = (actualFileBytes.toDouble() - muxOverheadBytes - safeAudioBytes)
+            .coerceAtLeast(allowedVideoBytes * 1.02)
+
+        val calibratedRatio = ((allowedVideoBytes / actualVideoBytes) * 0.94).coerceIn(0.40, 0.94)
+        val floorBps = maxOf(48_000, minBitrateBps)
+        val upperBps = (currentVideoBitrateBps * 0.96).roundToInt().coerceAtLeast(floorBps)
+        return (currentVideoBitrateBps * calibratedRatio).roundToInt().coerceIn(floorBps, upperBps)
     }
 
     fun cancelActive() {
@@ -342,8 +417,8 @@ object Media3TurboEngine {
 
     /**
      * Dedicated Turbo bitrate recalculation ensuring target-size outputs stay strictly under the
-     * requested MB limit (e.g. < 20 MB, < 25 MB, < 100 MB) without wasting unnecessary margin,
-     * strictly honoring the user's chosen audio bitrate while staying inside hardware encoder ceilings.
+     * requested MB limit (e.g. < 10 MB, < 20 MB, < 25 MB, < 100 MB) while using hardware VBR for
+     * superior perceptual quality (eliminating CBR macroblocking and static-scene filler waste).
      */
     internal fun computeTurboBitratePlan(
         media: MediaInfo,
@@ -371,20 +446,19 @@ object Media3TurboEngine {
         val channels = probe.sourceAudioChannels?.coerceAtLeast(1) ?: 2
 
         if (isTargetMode && targetMb != null) {
-            val defAb = FfmpegMath.defaultAudioBitrateForTwoPass(targetMb)
-            val rawReqAudioKbps = if (!media.hasAudio) 0 else FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+            val rawReqAudioKbps = FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, targetMb)
             val safeReqAudioBps = if (!media.hasAudio) {
                 0
             } else {
                 aacCaps.clampBitrateForChannels(rawReqAudioKbps * 1000, channels)
             }
 
-            // Copy AAC directly ONLY when source AAC is already at or below the user's requested bitrate
-            // (zero CPU cost, zero extra MB surprise). Otherwise encode at the user's exact bitrate.
+            // Copy AAC directly when source AAC is already at or near the user's requested bitrate
+            // (+20 kbps tolerance absorbs native FFmpeg AAC VBR variance after "Audio Convert Only").
             val canPassThroughAac = media.hasAudio &&
                 sourceIsAac &&
                 probe.sourceAudioBitrateBps != null &&
-                probe.sourceAudioBitrateBps in 16_000..(safeReqAudioBps + 12_000)
+                probe.sourceAudioBitrateBps in 16_000..(safeReqAudioBps + 20_000)
 
             val forceAudioReencode = media.hasAudio && !canPassThroughAac
             val effectiveAudioBps = when {
@@ -393,15 +467,12 @@ object Media3TurboEngine {
                 else -> safeReqAudioBps
             }
 
-            // Strict decimal MB target (20 MB = 20,000,000 bytes = 19.07 MiB) satisfies Discord, Gmail,
-            // WhatsApp, and Android file managers without ever crossing the MB threshold, while using
-            // realistic MP4 mux overhead (1.2% + 48 KB) and tight CBR/VBR rate-control margins so
-            // hardware encodes do not needlessly sacrifice 10–20% of their visual bitrate budget.
+            // Strict decimal MB target (10 MB = 10,000,000 bytes, 20 MB = 20,000,000 bytes) with
+            // realistic MP4 mux overhead (1.5% + 64 KB) and a 10-tier VBR anti-overshoot budget.
             val strictTargetBytes = targetMb * 1_000_000.0
-            val muxOverheadBytes = strictTargetBytes * 0.012 + 48_000.0
+            val muxOverheadBytes = strictTargetBytes * 0.015 + 64_000.0
 
-            // Evaluate bitrate stress against actual encoded resolution & FPS so ONLY high-res
-            // ignored-warning or extreme low-bitrate encodes receive 1–3 extra margin notches.
+            // Evaluate 10-tier bitrate stress against actual encoded resolution & FPS.
             val (outW, outH) = if (probe.displayDims != null) {
                 resolveTargetDimensionsForDisplay(probe.displayDims.first, probe.displayDims.second, config)
             } else {
@@ -423,12 +494,12 @@ object Media3TurboEngine {
                 outputFps = effFps
             )
 
-            // In extreme starvation (Tiers 5–6) where audio alone chokes video below 120 kbps,
-            // take initiative to trim audio share so video + audio physically fits under target MB.
+            // In extreme starvation (Tiers 8–10) where audio alone chokes video below 120 kbps,
+            // trim audio share so video + audio physically fits under target MB.
             val totalBudgetBps = ((strictTargetBytes - muxOverheadBytes) * 8.0 / effectiveDurationSec)
                 .coerceAtLeast(0.0)
             val finalAudioBps = if (
-                stress.tier >= 5 &&
+                stress.tier >= 8 &&
                 media.hasAudio &&
                 effectiveAudioBps > 32_000 &&
                 (totalBudgetBps - effectiveAudioBps) < 120_000.0
@@ -440,33 +511,34 @@ object Media3TurboEngine {
             }
             val finalForceAudioReencode = forceAudioReencode || (media.hasAudio && finalAudioBps < effectiveAudioBps)
 
-            val audioBytes = (finalAudioBps / 8.0) * effectiveDurationSec
+            // Pass-through AAC header bitrate can under-report actual VBR AAC payload by ~4–6%.
+            val audioVbrCushion = if (canPassThroughAac && !finalForceAudioReencode) 1.06 else 1.0
+            val audioBytes = ((finalAudioBps * audioVbrCushion) / 8.0) * effectiveDurationSec
             val baseAvailableVideoBytes = (strictTargetBytes - muxOverheadBytes - audioBytes)
                 .coerceAtLeast(effectiveDurationSec * 8_000.0)
-            val availableVideoBytes = if (stress.tier >= 3) {
+            val availableVideoBytes = if (stress.tier >= 6) {
                 baseAvailableVideoBytes
             } else {
                 baseAvailableVideoBytes.coerceAtLeast(effectiveDurationSec * 12_500.0)
             }
 
-            // Hardware 1-pass CBR tracks target bitrate tightly (~1–2%); VBR needs a slightly wider
-            // cushion on complex scenes and is also forced on MediaTek where hardware CBR is unreliable.
-            // Tiny 1–2 MB targets and starved high-res scenarios keep targeted headroom without
-            // over-slashing bitrate on already tight low-BPP videos.
-            val useCbr = hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
-            val baseMargin = if (useCbr) 0.980 else 0.925
+            // Always prefer hardware VBR over CBR on target-size encodes: CBR forces a tiny
+            // live-streaming VBV buffer and wastes bits on static filler while crushing motion into
+            // macroblocks. Hardware VBR + 4s GOP + High/Main Profile delivers dramatically cleaner
+            // visual quality, while the 10-tier VBR margin + Audio-First exact byte sync + 1-shot
+            // overshoot calibration guard keep outputs strictly under targetMb.
+            val useCbr = false
+            val baseMargin = 0.910
             val smallTargetNotch = when {
-                targetMb <= 1.0 + 1e-6 -> 0.030
-                targetMb <= 2.0 + 1e-6 -> 0.015
+                targetMb <= 1.0 + 1e-6 -> 0.045
+                targetMb <= 2.0 + 1e-6 -> 0.030
+                targetMb <= 5.0 + 1e-6 -> 0.018
+                targetMb <= 10.0 + 1e-6 -> 0.012
                 else -> 0.0
             }
-            val effectiveStressDrop = if (useCbr) {
-                stress.turboExtraMarginDrop * 0.55
-            } else {
-                stress.turboExtraMarginDrop * 0.75
-            }
+            val effectiveStressDrop = stress.turboExtraMarginDrop
             val hwRateControlMargin = (baseMargin - smallTargetNotch - effectiveStressDrop)
-                .coerceAtLeast(0.78)
+                .coerceAtLeast(0.72)
             val rawVideoBps = ((availableVideoBytes * hwRateControlMargin * 8.0) / effectiveDurationSec).roundToInt()
 
             // Protect Qualcomm/Exynos/MTK encoders (e.g. AVC Level 5.1) from extreme bitrates on short clips
@@ -477,7 +549,7 @@ object Media3TurboEngine {
                 ?.let { maxOf((it * 1.15).roundToInt(), 16_000_000) }
                 ?: hwCeiling
 
-            val minVideoFloorBps = if (stress.tier >= 3) 64_000 else 100_000
+            val minVideoFloorBps = if (stress.tier >= 6) 64_000 else 100_000
             val finalVideoBps = rawVideoBps.coerceIn(
                 maxOf(minVideoFloorBps, hwCaps.minBitrateBps),
                 minOf(hwCeiling, shortClipCap)
@@ -492,7 +564,8 @@ object Media3TurboEngine {
                 sourceIsAac = sourceIsAac,
                 isTargetSizeMode = true,
                 resolvedDisplayDims = probe.displayDims,
-                stressTier = stress.tier
+                stressTier = stress.tier,
+                hwRateControlMargin = hwRateControlMargin
             )
         }
 
@@ -829,13 +902,105 @@ object Media3TurboEngine {
             return null
         }
 
+        val targetMb = resolveTargetMb(config)
+        var activePlan = plan
+
+        /**
+         * Self-calibrating 1-shot overshoot guard: if a 1-pass hardware VBR encoder produces a file
+         * larger than [targetMb] (e.g. 10.4 MB on a 10 MB target), computes the exact proportional
+         * video bitrate correction from actual bytes on disk and runs ONE calibrated hardware pass
+         * on the exact engine that just succeeded so the final file lands strictly under [targetMb].
+         */
+        suspend fun enforceTargetSizeLimit(
+            result: Media3TurboResult,
+            usedPlan: TurboBitratePlan,
+            usedDirect: Boolean,
+            usedDrop30: Boolean,
+            usedAttemptMode: EncoderAttemptMode
+        ): Media3TurboResult {
+            if (!result.success || result.cancelled || !usedPlan.isTargetSizeMode || targetMb == null) {
+                return result
+            }
+            val actualBytes = outputFile.length()
+            val estimatedAudioBytes = preEncodedAudioFile?.length()?.takeIf { it > 0L }
+                ?: if (media.hasAudio && usedPlan.audioBitrateBps > 0) {
+                    ((usedPlan.audioBitrateBps / 8.0) * usedPlan.effectiveDurationSec).toLong()
+                } else {
+                    0L
+                }
+            val correctedVideoBps = computeOvershootCorrectedVideoBitrateBps(
+                actualFileBytes = actualBytes,
+                targetMb = targetMb,
+                currentVideoBitrateBps = usedPlan.videoBitrateBps,
+                effectiveDurationSec = usedPlan.effectiveDurationSec,
+                estimatedAudioBytes = estimatedAudioBytes,
+                minBitrateBps = hwCaps.minBitrateBps
+            ) ?: return result
+
+            val retryPlan = usedPlan.copy(videoBitrateBps = correctedVideoBps)
+            onPlanResolved(retryPlan)
+            onProgress(-1, 0.0, retryPlan.effectiveDurationSec)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            delay(350L)
+
+            val rawRetry = if (usedDirect) {
+                executeDirectAttempt(
+                    context = context,
+                    media = media,
+                    sourceUri = sourceUri,
+                    probe = probe,
+                    hwCaps = hwCaps,
+                    plan = retryPlan,
+                    config = config,
+                    videoMime = videoMime,
+                    outputFile = outputFile,
+                    useCbr = false,
+                    dropTo30Fps = usedDrop30,
+                    sourceIsHlg = sourceIsHlg,
+                    sourceColorRangeFull = sourceColorRangeFull,
+                    hdrPeakNits = hdrPeakNits,
+                    preEncodedAudioFile = preEncodedAudioFile,
+                    preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
+                    onProgress = onProgress
+                )
+            } else {
+                executeSingleAttempt(
+                    context = context,
+                    media = media,
+                    sourceUri = sourceUri,
+                    probe = probe,
+                    hwCaps = hwCaps,
+                    aacCaps = aacCaps,
+                    plan = retryPlan,
+                    config = config,
+                    outputFile = outputFile,
+                    attemptMode = usedAttemptMode,
+                    preEncodedAudioFile = preEncodedAudioFile,
+                    onProgress = onProgress
+                )
+            }
+            val verifiedRetry = verifyTenBitSatisfied(rawRetry)
+            return verifiedRetry.copy(elapsedSec = result.elapsedSec + verifiedRetry.elapsedSec)
+        }
+
         try {
-            if (shouldPreTranscodeAudioFirst(media.hasAudio, plan.forceAudioReencode, plan.sourceIsAac)) {
-                val audioFailure = runAudioFirstPreTranscode(plan)
+            if (shouldPreTranscodeAudioFirst(media.hasAudio, activePlan.forceAudioReencode, activePlan.sourceIsAac)) {
+                val audioFailure = runAudioFirstPreTranscode(activePlan)
                 if (audioFailure != null) {
                     return audioFailure
                 }
-            } else if (media.hasAudio && plan.sourceIsAac) {
+                val measuredAudioBytes = preEncodedAudioFile?.length() ?: 0L
+                if (activePlan.isTargetSizeMode && targetMb != null && measuredAudioBytes > 0L) {
+                    activePlan = adjustPlanForMeasuredAudioBytes(
+                        plan = activePlan,
+                        targetMb = targetMb,
+                        measuredAudioBytes = measuredAudioBytes,
+                        hwCaps = hwCaps,
+                        config = config
+                    )
+                    onPlanResolved(activePlan)
+                }
+            } else if (media.hasAudio && activePlan.sourceIsAac) {
                 val audioErr = withContext(Dispatchers.IO) {
                     DirectMediaCodecTranscoder.verifyAudioTrackReadable(
                         context = context,
@@ -875,11 +1040,11 @@ object Media3TurboEngine {
                     sourceUri = sourceUri,
                     probe = probe,
                     hwCaps = hwCaps,
-                    plan = plan,
+                    plan = activePlan,
                     config = config,
                     videoMime = videoMime,
                     outputFile = outputFile,
-                    useCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
+                    useCbr = activePlan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
                     dropTo30Fps = false,
                     sourceIsHlg = sourceIsHlg,
                     sourceColorRangeFull = sourceColorRangeFull,
@@ -896,7 +1061,7 @@ object Media3TurboEngine {
                     probe = probe,
                     hwCaps = hwCaps,
                     aacCaps = aacCaps,
-                    plan = plan,
+                    plan = activePlan,
                     config = config,
                     outputFile = outputFile,
                     attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
@@ -906,7 +1071,13 @@ object Media3TurboEngine {
             }
             val attempt1 = verifyTenBitSatisfied(rawAttempt1)
             if (attempt1.success || attempt1.cancelled) {
-                return attempt1
+                return enforceTargetSizeLimit(
+                    result = attempt1,
+                    usedPlan = activePlan,
+                    usedDirect = preferDirectColor,
+                    usedDrop30 = false,
+                    usedAttemptMode = EncoderAttemptMode.OPTIMIZED_HW
+                )
             }
             if (attempt1.errorCodeName != "ERROR_CODE_10BIT_NOT_PRESERVED" && !isRecoverableAttemptError(attempt1)) {
                 return attempt1
@@ -914,22 +1085,33 @@ object Media3TurboEngine {
 
             // Wait for Qualcomm/OEM C2 HAL (e.g. vendor.qti.media.c2) to finish asynchronously
             // releasing Attempt 1's 4K VPU session + EGL surface before launching fallback tier.
-            onProgress(-1, 0.0, plan.effectiveDurationSec)
+            onProgress(-1, 0.0, activePlan.effectiveDurationSec)
             runCatching { if (outputFile.exists()) outputFile.delete() }
             delay(450L)
 
             // If Tier 1 attempted AAC pass-through/transmux and failed, pre-transcode clean AAC
             // upfront before fallback tiers so edit-list/transmux quirks never fail video encoding
             // and Media3 never enters AudioSampleExporter.
-            val fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
-                plan.copy(forceAudioReencode = true)
+            var fallbackPlan = if (media.hasAudio && activePlan.sourceIsAac && !activePlan.forceAudioReencode) {
+                activePlan.copy(forceAudioReencode = true)
             } else {
-                plan
+                activePlan
             }
             if (media.hasAudio && fallbackPlan.forceAudioReencode && preEncodedAudioFile == null) {
                 val fallbackAudioErr = runAudioFirstPreTranscode(fallbackPlan)
                 if (fallbackAudioErr != null) {
                     return fallbackAudioErr
+                }
+                val measuredFallbackAudioBytes = preEncodedAudioFile?.length() ?: 0L
+                if (fallbackPlan.isTargetSizeMode && targetMb != null && measuredFallbackAudioBytes > 0L) {
+                    fallbackPlan = adjustPlanForMeasuredAudioBytes(
+                        plan = fallbackPlan,
+                        targetMb = targetMb,
+                        measuredAudioBytes = measuredFallbackAudioBytes,
+                        hwCaps = hwCaps,
+                        config = config
+                    )
+                    onPlanResolved(fallbackPlan)
                 }
             }
 
@@ -953,7 +1135,13 @@ object Media3TurboEngine {
                     )
                     val verified2 = verifyTenBitSatisfied(rawAttempt2)
                     if (verified2.success || verified2.cancelled) {
-                        return verified2
+                        return enforceTargetSizeLimit(
+                            result = verified2,
+                            usedPlan = fallbackPlan,
+                            usedDirect = false,
+                            usedDrop30 = false,
+                            usedAttemptMode = EncoderAttemptMode.OPTIMIZED_HW
+                        )
                     }
                     verified2
                 }
@@ -979,7 +1167,13 @@ object Media3TurboEngine {
                     )
                     val verified2 = verifyTenBitSatisfied(rawAttempt2)
                     if (verified2.success || verified2.cancelled) {
-                        return verified2
+                        return enforceTargetSizeLimit(
+                            result = verified2,
+                            usedPlan = fallbackPlan,
+                            usedDirect = true,
+                            usedDrop30 = false,
+                            usedAttemptMode = EncoderAttemptMode.OPTIMIZED_HW
+                        )
                     }
                     verified2
                 }
@@ -1029,13 +1223,20 @@ object Media3TurboEngine {
                 )
                 val attempt3Direct30 = verifyTenBitSatisfied(rawAttempt3Direct30)
                 if (attempt3Direct30.success || attempt3Direct30.cancelled) {
-                    return attempt3Direct30
+                    return enforceTargetSizeLimit(
+                        result = attempt3Direct30,
+                        usedPlan = fallbackPlan,
+                        usedDirect = true,
+                        usedDrop30 = true,
+                        usedAttemptMode = EncoderAttemptMode.SAFE_FPS_FALLBACK
+                    )
                 }
                 onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
                 runCatching { if (outputFile.exists()) outputFile.delete() }
                 delay(400L)
             }
 
+            val tier3Mode = if (canTryFpsFallback) EncoderAttemptMode.SAFE_FPS_FALLBACK else EncoderAttemptMode.CLEAN_MINIMAL_HW
             val rawAttemptMedia3OpenGl = executeSingleAttempt(
                 context = context,
                 media = media,
@@ -1046,13 +1247,19 @@ object Media3TurboEngine {
                 plan = fallbackPlan,
                 config = config,
                 outputFile = outputFile,
-                attemptMode = if (canTryFpsFallback) EncoderAttemptMode.SAFE_FPS_FALLBACK else EncoderAttemptMode.CLEAN_MINIMAL_HW,
+                attemptMode = tier3Mode,
                 preEncodedAudioFile = preEncodedAudioFile,
                 onProgress = onProgress
             )
             val attemptMedia3OpenGl = verifyTenBitSatisfied(rawAttemptMedia3OpenGl)
             if (attemptMedia3OpenGl.success || attemptMedia3OpenGl.cancelled) {
-                return attemptMedia3OpenGl
+                return enforceTargetSizeLimit(
+                    result = attemptMedia3OpenGl,
+                    usedPlan = fallbackPlan,
+                    usedDirect = false,
+                    usedDrop30 = canTryFpsFallback,
+                    usedAttemptMode = tier3Mode
+                )
             }
             if (wants10BitHevc && (attempt1.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
                     attempt2.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
@@ -1090,6 +1297,19 @@ object Media3TurboEngine {
         forceAudioReencode: Boolean,
         sourceIsAac: Boolean
     ): Boolean = hasAudio && (forceAudioReencode || !sourceIsAac)
+
+    /**
+     * Media3 `setAudioMimeType(AUDIO_AAC)` forces `AudioSampleExporter` instead of lossless AAC
+     * transmux, which crashes at 99-100% EOS in Media3 1.11.1 (`ERROR_CODE_FAILED_RUNTIME_CHECK`)
+     * and causes a full second hardware encode pass on Tier 2. Never set it when audio was already
+     * pre-transcoded by Audio-First OR when passing through compatible AAC (e.g. after Audio Convert).
+     */
+    internal fun shouldConfigureMedia3AudioMimeType(
+        usePreEncodedAudio: Boolean,
+        hasAudio: Boolean,
+        forceAudioReencode: Boolean,
+        sourceIsAac: Boolean
+    ): Boolean = !usePreEncodedAudio && hasAudio && (forceAudioReencode || !sourceIsAac)
 
     internal fun formatExportExceptionDetail(ex: Throwable): String {
         val base = ex.message?.trim().orEmpty()
@@ -1216,7 +1436,8 @@ object Media3TurboEngine {
                 sourceColorRangeFull = sourceColorRangeFull,
                 hdrPeakNits = hdrPeakNits,
                 preEncodedAudioFile = preEncodedAudioFile,
-                preEncodedSharedBaselineUs = preEncodedSharedBaselineUs
+                preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
+                iFrameIntervalSec = if (plan.isTargetSizeMode) 4 else 2
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -1416,7 +1637,7 @@ object Media3TurboEngine {
                     !usePreEncodedAudio &&
                     media.hasAudio &&
                     plan.sourceIsAac &&
-                    (plan.forceAudioReencode || attemptMode != EncoderAttemptMode.OPTIMIZED_HW)
+                    plan.forceAudioReencode
                 ) {
                     listOf(ForceAudioEncodeProcessor())
                 } else {
@@ -1461,6 +1682,12 @@ object Media3TurboEngine {
                 val isHighResStream = outPixels > 1920L * 1080L
                 val canUseCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
                 val vbrFallbackBps = computeVbrFallbackBitrateBps(plan)
+                val targetGopSec = if (plan.isTargetSizeMode) 4 else 2
+                val preferredSdrProfileLevel = resolvePreferredSdrProfileLevel(
+                    videoMime = videoMime,
+                    highestAvcHighLevel = hwCaps.highestAvcHighLevel,
+                    highestHevcMainLevel = hwCaps.highestHevcMainLevel
+                )
 
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
@@ -1470,7 +1697,7 @@ object Media3TurboEngine {
                             fun build10BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
                                 val settingsBuilder = VideoEncoderSettings.Builder()
                                     .setBitrate(bitrateBps)
-                                    .setiFrameIntervalSeconds(2f)
+                                    .setiFrameIntervalSeconds(targetGopSec.toFloat())
                                     .setEncoderPerformanceParameters(safeOpRate, CODEC_PRIORITY_NON_REALTIME)
                                 if (useCbrMode) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -1510,15 +1737,25 @@ object Media3TurboEngine {
                                 chipMaxFps?.roundToInt()?.coerceIn(30, 480) ?: 240
                             }
 
-                            fun build8BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
+                            fun build8BitFactory(
+                                useCbrMode: Boolean,
+                                bitrateBps: Int,
+                                includeProfileLevel: Boolean
+                            ): DefaultEncoderFactory {
                                 val settingsBuilder = VideoEncoderSettings.Builder()
                                     .setBitrate(bitrateBps)
-                                    .setiFrameIntervalSeconds(2f)
+                                    .setiFrameIntervalSeconds(targetGopSec.toFloat())
                                     .setEncoderPerformanceParameters(safeOpRate, CODEC_PRIORITY_NON_REALTIME)
                                 if (useCbrMode) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                                 } else if (hwCaps.supportsVbr) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                }
+                                if (includeProfileLevel && preferredSdrProfileLevel != null) {
+                                    settingsBuilder.setEncodingProfileLevel(
+                                        preferredSdrProfileLevel.first,
+                                        preferredSdrProfileLevel.second
+                                    )
                                 }
                                 return DefaultEncoderFactory.Builder(context)
                                     .setRequestedVideoEncoderSettings(settingsBuilder.build())
@@ -1526,9 +1763,15 @@ object Media3TurboEngine {
                                     .build()
                             }
 
-                            val primary8BitFactory = build8BitFactory(canUseCbr, plan.videoBitrateBps)
+                            val primary8BitFactory = build8BitFactory(
+                                useCbrMode = canUseCbr,
+                                bitrateBps = plan.videoBitrateBps,
+                                includeProfileLevel = preferredSdrProfileLevel != null
+                            )
                             val vbr8BitFallback = if (canUseCbr && hwCaps.supportsVbr) {
-                                build8BitFactory(useCbrMode = false, bitrateBps = vbrFallbackBps)
+                                build8BitFactory(useCbrMode = false, bitrateBps = vbrFallbackBps, includeProfileLevel = false)
+                            } else if (preferredSdrProfileLevel != null) {
+                                build8BitFactory(useCbrMode = false, bitrateBps = plan.videoBitrateBps, includeProfileLevel = false)
                             } else null
                             val cleanFallback = if (hwCaps.codecName != null) {
                                 CleanHardwareEncoderFactory(
@@ -1545,7 +1788,8 @@ object Media3TurboEngine {
                                     useCbrIfSupported = canUseCbr,
                                     highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                                     highestHevcMainLevel = hwCaps.highestHevcMainLevel,
-                                    wants10BitHevc = false
+                                    wants10BitHevc = false,
+                                    iFrameIntervalSec = targetGopSec
                                 )
                             } else null
 
@@ -1577,7 +1821,7 @@ object Media3TurboEngine {
                         }
                         val fallbackVideoSettings = VideoEncoderSettings.Builder()
                             .setBitrate(cappedBitrate)
-                            .setiFrameIntervalSeconds(2f)
+                            .setiFrameIntervalSeconds(targetGopSec.toFloat())
                             .setEncoderPerformanceParameters(delegateOpRate, CODEC_PRIORITY_NON_REALTIME)
                             .apply {
                                 if (hwCaps.supportsVbr) {
@@ -1622,7 +1866,8 @@ object Media3TurboEngine {
                                 useCbrIfSupported = false,
                                 highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
-                                wants10BitHevc = false
+                                wants10BitHevc = false,
+                                iFrameIntervalSec = targetGopSec
                             )
                             TurboEncoderFactory(
                                 primaryDelegate = audioAndFallbackDelegate,
@@ -1741,12 +1986,17 @@ object Media3TurboEngine {
                         }
                     })
 
-                // Keep AAC stream pass-through only when audio copy is requested OR target-size AAC is already compact
-                // (never configure audio encoding in Media3 when Audio-First already transcoded the audio track).
-                val wantsAudioCopy = config.mode == ProcessingMode.VIDEO_ONLY_CRF ||
-                    config.mode == ProcessingMode.EMBED_SUBTITLES ||
-                    (config.mode == ProcessingMode.TRIM_VIDEO && config.trimSubMode == TrimSubMode.CRF_AUDIO_COPY)
-                if (!usePreEncodedAudio && media.hasAudio && (plan.forceAudioReencode || !(wantsAudioCopy && plan.sourceIsAac))) {
+                // Keep AAC stream pass-through whenever source is already compatible AAC and re-encode
+                // isn't required (including Target-Size pass-through after "Audio Convert Only") so Media3
+                // uses lossless transmux instead of AudioSampleExporter (which crashes at 99% EOS and
+                // causes a full second hardware encode pass).
+                if (shouldConfigureMedia3AudioMimeType(
+                        usePreEncodedAudio = usePreEncodedAudio,
+                        hasAudio = media.hasAudio,
+                        forceAudioReencode = plan.forceAudioReencode,
+                        sourceIsAac = plan.sourceIsAac
+                    )
+                ) {
                     transformerBuilder.setAudioMimeType(MimeTypes.AUDIO_AAC)
                 }
 
@@ -2313,7 +2563,8 @@ object Media3TurboEngine {
         private val useCbrIfSupported: Boolean,
         private val highestAvcHighLevel: Int = -1,
         private val highestHevcMainLevel: Int = -1,
-        private val wants10BitHevc: Boolean = false
+        private val wants10BitHevc: Boolean = false,
+        private val iFrameIntervalSec: Int = 2
     ) : Codec.EncoderFactory {
 
         override fun createForAudioEncoding(format: Format, logSessionId: LogSessionId?): Codec {
@@ -2385,7 +2636,7 @@ object Media3TurboEngine {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec.coerceIn(1, 10))
                     setInteger(MediaFormat.KEY_PRIORITY, CODEC_PRIORITY_NON_REALTIME)
                     // Stamp explicit SDR BT.709 colorimetry so players never misinterpret 8-bit outputs
                     // (especially post-tonemap HDR->SDR or 10-bit SDR->8-bit outputs) as BT.601.

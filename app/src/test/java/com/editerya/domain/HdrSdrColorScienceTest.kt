@@ -126,4 +126,43 @@ class HdrSdrColorScienceTest {
         assertEquals("0.0 0.0 0.0", probeData.first())
         assertEquals("1.0 1.0 1.0", probeData.last())
     }
+
+    @Test
+    fun fastFfmpegHdrEqFilterReplacesSlowZscaleLut3dWithPureYuvEq() {
+        val base10Bit = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "hdr.mkv",
+            baseName = "hdr",
+            extension = "mkv",
+            sizeBytes = 1000L,
+            durationSec = 30.0,
+            videoCodec = "hevc",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p10le",
+            audioCodec = "aac"
+        )
+
+        val pqFilter = HdrSdrColorScience.buildFastFfmpegHdrEqFilter(
+            base10Bit.copy(colorPrimaries = "bt2020", colorTransfer = "smpte2084", colorSpace = "bt2020nc")
+        )
+        assertTrue("PQ filter must start with format=yuv420p,eq=: $pqFilter", pqFilter?.startsWith("format=yuv420p,eq=") == true)
+        assertTrue("PQ filter must include contrast/brightness/saturation/gamma: $pqFilter", pqFilter!!.contains("contrast=1.72") && pqFilter.contains("saturation=1.45"))
+        assertTrue("PQ filter must never emit zscale/lut3d/tonemap", !pqFilter.contains("zscale") && !pqFilter.contains("lut3d") && !pqFilter.contains("tonemap"))
+
+        val hlgFilter = HdrSdrColorScience.buildFastFfmpegHdrEqFilter(
+            base10Bit.copy(colorPrimaries = "bt2020", colorTransfer = "arib-std-b67", colorSpace = "bt2020nc")
+        )
+        assertTrue("HLG filter must use HLG preset: $hlgFilter", hlgFilter?.contains("contrast=1.18") == true && hlgFilter.contains("saturation=1.28"))
+
+        val wideGamutFilter = HdrSdrColorScience.buildFastFfmpegHdrEqFilter(
+            base10Bit.copy(colorPrimaries = "bt2020", colorTransfer = "bt709", colorSpace = "bt2020nc")
+        )
+        assertTrue("Wide-Gamut SDR must use gentle contrast/saturation boost: $wideGamutFilter", wideGamutFilter?.contains("contrast=1.06") == true && wideGamutFilter.contains("saturation=1.22"))
+
+        val standard10BitSdrFilter = HdrSdrColorScience.buildFastFfmpegHdrEqFilter(
+            base10Bit.copy(colorSpace = "bt709")
+        )
+        assertEquals(null, standard10BitSdrFilter)
+    }
 }

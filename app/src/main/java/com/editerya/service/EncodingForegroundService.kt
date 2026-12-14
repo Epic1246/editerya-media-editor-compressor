@@ -663,8 +663,7 @@ class EncodingForegroundService : Service() {
                     ProcessingMode.GMAIL_25MB,
                     ProcessingMode.CUSTOM_SIZE -> {
                         val mb = Media3TurboEngine.resolveTargetMb(config) ?: 20.0
-                        val defAb = FfmpegMath.defaultAudioBitrateForTwoPass(mb)
-                        FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+                        FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, mb)
                     }
                     ProcessingMode.VIDEO_AND_AUDIO_CRF ->
                         FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, 256)
@@ -1571,38 +1570,6 @@ class EncodingForegroundService : Service() {
             val initialRemoteCpu = remoteEncoderSession?.queryInitialLiveCpu()
             val liveAllowedCpuCount = initialRemoteCpu?.activeCores
                 ?: NativeCpuAffinity.getAllowedCpus().size.takeIf { it > 0 }
-            val needsColorConvertTo8Bit =
-                (media.needsHdrToSdrTonemap || media.isWideGamutSdr || media.bitDepthIn != "8bit") &&
-                    effectiveConfig.bitDepth == BitDepthOption.BIT_8
-            val encoderCaps = if (needsColorConvertTo8Bit) {
-                FfmpegEngine.probeEncoderCapabilities()
-            } else {
-                null
-            }
-            val canTonemapHdrToSdr = encoderCaps?.zscaleSupportsTonemap == true
-            val hdrLutPath: String? = if (
-                canTonemapHdrToSdr &&
-                encoderCaps.lut3dSupportsHdrTonemap &&
-                media.needsHdrToSdrTonemap
-            ) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val lutFile = File(workDir, "hdr_to_sdr_bt2390.cube")
-                        val isHlg = media.colorTransfer?.lowercase(Locale.US)?.let {
-                            it.contains("arib-std-b67") || it.contains("hlg")
-                        } == true
-                        val peakNits = HdrSdrColorScience.resolveHdrPeakNits(media)
-                        HdrSdrColorScience.writeStudioHdrToSdrCubeLut(
-                            outFile = lutFile,
-                            isHlg = isHlg,
-                            peakNits = peakNits
-                        )
-                        lutFile.absolutePath
-                    }.getOrNull()
-                }
-            } else {
-                null
-            }
             val steps = FfmpegMath.buildFfmpegSteps(
                 media = media,
                 config = effectiveConfig,
@@ -1613,8 +1580,7 @@ class EncodingForegroundService : Service() {
                 subtitleFilePath = preparedSubs?.subtitleFile?.absolutePath,
                 subtitleFontsDirPath = preparedSubs?.fontsDir?.absolutePath,
                 liveAllowedCpuCount = liveAllowedCpuCount,
-                enableHdrToSdrTonemap = canTonemapHdrToSdr,
-                hdrLutPath = hdrLutPath
+                enableHdrToSdrTonemap = true
             )
 
             val executedCommands = mutableListOf<String>()
@@ -2579,7 +2545,7 @@ class EncodingForegroundService : Service() {
 
             var finalTargetConfig = config
             val configuredKbps = Media3CompatibilityAdvisor.resolvePreferredAudioRecoveryBitrateKbps(media, config)
-            if (safeAb < configuredKbps) {
+            if (safeAb != configuredKbps) {
                 finalTargetConfig = finalTargetConfig.copy(audioBitrateInput = safeAb.toString())
             }
             var finalDur = media.durationSec
@@ -2726,40 +2692,7 @@ class EncodingForegroundService : Service() {
             val passLogPrefix = File(prepWorkDir, "ff2pass_prep").absolutePath
             val inputPlaceholder = "__FFMPEG_LAZY_PREP_INPUT__"
             val initialPrepLiveCpu = remoteEncoderSession?.queryInitialLiveCpu()
-            val needsPrepColorConvertTo8Bit =
-                (effectivePrepMedia.needsHdrToSdrTonemap ||
-                    effectivePrepMedia.isWideGamutSdr ||
-                    effectivePrepMedia.bitDepthIn != "8bit") &&
-                    prepConfig.bitDepth == BitDepthOption.BIT_8
-            val prepCaps = if (needsPrepColorConvertTo8Bit) {
-                FfmpegEngine.probeEncoderCapabilities()
-            } else {
-                null
-            }
-            val canTonemapPrepHdrToSdr = prepCaps?.zscaleSupportsTonemap == true
-            val prepHdrLutPath: String? = if (
-                canTonemapPrepHdrToSdr &&
-                prepCaps.lut3dSupportsHdrTonemap &&
-                effectivePrepMedia.needsHdrToSdrTonemap
-            ) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val lutFile = File(prepWorkDir, "hdr_to_sdr_bt2390.cube")
-                        val isHlg = effectivePrepMedia.colorTransfer?.lowercase(Locale.US)?.let {
-                            it.contains("arib-std-b67") || it.contains("hlg")
-                        } == true
-                        val peakNits = HdrSdrColorScience.resolveHdrPeakNits(effectivePrepMedia)
-                        HdrSdrColorScience.writeStudioHdrToSdrCubeLut(
-                            outFile = lutFile,
-                            isHlg = isHlg,
-                            peakNits = peakNits
-                        )
-                        lutFile.absolutePath
-                    }.getOrNull()
-                }
-            } else {
-                null
-            }
+            // Fast pure-YUV eq color adjustment needs zero zscale/lut3d probes or .cube file writes.
             val steps = FfmpegMath.buildFfmpegSteps(
                 media = effectivePrepMedia,
                 config = prepConfig,
@@ -2768,8 +2701,7 @@ class EncodingForegroundService : Service() {
                 passLogPrefix = passLogPrefix,
                 strings = s,
                 liveAllowedCpuCount = initialPrepLiveCpu?.activeCores,
-                enableHdrToSdrTonemap = canTonemapPrepHdrToSdr,
-                hdrLutPath = prepHdrLutPath
+                enableHdrToSdrTonemap = true
             )
 
             for ((idx, step) in steps.withIndex()) {

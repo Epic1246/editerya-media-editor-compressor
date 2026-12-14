@@ -218,7 +218,8 @@ data class DirectTranscodeRequest(
     val sourceColorRangeFull: Boolean = false,
     val hdrPeakNits: Double = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS,
     val preEncodedAudioFile: File? = null,
-    val preEncodedSharedBaselineUs: Long? = null
+    val preEncodedSharedBaselineUs: Long? = null,
+    val iFrameIntervalSec: Int = 2
 )
 
 /**
@@ -719,7 +720,8 @@ internal object DirectMediaCodecTranscoder {
                 sourceIsWideGamutSdr = request.sourceIsWideGamutSdr,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
-                vbrFallbackBitrateBps = request.vbrFallbackBitrateBps
+                vbrFallbackBitrateBps = request.vbrFallbackBitrateBps,
+                iFrameIntervalSec = request.iFrameIntervalSec
             )
             videoEncoder = encoder
 
@@ -1089,7 +1091,8 @@ internal object DirectMediaCodecTranscoder {
         sourceIsWideGamutSdr: Boolean = false,
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
-        vbrFallbackBitrateBps: Int = bitrateBps
+        vbrFallbackBitrateBps: Int = bitrateBps,
+        iFrameIntervalSec: Int = 2
     ): Pair<MediaCodec, Boolean> {
         fun copyColorMetadata(target: MediaFormat, includeHdrStaticInfo: Boolean) {
             for (intKey in listOf(
@@ -1129,7 +1132,7 @@ internal object DirectMediaCodecTranscoder {
                     if (withCbr || !useCbr) bitrateBps else vbrFallbackBitrateBps
                 )
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec.coerceIn(1, 10))
                 // Non-realtime (1) keeps offline transcoding quality instead of low-latency realtime RC.
                 setInteger(MediaFormat.KEY_PRIORITY, 1)
                 if (profile != null) {

@@ -296,11 +296,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val defaultAudioKbps = defaultAudioInt.toString()
         val (defaultFps, defaultResolution) = if (isTwoPassMode) {
             val targetMb = FfmpegMath.parsePositiveDouble(defaultTargetMb) ?: 20.0
-            resolveRecommendedFpsAndResolution(
+            FfmpegMath.recommendTargetSizeFpsAndResolution(
                 media = media,
                 targetMb = targetMb,
                 durationSec = media.durationSec,
                 audioBitrateKbps = if (media.hasAudio) defaultAudioInt else 0,
+                codec = VideoCodecOption.H264,
                 fpsTouched = false,
                 resolutionTouched = false,
                 currentFps = FpsOption.ORIGINAL,
@@ -373,45 +374,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun resolveRecommendedFpsAndResolution(
+    private fun isTargetSizeMode(mode: ProcessingMode): Boolean =
+        mode == ProcessingMode.DISCORD_20MB ||
+            mode == ProcessingMode.WHATSAPP_100MB ||
+            mode == ProcessingMode.GMAIL_25MB ||
+            mode == ProcessingMode.CUSTOM_SIZE
+
+    private fun resolveConfigTargetMb(cfg: ModeConfigState): Double? = when (cfg.mode) {
+        ProcessingMode.DISCORD_20MB -> 20.0
+        ProcessingMode.WHATSAPP_100MB -> 100.0
+        ProcessingMode.GMAIL_25MB -> 25.0
+        ProcessingMode.CUSTOM_SIZE -> FfmpegMath.parsePositiveDouble(cfg.targetMbInput)
+        else -> null
+    }
+
+    private fun applyTargetSizeAutoRecommendations(
         media: MediaInfo?,
-        targetMb: Double?,
-        durationSec: Double?,
-        audioBitrateKbps: Int,
+        cfg: ModeConfigState,
         fpsTouched: Boolean,
-        resolutionTouched: Boolean,
-        currentFps: FpsOption,
-        currentResolution: ResolutionOption
-    ): Pair<FpsOption, ResolutionOption> {
-        val dur = durationSec?.takeIf { it.isFinite() && it > 0.0 }
-        val baseVkbps = if (targetMb != null && targetMb > 0.0 && dur != null) {
-            FfmpegMath.calculateTwoPassVideoBitrateKbps(targetMb, dur, audioBitrateKbps)
+        resolutionTouched: Boolean
+    ): ModeConfigState {
+        if (!isTargetSizeMode(cfg.mode)) return cfg
+        val targetMb = resolveConfigTargetMb(cfg)
+        val effectiveDur = media?.durationSec ?: FfmpegMath.parsePositiveDouble(cfg.manualDurationInput)
+        val effectiveAudioKbps = if (targetMb != null) {
+            FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, cfg, targetMb)
         } else {
-            null
+            0
         }
-        val shouldDownshift = baseVkbps != null && baseVkbps < FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
-        val newFps = if (!fpsTouched) {
-            if (shouldDownshift) FpsOption.FPS_30 else FpsOption.ORIGINAL
-        } else {
-            currentFps
-        }
-        val shortEdge = if (media?.width != null && media.height != null) {
-            minOf(media.width, media.height)
-        } else null
-        val newResolution = if (!resolutionTouched) {
-            if (shouldDownshift) {
-                if (shortEdge == null || shortEdge >= 720) {
-                    ResolutionOption.P720
-                } else {
-                    ResolutionOption.P480
-                }
-            } else {
-                ResolutionOption.ORIGINAL
-            }
-        } else {
-            currentResolution
-        }
-        return newFps to newResolution
+        val (newFps, newResolution) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media,
+            targetMb = targetMb,
+            durationSec = effectiveDur,
+            audioBitrateKbps = effectiveAudioKbps,
+            codec = cfg.codec,
+            fpsTouched = fpsTouched,
+            resolutionTouched = resolutionTouched,
+            currentFps = cfg.fps,
+            currentResolution = cfg.resolution
+        )
+        return cfg.copy(
+            fps = newFps,
+            resolution = newResolution
+        )
     }
 
     fun updateTargetMb(value: String) {
@@ -431,32 +436,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 cfg.audioBitrateInput
             }
-            val effectiveAudioKbps = if (media?.hasAudio == false) {
-                0
-            } else {
-                FfmpegMath.normalizeAudioBitrate(
-                    newAudio,
-                    FfmpegMath.defaultAudioBitrateForTwoPass(parsedMb ?: 10.0)
-                )
-            }
-            val effectiveDur = media?.durationSec ?: FfmpegMath.parsePositiveDouble(cfg.manualDurationInput)
-            val (newFps, newResolution) = resolveRecommendedFpsAndResolution(
+            val updatedCfg = applyTargetSizeAutoRecommendations(
                 media = media,
-                targetMb = parsedMb,
-                durationSec = effectiveDur,
-                audioBitrateKbps = effectiveAudioKbps,
+                cfg = cfg.copy(
+                    targetMbInput = value,
+                    audioBitrateInput = newAudio
+                ),
                 fpsTouched = state.fpsTouched,
-                resolutionTouched = state.resolutionTouched,
-                currentFps = cfg.fps,
-                currentResolution = cfg.resolution
+                resolutionTouched = state.resolutionTouched
             )
             state.copy(
-                activeConfig = cfg.copy(
-                    targetMbInput = value,
-                    audioBitrateInput = newAudio,
-                    fps = newFps,
-                    resolution = newResolution
-                ),
+                activeConfig = updatedCfg,
                 validationError = null
             )
         }
@@ -465,48 +455,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateManualDuration(value: String) {
         _uiState.update { state ->
             val cfg = state.activeConfig ?: return@update state
-            val media = state.mediaInfo
-            val parsedDur = FfmpegMath.parsePositiveDouble(value)
-            val isTwoPass = cfg.mode == ProcessingMode.DISCORD_20MB ||
-                cfg.mode == ProcessingMode.WHATSAPP_100MB ||
-                cfg.mode == ProcessingMode.GMAIL_25MB ||
-                cfg.mode == ProcessingMode.CUSTOM_SIZE
-            if (!isTwoPass) {
-                return@update state.copy(
-                    activeConfig = cfg.copy(manualDurationInput = value),
-                    validationError = null
-                )
-            }
-            val targetMb = when (cfg.mode) {
-                ProcessingMode.DISCORD_20MB -> 20.0
-                ProcessingMode.WHATSAPP_100MB -> 100.0
-                ProcessingMode.GMAIL_25MB -> 25.0
-                else -> FfmpegMath.parsePositiveDouble(cfg.targetMbInput) ?: 10.0
-            }
-            val abps = if (media?.hasAudio == false) {
-                0
-            } else {
-                FfmpegMath.normalizeAudioBitrate(
-                    cfg.audioBitrateInput,
-                    FfmpegMath.defaultAudioBitrateForTwoPass(targetMb)
-                )
-            }
-            val (newFps, newResolution) = resolveRecommendedFpsAndResolution(
-                media = media,
-                targetMb = targetMb,
-                durationSec = parsedDur,
-                audioBitrateKbps = abps,
+            val updatedCfg = applyTargetSizeAutoRecommendations(
+                media = state.mediaInfo,
+                cfg = cfg.copy(manualDurationInput = value),
                 fpsTouched = state.fpsTouched,
-                resolutionTouched = state.resolutionTouched,
-                currentFps = cfg.fps,
-                currentResolution = cfg.resolution
+                resolutionTouched = state.resolutionTouched
             )
             state.copy(
-                activeConfig = cfg.copy(
-                    manualDurationInput = value,
-                    fps = newFps,
-                    resolution = newResolution
-                ),
+                activeConfig = updatedCfg,
                 validationError = null
             )
         }
@@ -524,8 +480,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 VideoCodecOption.H264 -> BitDepthOption.BIT_8
             }
+            val updatedCfg = applyTargetSizeAutoRecommendations(
+                media = media,
+                cfg = cfg.copy(codec = codec, bitDepth = recommendedBitDepth),
+                fpsTouched = state.fpsTouched,
+                resolutionTouched = state.resolutionTouched
+            )
             state.copy(
-                activeConfig = cfg.copy(codec = codec, bitDepth = recommendedBitDepth),
+                activeConfig = updatedCfg,
                 validationError = null
             )
         }
@@ -541,8 +503,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateFps(fps: FpsOption) {
         _uiState.update { state ->
             val cfg = state.activeConfig ?: return@update state
+            val updatedCfg = applyTargetSizeAutoRecommendations(
+                media = state.mediaInfo,
+                cfg = cfg.copy(fps = fps),
+                fpsTouched = true,
+                resolutionTouched = state.resolutionTouched
+            )
             state.copy(
-                activeConfig = cfg.copy(fps = fps),
+                activeConfig = updatedCfg,
                 fpsTouched = true,
                 validationError = null
             )
@@ -552,8 +520,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateResolution(resolution: ResolutionOption) {
         _uiState.update { state ->
             val cfg = state.activeConfig ?: return@update state
+            val updatedCfg = applyTargetSizeAutoRecommendations(
+                media = state.mediaInfo,
+                cfg = cfg.copy(resolution = resolution),
+                fpsTouched = state.fpsTouched,
+                resolutionTouched = true
+            )
             state.copy(
-                activeConfig = cfg.copy(resolution = resolution),
+                activeConfig = updatedCfg,
                 resolutionTouched = true,
                 validationError = null
             )
@@ -567,42 +541,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAudioBitrate(value: String) {
         _uiState.update { state ->
             val cfg = state.activeConfig ?: return@update state
-            val media = state.mediaInfo
-            val isTwoPass = cfg.mode == ProcessingMode.DISCORD_20MB ||
-                cfg.mode == ProcessingMode.WHATSAPP_100MB ||
-                cfg.mode == ProcessingMode.GMAIL_25MB ||
-                cfg.mode == ProcessingMode.CUSTOM_SIZE
-            if (!isTwoPass) {
-                return@update state.copy(
-                    activeConfig = cfg.copy(audioBitrateInput = value),
-                    audioBitrateTouched = true,
-                    validationError = null
-                )
-            }
-            val targetMb = when (cfg.mode) {
-                ProcessingMode.DISCORD_20MB -> 20.0
-                ProcessingMode.WHATSAPP_100MB -> 100.0
-                ProcessingMode.GMAIL_25MB -> 25.0
-                else -> FfmpegMath.parsePositiveDouble(cfg.targetMbInput) ?: 10.0
-            }
-            val dur = media?.durationSec ?: FfmpegMath.parsePositiveDouble(cfg.manualDurationInput)
-            val abps = if (media?.hasAudio == false) 0 else FfmpegMath.normalizeAudioBitrate(value, 128)
-            val (newFps, newResolution) = resolveRecommendedFpsAndResolution(
-                media = media,
-                targetMb = targetMb,
-                durationSec = dur,
-                audioBitrateKbps = abps,
+            val updatedCfg = applyTargetSizeAutoRecommendations(
+                media = state.mediaInfo,
+                cfg = cfg.copy(audioBitrateInput = value),
                 fpsTouched = state.fpsTouched,
-                resolutionTouched = state.resolutionTouched,
-                currentFps = cfg.fps,
-                currentResolution = cfg.resolution
+                resolutionTouched = state.resolutionTouched
             )
             state.copy(
-                activeConfig = cfg.copy(
-                    audioBitrateInput = value,
-                    fps = newFps,
-                    resolution = newResolution
-                ),
+                activeConfig = updatedCfg,
                 audioBitrateTouched = true,
                 validationError = null
             )
