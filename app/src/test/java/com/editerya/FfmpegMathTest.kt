@@ -1,6 +1,7 @@
 package com.editerya
 
 import com.editerya.domain.BitDepthOption
+import com.editerya.domain.EnglishStrings
 import com.editerya.domain.FfmpegMath
 import com.editerya.domain.FpsOption
 import com.editerya.domain.KeyframePointResult
@@ -13,6 +14,7 @@ import com.editerya.domain.TrimCutStrategy
 import com.editerya.domain.TrimScanState
 import com.editerya.domain.TrimSubMode
 import com.editerya.domain.TrimTimeChoice
+import com.editerya.domain.TurkishStrings
 import com.editerya.domain.VideoCodecOption
 import android.net.Uri
 import org.junit.Assert.assertEquals
@@ -1357,6 +1359,38 @@ class FfmpegMathTest {
         assertFalse(FfmpegMath.shouldRecommend30Fps720p(700, VideoCodecOption.H264, 600.0))
         assertFalse(FfmpegMath.shouldRecommend30Fps720p(850, VideoCodecOption.H265, 900.0))
         assertEquals(700, FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS)
+
+        // 4K 30fps at 2895k is >= 700k, so it must recommend 1080p via BPP copy (never "below 700k")
+        assertTrue(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 2895,
+                codec = VideoCodecOption.H264,
+                durationSec = 26.0,
+                width = 3840,
+                height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0
+            )
+        )
+        assertFalse(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 2895,
+                codec = VideoCodecOption.H264,
+                durationSec = 26.0,
+                width = 3840,
+                height = 2160,
+                resolution = ResolutionOption.P1080,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0
+            )
+        )
+        listOf(TurkishStrings, EnglishStrings).forEach { strings ->
+            val msg = strings.recommendLowerResFpsText(2895, "1080p")
+            assertTrue(msg.contains("2895k"))
+            assertTrue(msg.contains("1080p"))
+            assertFalse(msg.contains("700k"))
+        }
     }
 
     @Test

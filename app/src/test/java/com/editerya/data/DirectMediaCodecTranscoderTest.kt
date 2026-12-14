@@ -207,4 +207,14 @@ class DirectMediaCodecTranscoderTest {
             )
         )
     }
+
+    @Test
+    fun alignDimensionEnforcesHardwareEncoderStrideAlignment() {
+        assertEquals(1920, DirectTranscodeMath.alignDimension(1920, 16))
+        assertEquals(1072, DirectTranscodeMath.alignDimension(1080, 16))
+        assertEquals(1080, DirectTranscodeMath.alignDimension(1080, 2))
+        assertEquals(720, DirectTranscodeMath.alignDimension(720, 16))
+        assertEquals(1280, DirectTranscodeMath.alignDimension(1283, 8))
+        assertEquals(16, DirectTranscodeMath.alignDimension(7, 2))
+    }
 }

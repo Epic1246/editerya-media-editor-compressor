@@ -284,7 +284,8 @@ fun FpsAndResolutionSection(
     onSelectFps: (FpsOption) -> Unit,
     onSelectResolution: (ResolutionOption) -> Unit,
     recommend30Fps720p: Boolean = false,
-    calculatedVideoBitrateKbps: Int? = null
+    calculatedVideoBitrateKbps: Int? = null,
+    recommendedTargetLabel: String? = null
 ) {
     val strings = LocalAppStrings.current
     val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
@@ -311,13 +312,23 @@ fun FpsAndResolutionSection(
 
     val needs30FpsOr720p = selectedFps != FpsOption.FPS_30 ||
         (selectedResolution != ResolutionOption.P720 && selectedResolution != ResolutionOption.P480)
+    val isStrictlyBelow700k = calculatedVideoBitrateKbps != null &&
+        calculatedVideoBitrateKbps < FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
+    val showBanner = recommend30Fps720p && calculatedVideoBitrateKbps != null &&
+        (isStrictlyBelow700k || !recommendedTargetLabel.isNullOrBlank())
 
     ConfigSectionCard(
         title = strings.fpsResSectionTitle,
         subtitle = strings.fpsResSectionSub
     ) {
-        if (recommend30Fps720p && calculatedVideoBitrateKbps != null) {
-            val isWarning = needs30FpsOr720p
+        if (showBanner && calculatedVideoBitrateKbps != null) {
+            val isWarning = if (isStrictlyBelow700k) needs30FpsOr720p else true
+            val bannerText = when {
+                !isStrictlyBelow700k && !recommendedTargetLabel.isNullOrBlank() ->
+                    strings.recommendLowerResFpsText(calculatedVideoBitrateKbps, recommendedTargetLabel)
+                isWarning -> strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
+                else -> strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)
+            }
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -352,11 +363,7 @@ fun FpsAndResolutionSection(
                             .size(16.dp)
                     )
                     Text(
-                        text = if (isWarning) {
-                            strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
-                        } else {
-                            strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)
-                        },
+                        text = bannerText,
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                         color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSecondaryContainer
                     )

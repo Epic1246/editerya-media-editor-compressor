@@ -95,7 +95,7 @@ class Media3TurboEngineTest {
             aacCaps = defaultAudioCaps()
         )
         assertTrue(plan.isTargetSizeMode)
-        assertFalse("Target-size MediaCodec must prefer VBR over blocky CBR", plan.useCbr)
+        assertTrue("Non-MediaTek target-size MediaCodec should use single-pass CBR when supported", plan.useCbr)
         assertTrue(plan.forceAudioReencode)
         assertEquals(128_000, plan.audioBitrateBps)
         val projectedBytes = ((plan.videoBitrateBps + plan.audioBitrateBps).toDouble() / 8.0) * 60.0
@@ -585,6 +585,29 @@ class Media3TurboEngineTest {
             null,
             Media3TurboEngine.resolvePreferredSdrProfileLevel("video/avc", -1, -1)
         )
+
+        // Resolution/FPS-safe SDR level must cap oversized AVC Level 6.2 down to spec levels
+        val avcLevel62 = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel62
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to
+                android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel41,
+            Media3TurboEngine.resolveSafeSdrProfileLevel("video/avc", 1920, 1080, 30, avcLevel62, -1)
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to
+                android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel42,
+            Media3TurboEngine.resolveSafeSdrProfileLevel("video/avc", 1920, 1080, 60, avcLevel62, -1)
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to
+                android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel51,
+            Media3TurboEngine.resolveSafeSdrProfileLevel("video/avc", 3840, 2160, 30, avcLevel62, -1)
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to
+                android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel52,
+            Media3TurboEngine.resolveSafeSdrProfileLevel("video/avc", 3840, 2160, 60, avcLevel62, -1)
+        )
     }
 
     @Test
@@ -606,10 +629,10 @@ class Media3TurboEngineTest {
             hwCaps = defaultVideoCaps(supportsCbr = true),
             aacCaps = defaultAudioCaps()
         )
-        assertFalse("Target-size plan must use hardware VBR for clean detail", plan60s.useCbr)
+        assertTrue("Non-MediaTek target-size plan should use single-pass hardware CBR", plan60s.useCbr)
         assertTrue(
-            "Expected healthy VBR bitrate >= 2.15 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
-            plan60s.videoBitrateBps >= 2_150_000
+            "Expected healthy CBR bitrate >= 2.30 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
+            plan60s.videoBitrateBps >= 2_300_000
         )
         val projected60s = ((plan60s.videoBitrateBps + plan60s.audioBitrateBps).toDouble() / 8.0) * 60.0
         assertTrue("Expected projected bytes ($projected60s) strictly below 20,000,000", projected60s < 20_000_000.0)
@@ -637,8 +660,12 @@ class Media3TurboEngineTest {
             plan60sHighAudio.videoBitrateBps < plan60sLowAudio.videoBitrateBps
         )
 
-        // Since plan60s is already VBR, computeVbrFallbackBitrateBps keeps the planned VBR bitrate intact
-        assertEquals(plan60s.videoBitrateBps, Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s))
+        // VBR fallback from CBR applies a safety trim so VBR stays under targetMb
+        val vbrFallback = Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s)
+        assertTrue(
+            "Expected VBR fallback ($vbrFallback) strictly below CBR plan (${plan60s.videoBitrateBps})",
+            vbrFallback < plan60s.videoBitrateBps
+        )
     }
 
     @Test
@@ -682,7 +709,7 @@ class Media3TurboEngineTest {
             syncedHeavierAudio.videoBitrateBps < basePlan.videoBitrateBps
         )
 
-        // 2) Self-calibrating overshoot guard: 9.8 MB output needs NO retry (returns null)
+        // 2) Self-calibrating overshoot helper: 9.8 MB output needs NO retry (returns null)
         assertEquals(
             null,
             Media3TurboEngine.computeOvershootCorrectedVideoBitrateBps(
@@ -712,13 +739,20 @@ class Media3TurboEngineTest {
     @Test
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun turboEightBitAlwaysUsesOpenGlToneMappingAndTenBitKeepsHdr() {
+        // HDR source -> 8-bit SDR uses OpenGL tone-mapping
         assertEquals(
             androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
-            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = false)
+            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = false, sourceIsHdr = true)
         )
+        // Standard 8-bit SDR source keeps HDR_MODE_KEEP_HDR (avoids unnecessary GL tone-mapping shader)
         assertEquals(
             androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR,
-            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = true)
+            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = false, sourceIsHdr = false)
+        )
+        // 10-bit HEVC target always keeps HDR
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR,
+            Media3TurboEngine.resolveCompositionHdrMode(wants10BitHevc = true, sourceIsHdr = true)
         )
     }
 
@@ -808,7 +842,7 @@ class Media3TurboEngineTest {
     }
 
     @Test
-    fun exhaustiveTargetSizeMatrixNeverOvershootsAndAlwaysUsesVbrAcrossResolutionsAndCodecs() {
+    fun exhaustiveTargetSizeMatrixNeverOvershootsAcrossNonMtkCbrAndMtkVbr() {
         val targets = listOf(1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 100.0)
         val durations = listOf(15.0, 60.0, 120.0, 240.0)
         val profiles = listOf(
@@ -817,7 +851,8 @@ class Media3TurboEngineTest {
             Triple(1920, 1080, 30.0),
             Triple(1280, 720, 30.0)
         )
-        val caps = defaultVideoCaps(supportsCbr = true).copy(minBitrateBps = 64_000)
+        val qcomCaps = defaultVideoCaps(supportsCbr = true).copy(minBitrateBps = 64_000)
+        val mtkCaps = qcomCaps.copy(codecName = "c2.mtk.avc.encoder", isMediaTekEncoder = true)
         val aac = defaultAudioCaps()
 
         for (targetMb in targets) {
@@ -843,12 +878,20 @@ class Media3TurboEngineTest {
                             sourceAudioSampleRate = 48_000,
                             sourceVideoFps = fps
                         )
-                        val turboPlan = Media3TurboEngine.computeTurboBitratePlan(media, cfg, probe, caps, aac)
-                        assertFalse("VBR must always be active for target=$targetMb dur=$dur", turboPlan.useCbr)
-                        val turboBytes = ((turboPlan.videoBitrateBps + turboPlan.audioBitrateBps).toDouble() / 8.0) * dur
+                        val qcomPlan = Media3TurboEngine.computeTurboBitratePlan(media, cfg, probe, qcomCaps, aac)
+                        assertTrue("Non-MTK CBR must be active for target=$targetMb dur=$dur", qcomPlan.useCbr)
+                        val qcomBytes = ((qcomPlan.videoBitrateBps + qcomPlan.audioBitrateBps).toDouble() / 8.0) * dur
                         assertTrue(
-                            "Turbo projected $turboBytes bytes >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
-                            turboBytes < targetMb * 1_000_000.0
+                            "Turbo CBR projected $qcomBytes bytes >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
+                            qcomBytes < targetMb * 1_000_000.0
+                        )
+
+                        val mtkPlan = Media3TurboEngine.computeTurboBitratePlan(media, cfg, probe, mtkCaps, aac)
+                        assertFalse("MTK VBR must be active for target=$targetMb dur=$dur", mtkPlan.useCbr)
+                        val mtkBytes = ((mtkPlan.videoBitrateBps + mtkPlan.audioBitrateBps).toDouble() / 8.0) * dur
+                        assertTrue(
+                            "Turbo MTK VBR projected $mtkBytes bytes >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
+                            mtkBytes < targetMb * 1_000_000.0
                         )
 
                         val effAudio = com.editerya.domain.FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, cfg, targetMb)

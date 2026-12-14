@@ -133,6 +133,17 @@ internal object DirectTranscodeMath {
         }
     }
 
+    /**
+     * Aligns an encoded dimension downward to the hardware encoder's required stride multiple
+     * (minimum 2 for YUV 4:2:0) so hardware encoders never produce horizontal stride skew.
+     */
+    fun alignDimension(value: Int, alignment: Int): Int {
+        val safeAlign = alignment.coerceIn(2, 64).let { if (it % 2 == 0) it else it + 1 }
+        val safeVal = value.coerceAtLeast(maxOf(16, safeAlign))
+        val aligned = (safeVal / safeAlign) * safeAlign
+        return aligned.coerceAtLeast(maxOf(16, safeAlign))
+    }
+
     private fun readIntOrNull(format: MediaFormat, key: String): Int? =
         if (format.containsKey(key)) runCatching { format.getInteger(key) }.getOrNull() else null
 }
@@ -219,7 +230,9 @@ data class DirectTranscodeRequest(
     val hdrPeakNits: Double = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS,
     val preEncodedAudioFile: File? = null,
     val preEncodedSharedBaselineUs: Long? = null,
-    val iFrameIntervalSec: Int = 2
+    val iFrameIntervalSec: Int = 2,
+    val widthAlignment: Int = 2,
+    val heightAlignment: Int = 2
 )
 
 /**
@@ -702,8 +715,8 @@ internal object DirectMediaCodecTranscoder {
             val isRotated = rotation == 90 || rotation == 270
             val rawEncW = if (isRotated) request.targetDisplayHeight else request.targetDisplayWidth
             val rawEncH = if (isRotated) request.targetDisplayWidth else request.targetDisplayHeight
-            val encW = makeEven(rawEncW.coerceAtLeast(16))
-            val encH = makeEven(rawEncH.coerceAtLeast(16))
+            val encW = DirectTranscodeMath.alignDimension(rawEncW, request.widthAlignment)
+            val encH = DirectTranscodeMath.alignDimension(rawEncH, request.heightAlignment)
             val safeFps = request.targetFps.coerceIn(15, 120)
 
             // Select video track early so we can peek its initial PTS for untrimmed A/V sync baseline
@@ -1369,16 +1382,16 @@ internal object DirectMediaCodecTranscoder {
             throw lastErr ?: IllegalStateException("10-bit HEVC hardware encoder configuration failed")
         }
 
-        // For 8-bit H.264, explicitly request AVCProfileHigh (CABAC + 8x8 DCT) so hardware
-        // encoders never silently fall back to Baseline (CAVLC 4x4, noticeably blockier).
-        // For 8-bit H.265, explicitly request HEVCProfileMain when level is known.
-        val preferredProfileLevel: Pair<Int, Int>? = when {
-            videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) && highestAvcHighLevel > 0 ->
-                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to highestAvcHighLevel
-            videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) && highestHevcMainLevel > 0 ->
-                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain to highestHevcMainLevel
-            else -> null
-        }
+        // For 8-bit H.264, explicitly request AVCProfileHigh (CABAC + 8x8 DCT) paired with a
+        // resolution/FPS-appropriate spec level (never forcing e.g. Level 6.2 on 1080p/4K).
+        val preferredProfileLevel: Pair<Int, Int>? = Media3TurboEngine.resolveSafeSdrProfileLevel(
+            videoMime = videoMime,
+            width = width,
+            height = height,
+            fps = fps,
+            highestAvcHighLevel = highestAvcHighLevel,
+            highestHevcMainLevel = highestHevcMainLevel
+        )
 
         val sdrAttempts = buildList<Triple<Int?, Int?, Int?>> {
             if (useCbr) {
@@ -2039,7 +2052,6 @@ internal object DirectMediaCodecTranscoder {
         private val yuvOffsetHandle: Int
         private val colorModeHandle: Int
         private val peakNitsHandle: Int
-        private val downscaleStepHandle: Int
         private val ditherStrengthHandle: Int
 
         private val surfaceTexture: SurfaceTexture
@@ -2093,7 +2105,6 @@ internal object DirectMediaCodecTranscoder {
                 yuvOffsetHandle = GLES20.glGetUniformLocation(program, "uYuvOffset")
                 colorModeHandle = GLES20.glGetUniformLocation(program, "uColorMode")
                 peakNitsHandle = GLES20.glGetUniformLocation(program, "uPeakNits")
-                downscaleStepHandle = GLES20.glGetUniformLocation(program, "uDownscaleStep")
                 ditherStrengthHandle = GLES20.glGetUniformLocation(program, "uDitherStrength")
 
                 val textures = IntArray(1)
@@ -2106,8 +2117,12 @@ internal object DirectMediaCodecTranscoder {
                 GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+                // Match the hardware decoder's native coded dimensions (never downscaled encW x encH)
+                // so DMA-BUF stride / crop rectangles stay intact on Qualcomm Adreno & ARM Mali.
+                val bufferW = sourceCodedWidth.coerceAtLeast(16)
+                val bufferH = sourceCodedHeight.coerceAtLeast(16)
                 createdSt = SurfaceTexture(textureId).apply {
-                    setDefaultBufferSize(width, height)
+                    setDefaultBufferSize(bufferW, bufferH)
                     setOnFrameAvailableListener(this@CodecOutputSurface, callbackHandler)
                 }
                 surfaceTexture = createdSt
@@ -2194,22 +2209,6 @@ internal object DirectMediaCodecTranscoder {
             if (peakNitsHandle >= 0) {
                 GLES20.glUniform1f(peakNitsHandle, hdrPeakNits.coerceIn(300f, 4000f))
             }
-            if (downscaleStepHandle >= 0) {
-                // Enable 4-tap bilinear box supersampling (16 source pixels/fragment) whenever
-                // downscaling > 1.35x (e.g. 4K->1080p/720p, 1080p->720p) to eliminate external-OES
-                // aliasing shimmer that otherwise starves hardware encoders into macroblocking.
-                val needsDownscaleFilter =
-                    sourceCodedWidth > (outWidth * 1.35f) || sourceCodedHeight > (outHeight * 1.35f)
-                if (needsDownscaleFilter && outWidth > 0 && outHeight > 0) {
-                    GLES20.glUniform2f(
-                        downscaleStepHandle,
-                        0.25f / outWidth.toFloat(),
-                        0.25f / outHeight.toFloat()
-                    )
-                } else {
-                    GLES20.glUniform2f(downscaleStepHandle, 0f, 0f)
-                }
-            }
             if (ditherStrengthHandle >= 0) {
                 GLES20.glUniform1f(ditherStrengthHandle, ditherStrength)
             }
@@ -2267,17 +2266,8 @@ internal object DirectMediaCodecTranscoder {
                 precision highp float;
                 varying vec2 vTextureCoord;
                 uniform samplerExternalOES sTexture;
-                uniform vec2 uDownscaleStep;
                 void main() {
-                    if (uDownscaleStep.x > 0.0) {
-                        vec4 s = texture2D(sTexture, vTextureCoord + vec2(-uDownscaleStep.x, -uDownscaleStep.y))
-                               + texture2D(sTexture, vTextureCoord + vec2( uDownscaleStep.x, -uDownscaleStep.y))
-                               + texture2D(sTexture, vTextureCoord + vec2(-uDownscaleStep.x,  uDownscaleStep.y))
-                               + texture2D(sTexture, vTextureCoord + vec2( uDownscaleStep.x,  uDownscaleStep.y));
-                        gl_FragColor = s * 0.25;
-                    } else {
-                        gl_FragColor = texture2D(sTexture, vTextureCoord);
-                    }
+                    gl_FragColor = texture2D(sTexture, vTextureCoord);
                 }
             """
 
@@ -2300,18 +2290,9 @@ internal object DirectMediaCodecTranscoder {
                 precision highp float;
                 in vec2 vTextureCoord;
                 uniform samplerExternalOES sTexture;
-                uniform vec2 uDownscaleStep;
                 out vec4 fragColor;
                 void main() {
-                    if (uDownscaleStep.x > 0.0) {
-                        vec4 s = texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x, -uDownscaleStep.y))
-                               + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x, -uDownscaleStep.y))
-                               + texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x,  uDownscaleStep.y))
-                               + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x,  uDownscaleStep.y));
-                        fragColor = s * 0.25;
-                    } else {
-                        fragColor = texture(sTexture, vTextureCoord);
-                    }
+                    fragColor = texture(sTexture, vTextureCoord);
                 }
             """.trimIndent()
 
@@ -2321,7 +2302,6 @@ internal object DirectMediaCodecTranscoder {
                 precision highp float;
                 in vec2 vTextureCoord;
                 uniform samplerExternalOES sTexture;
-                uniform vec2 uDownscaleStep;
                 uniform float uDitherStrength;
                 out vec4 fragColor;
                 float ign(vec2 p) {
@@ -2329,15 +2309,7 @@ internal object DirectMediaCodecTranscoder {
                     return fract(magic.z * fract(dot(p, magic.xy)));
                 }
                 void main() {
-                    vec4 c;
-                    if (uDownscaleStep.x > 0.0) {
-                        c = (texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x, -uDownscaleStep.y))
-                           + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x, -uDownscaleStep.y))
-                           + texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x,  uDownscaleStep.y))
-                           + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x,  uDownscaleStep.y))) * 0.25;
-                    } else {
-                        c = texture(sTexture, vTextureCoord);
-                    }
+                    vec4 c = texture(sTexture, vTextureCoord);
                     if (uDitherStrength > 0.01) {
                         float n1 = ign(gl_FragCoord.xy);
                         float n2 = ign(gl_FragCoord.xy + vec2(5.588238, 11.176476));
@@ -2535,20 +2507,11 @@ internal object DirectMediaCodecTranscoder {
                 uniform vec3 uYuvOffset;
                 uniform int uColorMode;
                 uniform float uPeakNits;
-                uniform vec2 uDownscaleStep;
                 uniform float uDitherStrength;
                 out vec4 fragColor;
                 $STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS
                 void main() {
-                    vec3 srcYuv;
-                    if (uDownscaleStep.x > 0.0) {
-                        srcYuv = (texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x, -uDownscaleStep.y)).xyz
-                                + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x, -uDownscaleStep.y)).xyz
-                                + texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x,  uDownscaleStep.y)).xyz
-                                + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x,  uDownscaleStep.y)).xyz) * 0.25;
-                    } else {
-                        srcYuv = texture(sTexture, vTextureCoord).xyz;
-                    }
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
                     vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
                     vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
                     fragColor = vec4(sdr709, 1.0);
@@ -2563,21 +2526,11 @@ internal object DirectMediaCodecTranscoder {
                 uniform samplerExternalOES sTexture;
                 uniform int uColorMode;
                 uniform float uPeakNits;
-                uniform vec2 uDownscaleStep;
                 uniform float uDitherStrength;
                 out vec4 fragColor;
                 $STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS
                 void main() {
-                    vec3 elecRgb2020;
-                    if (uDownscaleStep.x > 0.0) {
-                        vec3 s = texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x, -uDownscaleStep.y)).rgb
-                               + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x, -uDownscaleStep.y)).rgb
-                               + texture(sTexture, vTextureCoord + vec2(-uDownscaleStep.x,  uDownscaleStep.y)).rgb
-                               + texture(sTexture, vTextureCoord + vec2( uDownscaleStep.x,  uDownscaleStep.y)).rgb;
-                        elecRgb2020 = clamp(s * 0.25, 0.0, 1.0);
-                    } else {
-                        elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
-                    }
+                    vec3 elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
                     vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
                     fragColor = vec4(sdr709, 1.0);
                 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.4.19
+- **Permanent Fix for MediaCodec Double-Encode, 3% Reset & Corrupted Horizontal-Line Output (`Media3TurboEngine`, `DirectMediaCodecTranscoder`):**
+  - **Eliminated 3% → 0% Tier 1 Crash & Fallback:** Migrated Media3 1.11.1 `Composition` construction to explicit track-typed `EditedMediaItemSequence.withVideoFrom` / `withAudioAndVideoFrom` (matching `setRemoveAudio(true)` on Audio-First jobs), restored `Composition.HDR_MODE_KEEP_HDR` on standard 8-bit SDR inputs, cleared non-HDR `ColorInfo` in `TurboEncoderFactory.prepareVideoFormat`, restored a 2-second GOP (`iFrameInterval = 2s`), and stopped forcing oversized device maximum levels (such as `AVCLevel62`) into `DefaultEncoderFactory` / `CleanHardwareEncoderFactory` / `DirectMediaCodecTranscoder` (adding `resolveSafeSdrProfileLevel` capped to resolution/FPS spec levels).
+  - **Eliminated 100% → 0% Full Second Encode Pass:** Removed the `enforceTargetSizeLimit` overshoot re-encode loop and restored proven single-pass **hardware CBR** (`BITRATE_MODE_CBR`, `0.960` usable budget margin) on non-MediaTek chips with clean in-place **hardware VBR** (`0.910` margin) fallback on MediaTek / non-CBR encoders, keeping zero `KEY_OPERATING_RATE` VPU throttling for high perceptual quality in strictly ONE pass.
+  - **Eliminated Horizontal-Line & Pixel Corruption in `DirectMediaCodecTranscoder`:** Removed the broken `uDownscaleStep` 4-tap manual OES/YUV coordinate offset sampling from all 5 OpenGL ES fragment shaders (which sampled outside the `uSTMatrix` crop rect into raw DMA-BUF stride padding), fixed decoder `SurfaceTexture.setDefaultBufferSize` to use native coded dimensions (`sourceCodedWidth × sourceCodedHeight`) instead of downscaled encoder dimensions, and aligned encoded dimensions to hardware `widthAlignment`/`heightAlignment` (`DirectTranscodeMath.alignDimension`).
+- **Accurate Low-BPP Resolution/FPS Warning & Clean Inline MediaCodec Bitrate Caption (`AppLocalization`, `EncoderControls`, `ModeConfigScreen`):**
+  - Fixed false `"Video bit hızı 700k altına düşüyor"` / `"below 700k"` warnings when effective bitrate is `≥ 700k` on high-resolution/high-FPS sources (e.g., 4K at `2895k`) by showing targeted resolution/FPS advice (`recommendLowerResFpsText`).
+  - Removed the separate MediaCodec/budget-quality/resolution row from `TwoPassTargetSummaryCard` and placed a compact `SpaceGroteskFontFamily` `10sp` `MediaCodec ${turboVkbps}k` caption cleanly above the dynamic video bitrate readout.
+
 ## v2.4.18
 - **14px S-Curved Play-Triangle App Icon Refinement (Adaptive + Legacy Densities):**
   - Thickened the play-triangle outline along the sharpened pencil seam to `14px` while preserving the original subtle S-curved peeling contour and keeping all background, wood-grain, pencil-barrel, and graphite-highlight pixels bit-identical (`drawable-nodpi/ic_launcher_editorial_pencil.png` + all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and round launcher assets).

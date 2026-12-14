@@ -235,6 +235,7 @@ interface AppStrings {
     val fpsResSectionSub: String
     val recommend30Fps720pText: (vkbps: Int) -> String
     val recommend30Fps720pAppliedText: (vkbps: Int) -> String
+    val recommendLowerResFpsText: (vkbps: Int, recommendedTarget: String) -> String
     val fpsOriginalLabel: String
     val fpsKeepSub: String
     val targetResolutionLabel: String
@@ -867,6 +868,7 @@ object TurkishStrings : AppStrings {
     override val fpsResSectionSub = "Akıllı oran motoru: Uzun dikey (9:21–9:16), kare/4:3/4:5, 16:10/16:9, Sinema (21:9/32:9) ve anamorfik SAR otomatik ayarlanır"
     override val recommend30Fps720pText: (Int) -> String = { vkbps -> "Video bit hızı 700k altına düşüyor (${vkbps}k). Daha net görüntü için 30 FPS ve 720p tavsiye edilir." }
     override val recommend30Fps720pAppliedText: (Int) -> String = { vkbps -> "Video bit hızı 700k altına düştüğü için (${vkbps}k) daha net görüntü adına 30 FPS ve 720p otomatik seçildi." }
+    override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Bu çözünürlük/FPS için video bit hızı düşük (${vkbps}k). Daha net görüntü için $rec tavsiye edilir." }
     override val fpsOriginalLabel = "Orijinal FPS"
     override val fpsKeepSub = "Koru"
     override val targetResolutionLabel = "Hedef Çözünürlük"
@@ -1557,6 +1559,7 @@ object EnglishStrings : AppStrings {
     override val fpsResSectionSub = "Smart aspect engine: Tall vertical (9:21–9:16), square/4:3/4:5, 16:10/16:9, Cinema (21:9/32:9) & anamorphic SAR auto-detected"
     override val recommend30Fps720pText: (Int) -> String = { vkbps -> "Video bitrate drops below 700k (${vkbps}k). 30 FPS and 720p are recommended for cleaner sharpness." }
     override val recommend30Fps720pAppliedText: (Int) -> String = { vkbps -> "Video bitrate dropped below 700k (${vkbps}k), so 30 FPS and 720p were pre-selected for cleaner sharpness." }
+    override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Video bitrate is low for this resolution/FPS (${vkbps}k). $rec is recommended for cleaner sharpness." }
     override val fpsOriginalLabel = "Original FPS"
     override val fpsKeepSub = "Keep"
     override val targetResolutionLabel = "Target Resolution"
