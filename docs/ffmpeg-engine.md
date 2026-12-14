@@ -17,8 +17,8 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 
 ## Encoding Invariants (`FfmpegMath.kt`)
 
-### 1. Adaptive 2-Pass ABR & VFR Ratecontrol
-- Target-size modes (`DISCORD_20MB`, `WHATSAPP_100MB`, `GMAIL_25MB`, `CUSTOM_SIZE`) reserve a container overhead factor and split remaining bitrate across video and AAC audio with stress-tier resolution/audio clamping.
+### 1. Adaptive 2-Pass ABR, 10-Tier Anti-Overshoot & VFR Ratecontrol
+- Target-size modes (`DISCORD_20MB`, `WHATSAPP_100MB`, `GMAIL_25MB`, `CUSTOM_SIZE`) reserve a container overhead factor and split remaining bitrate across video and AAC audio using a **10-tier anti-overshoot** BPP ladder (`recommendTargetSizeFpsAndResolution` / `computeTargetSizePlan`) with sharpened crispness floors (`0.023` BPP for 1080p, `0.014` for 720p, `0.026` for `>35 fps`; H.265 modeled at `1.35×` efficiency). Any axis (resolution or FPS) manually selected by the user is strictly preserved while the untouched axis and video bitrate recalculate automatically whenever target MB, codec, audio bitrate, resolution, or FPS changes.
 - When `FpsOption.ORIGINAL` is selected, both Pass 1 (`/dev/null`) and Pass 2 use `-fps_mode vfr` so frame counts and 2-pass stats indices match exactly.
 - For VFR inputs where `r_frame_rate` diverges >3% from average playback FPS (`MediaInfo.hasVfrRateMismatch`), `libx265` 2-Pass appends `:fps=<avg>` to `-x265-params` so ratecontrol matches real playback duration.
 
@@ -26,16 +26,17 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 - 4-way symmetric scaling prevents both portrait and ultrawide (e.g. `3840x1600`) pixel-count overflows while guaranteeing even dimensions (`-2` or `scale=trunc(iw/2)*2:trunc(ih/2)*2`).
 - Anamorphic inputs (`SAR != 1:1`, >2% deviation) normalize to square pixels (`scale=<outW>:<outH>,setsar=1`).
 
-### 3. Closed-GOP `libx265`, 10-Bit HDR10 VUI+SEI, and Automatic 10-Bit → 8-Bit Color Preservation
+### 3. Closed-GOP `libx265`, 10-Bit HDR10 VUI+SEI, and Fast Pure-YUV 10-Bit → 8-Bit Color Compensation
 - Every `libx265` encode emits `-profile:v main10` (`BIT_10`) or `-profile:v main` (`BIT_8`) and `open-gop=0:repeat-headers=1` in `-x265-params` (0% speed penalty; ensures Android `MediaCodec` hardware decoders initialize and seek reliably).
 - `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, HDR10 `side_data_list` (`Mastering display metadata` → `master-display=...`, `Content light level metadata` → `max-cll=...`), and Dolby Vision (`dovi`) side-data. Whenever a 10/12-bit source omits `color_transfer`/`color_primaries`/`color_space` in container headers, a lightweight ~3 ms `MediaExtractor` fallback (`probeVideoColorWithExtractor`) recovers bitstream colorimetry automatically.
 - **10-bit HEVC (`BIT_10`) outputs:** Preserve valid container and x265 VUI color flags plus HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG (`atc-sei=18`) at 0% speed cost.
-- **Automatic 10-bit/12-bit → 8-bit (`BIT_8`) Studio color accuracy (`HdrSdrColorScience` + `buildColorAndHdrPlan`, verified at runtime via real ~15 ms 1-frame 10-bit PQ null tests in `FfmpegEngine.probeEncoderCapabilities` rather than FFmpeg 9 `-h` stdout parsing, slice-threaded across all cores via `-filter_threads 0`, folding numeric resizes directly into `zscale=w=…:h=…:f=spline36:` in full 16-bit/float precision instead of pre-scaling in `swscale`, and always running before hardsub rendering):**
-  - **10-bit HDR (`needsHdrToSdrTonemap` — PQ `smpte2084`, HLG `arib-std-b67`, Dolby Vision, Mastering Display / MaxCLL, or untagged 10-bit BT.2020):**
-    - **Primary Studio 3D LUT Path (`lut3dSupportsHdrTonemap`):** Generates a 65×65×65 Adobe `.cube` 3D LUT in `workDir` (`HdrSdrColorScience.writeStudioHdrToSdrCubeLut` — exact ITU-R BT.2390-9 EETF anchored at 203-nit ITU-R BT.2408 diffuse white, soft hue-preserving BT.2020 → BT.709 gamut compression, Stevens/Hunt perceptual contrast & saturation, exact BT.709 OETF; matching MediaCodec pixel-for-pixel) and runs `zscale=[w=…:h=…:f=spline36:]min=…:rin=…:m=gbr:r=pc,format=gbrp16le,lut3d=file='…':interp=tetrahedral,zscale=pin=bt709:tin=bt709:min=gbr:rin=pc:p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p` + complete BT.709 VUI tags.
-    - **Calibrated Mobius Fallback / Preview Path:** Runs `zscale=[w=…:h=…:f=spline36:]tin=…:min=…:pin=…:rin=…:t=linear:npl=203,format=gbrpf32le,tonemap=tonemap=mobius:param=0.50:desat=0:peak=<peak/203>,zscale=p=bt709:t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p,eq=contrast=1.06:saturation=1.12:gamma=0.97` (BT.2408 `npl=203`, tone-mapping in BT.2020 linear before BT.709 gamut conversion, calibrated `peak`, Floyd-Steinberg error-diffusion dithering).
-  - **10-bit Wide-Gamut SDR (`isWideGamutSdr` — BT.2020 primaries/matrix with an explicit SDR transfer curve):** Performs linear BT.2020 → BT.709 gamut mapping + `d=error_diffusion` without HDR luminance compression.
-  - **10-bit/12-bit Standard SDR → 8-bit SDR:** Applies Floyd-Steinberg error-diffusion dithering (`zscale=d=error_diffusion,format=yuv420p`) plus complete BT.709 VUI tags (`primaries` + `trc` + `colorspace` + `range`) so players never fall back to BT.601 or banded bit-truncation.
+- **Fast Pure-YUV 10-Bit/12-Bit → 8-Bit (`BIT_8`) Compensation (`HdrSdrColorScience.buildFastFfmpegHdrEqFilter` + `buildColorAndHdrPlan`):**
+  - *Real-Device Finding:* While MediaCodec's OpenGL ES 3.0 Studio ITU-R BT.2390-9 shader preserved vivid HDR → SDR colors on hardware encodes, software FFmpeg's `zscale` + `lut3d` / `tonemap=mobius` RGB round-trips significantly slowed CPU encoding without achieving matching color fidelity on device. FFmpeg 10-bit → 8-bit therefore removed heavy `zscale`/`lut3d`/`tonemap` tone-mapping filters in favor of ultra-fast pure-YUV `eq` 256-entry 1D LUT presets (~0.5% CPU, zero RGB conversion) plus complete BT.709 VUI tags:
+    - **10-bit PQ HDR / Dolby Vision / untagged 10-bit BT.2020 (`FFMPEG_PQ_*`):** `format=yuv420p,eq=contrast=1.72:brightness=0.14:saturation=1.45:gamma=0.80`
+    - **10-bit HLG (`FFMPEG_HLG_*`):** `format=yuv420p,eq=contrast=1.18:brightness=0.02:saturation=1.28:gamma=0.95`
+    - **10-bit Wide-Gamut BT.2020 SDR (`FFMPEG_WIDE_GAMUT_*`):** `format=yuv420p,eq=contrast=1.06:saturation=1.22`
+    - All `FFMPEG_*` constants live centrally in `HdrSdrColorScience.kt` so contrast, brightness, saturation, and gamma can be iteratively tuned directly from real-device comparison screenshots.
+  - **10-bit/12-bit Standard SDR → 8-bit SDR:** Clean `format=yuv420p` conversion with complete BT.709 VUI tags (`primaries` + `trc` + `colorspace` + `range`) so players never fall back to BT.601.
   - **8-bit SDR → 8-bit SDR:** Untouched zero-overhead pass-through.
 
 ### 4. Hardsub `libass` Fontconfig & Multilingual Script Support

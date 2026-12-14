@@ -1,5 +1,36 @@
 # Changelog
 
+## v2.4.17
+- **New Terracotta Editorial Pencil App Icon (Adaptive + Legacy Densities):**
+  - Replaced the launcher icon with the new high-contrast warm terracotta-orange editorial pencil artwork without modifying any original textures or inner background, framed cleanly for Android's `108dp` Adaptive Icon standard (`drawable-nodpi/ic_launcher_editorial_pencil.png` + matching terracotta `ic_launcher_background.xml`) and regenerated all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets for crisp legibility even at small launcher icon sizes.
+- **Technical Documentation Sync:**
+  - Updated `CHANGELOG.md`, `docs/turbo-mediacodec.md`, `docs/ffmpeg-engine.md`, `docs/ai-subtitle-pipeline.md`, `docs/ui-and-build.md`, and `docs/architecture.md` with all MediaCodec anti-pixelation, Audio-First lossless AAC extraction, fast pure-YUV FFmpeg `eq`, direct loaded-subtitle Hy-MT3 translation, and release-automation findings.
+
+## v2.4.16
+- **Zero MediaCodec Double-Encode via Lossless Audio-First AAC Extract (`DirectMediaCodecTranscoder` & `Media3TurboEngine`):**
+  - Added lossless `extractAudioCopyToM4a` (~15–60 ms, zero re-encoding) so Media3 Transformer runs strictly **video-only** (`setRemoveAudio(true)`) on both audio-reencode and audio pass-through paths (including `"Convert Audio Only"` HEVC recovery), permanently eliminating fallback-triggered double video encodes and tightening the 1-pass HW VBR safety margin to `0.892`.
+- **Continuous Live MB Telemetry (`EncodingForegroundService`):**
+  - Added `sampleLiveTurboSizeKb` summing active Audio-First split files (`video_only_*.mp4` + `audio_first_*.m4a`) before the final mux so live output MB never disappears during Turbo encoding.
+- **Live Target-Size Bitrate Header (`ModeConfigScreen`):**
+  - Updated `TwoPassTargetSummaryCard` to reflect live video bitrate, audio bitrate, resolution, FPS, and sharpness recalculations immediately as settings change before starting an encode.
+- **Clean Hardware-Only Accelerator Badges (`CpuTopology`):**
+  - Removed plain AI model names (`Silero VAD`, `Silero + Smart-Turn v3`, translation-phase `ONNX INT8`) from `ActivePerformanceStamps` so processing pills show strictly hardware/runtime accelerators.
+- **Direct Hy-MT3 Loaded-Subtitle Translation & Studio UX (`RemoteAiSubtitleService`, `AiSubtitleStudioCard`, `SubtitleStudioSection`):**
+  - Enabled direct Stage-3 Hy-MT3 translation of already-loaded external/embedded subtitles using the exact existing `prefill_128` batching, overlap context, and zero-leak validator without altering MT3 optimization settings; dimmed the Input Language row with a loaded-subtitle banner when translating a loaded subtitle, moved `"Otomatik Eklendi"` / `"Auto-Added"` next to the `"Subtitle Source"` header, and placed `"Save Subtitle"` beside `"Select File"`.
+
+## v2.4.15
+- **Icon & Documentation Refinements:**
+  - Refined the launcher play-triangle outline 1 notch thinner across adaptive and legacy mipmaps, added `(Taner Sener)` attribution for `ffmpeg-kit-next` in `README.md` and `THIRD_PARTY_LICENSES.md`, and switched `README.md` to permanent `releases/latest/download/Editerya.apk` + dynamic Shields.io release badge.
+
+## v2.4.14
+- **MediaCodec Anti-Pixelation Overhaul (`DirectMediaCodecTranscoder`, `Media3TurboEngine`, `FfmpegMath`):**
+  - Removed `KEY_OPERATING_RATE` VPU throttling (which forced low-quality macroblocking presets on Qualcomm C2 / Venus), enforced explicit `BITRATE_MODE_VBR` with graceful `VBR -> default` fallback, added GPU OES box-filter downscaling (`uDownscaleStep`) and bitrate-adaptive IGN dithering (`uDitherStrength`), and sharpened BPP crispness floors (`0.023` for 1080p, `0.014` for 720p, `0.026` for `>35 fps`).
+
+## v2.4.13
+- **10-Tier Anti-Overshoot, Live Bitrate Sync & Fast Pure-YUV FFmpeg `eq` (`FfmpegMath`, `HdrSdrColorScience`, `Media3TurboEngine`):**
+  - Expanded target-size rate planning to 10 anti-overshoot tiers with automatic bitrate/resolution/FPS recalculation on setting changes across both FFmpeg and MediaCodec.
+  - Replaced slow software FFmpeg `zscale`/`lut3d`/`tonemap` 10-bit → 8-bit RGB pipelines with ultra-fast pure-YUV `eq` 1D LUT presets (`HdrSdrColorScience.buildFastFfmpegHdrEqFilter`) while keeping MediaCodec's Studio ITU-R BT.2390-9 OpenGL ES 3.0 shader intact.
+
 ## v2.4.12
 - **New Editorial Amber Pencil App Icon (Full-Bleed Adaptive + Legacy Densities):**
   - Updated the launcher icon to the new warm golden-amber pencil artwork with untouched visual design, cleanly framed for Android's `108dp` Adaptive Icon standard (`drawable-nodpi/ic_launcher_editorial_pencil.png` at `512×512`, `0dp` foreground inset, matching `#FEC035 → #F28F17 → #E65D00` gradient background) and regenerated all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets for crisp, vivid rendering on both square/squircle and circular launchers.
