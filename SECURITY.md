@@ -25,7 +25,7 @@ Official `Editerya.apk` releases are compiled transparently in public GitHub Act
    ```bash
    gh attestation verify Editerya.apk -R Cres246/editerya-media-editor-compressor
    ```
-3. **Permanent Android Signing Certificate:** Verify the APK's v2/v3 signing certificate fingerprint matches the SHA-256 certificate digest published in the release notes:
+3. **Permanent Android Signing Certificate:** Verify the APK's v2/v3 signing certificate fingerprint matches the official permanent `com.editerya` release key (`707260dfdff21ecd05b4c50f6f50e1c0f427f4736838560fe4c101d3e2db175f`):
    ```bash
    apksigner verify --print-certs Editerya.apk
    ```
