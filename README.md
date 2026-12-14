@@ -20,7 +20,7 @@
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.11">Release v2.4.11 (Signed APK, SHA-256 &amp; Source Code)</a> · <a href="#build-from-source--release-verification">Verify APK (SHA-256 &amp; Sigstore) / Build from Source</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.11">Release v2.4.11 (Signed APK, SHA-256 &amp; Source Code)</a> 
 
 </div>
 
