@@ -4,8 +4,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.14](https://img.shields.io/badge/v2.4.14-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.14)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.14)
+[![Latest Release](https://img.shields.io/github/v/release/Cres246/editerya-media-editor-compressor?style=flat-square&color=2E7D32&label=)](https://github.com/Cres246/editerya-media-editor-compressor/releases/latest)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/latest)
 
 <p>
   <a href="#why-editerya">
@@ -13,14 +13,14 @@
   </a>
 </p>
 
-<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.14/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.14)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.14" height="64" />
+<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/latest/download/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK-Latest_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest Editerya APK" height="64" />
 </a>
 
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.14">Release v2.4.14 (Signed APK, SHA-256 &amp; Source Code)</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/latest">Latest Release (Signed APK, SHA-256 &amp; Source Code)</a></sub>
 
 </div>
 
