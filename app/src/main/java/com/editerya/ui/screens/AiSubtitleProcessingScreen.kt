@@ -261,8 +261,10 @@ fun AiSubtitleProcessingScreen(
                             AiRunningMonitorCard(state = state)
                         }
                         if (state.previewGroups.isEmpty()) {
-                            item(key = "ai_live_feed_empty") {
-                                AiLiveFeedEmptyCard()
+                            if (state.stage == AiSubtitleStage.TRANSLATING) {
+                                item(key = "ai_live_feed_empty") {
+                                    AiLiveFeedEmptyCard()
+                                }
                             }
                         } else {
                             item(key = "ai_live_feed_carousel") {
@@ -665,7 +667,9 @@ private fun AiLiveFeedEmptyCard() {
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("ai_live_feed_waiting_card"),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, extColors.subtleBorder)

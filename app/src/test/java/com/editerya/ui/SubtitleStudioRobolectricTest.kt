@@ -701,9 +701,97 @@ class SubtitleStudioRobolectricTest {
             }
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
         composeRule.onNodeWithText("İlk çeviri grubu tamamlandığında", substring = true).assertExists()
         composeRule.onNodeWithTag("ai_active_perf_stamp_box").assertExists()
         composeRule.onNodeWithText("Algılanan konuşma parçaları").assertDoesNotExist()
+    }
+
+    @Test
+    fun aiWaitingPlaceholderCardOnlyRendersInStage3TranslatingWhenPreviewEmpty() {
+        var jobState by mutableStateOf(
+            com.editerya.domain.AiSubtitleJobState(
+                stage = com.editerya.domain.AiSubtitleStage.EXTRACTING_AUDIO,
+                isScreenOpen = true,
+                stepIndex = 1,
+                totalSteps = 3,
+                percent = 1,
+                detailMessage = "Ses ve konuşma bölümleri taranıyor...",
+                activeEngineLabel = "Silero VAD + Smart-Turn v3.2",
+                mediaFileName = "sample_movie.mp4",
+                previewGroups = emptyList()
+            )
+        )
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    com.editerya.ui.screens.AiSubtitleProcessingScreen(
+                        state = jobState,
+                        exportBanner = null,
+                        isActiveStage = true,
+                        onCancel = {},
+                        onExportSrt = {},
+                        onExportAss = {},
+                        onOpenStudio = {},
+                        onBackToSettings = {}
+                    )
+                }
+            }
+        }
+
+        // Stage 1 (EXTRACTING_AUDIO): 1% translation waiting box MUST NOT appear
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
+        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertDoesNotExist()
+
+        // Stage 2 (TRANSCRIBING): 1% translation waiting box MUST NOT appear
+        composeRule.runOnIdle {
+            jobState = jobState.copy(
+                stage = com.editerya.domain.AiSubtitleStage.TRANSCRIBING,
+                stepIndex = 2,
+                percent = 1,
+                detailMessage = "Konuşmalar metne dönüştürülüyor..."
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
+        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertDoesNotExist()
+
+        // Stage 3 (TRANSLATING) with empty previewGroups: waiting box MUST appear
+        composeRule.runOnIdle {
+            jobState = jobState.copy(
+                stage = com.editerya.domain.AiSubtitleStage.TRANSLATING,
+                stepIndex = 3,
+                percent = 1,
+                detailMessage = "Hy-MT3-1.8B yükleniyor..."
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
+        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertExists()
+
+        // Stage 3 once first preview card arrives: waiting box hides and carousel renders
+        composeRule.runOnIdle {
+            jobState = jobState.copy(
+                percent = 18,
+                previewGroups = listOf(
+                    com.editerya.domain.AiSubtitlePreviewGroup(
+                        id = "hymt3_1",
+                        groupNumber = 1,
+                        timeRangeLabel = "00:00 - 00:09",
+                        sourceLangCode = "EN",
+                        targetLangCode = "TR",
+                        sourceParagraph = "İlk çeviri grubu hazır.",
+                        translatedParagraph = "İlk çeviri grubu hazır.",
+                        isTranslatedGroup = true
+                    )
+                )
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
+        composeRule.onNodeWithTag("ai_preview_horizontal_carousel").assertExists()
     }
 
     @Test

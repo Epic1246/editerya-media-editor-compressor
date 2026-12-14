@@ -647,5 +647,222 @@ class AiSubtitlePlannerTest {
         assertTrue("Long custom prompt (>100 chars) uses solo batches to avoid prefill_1024 cliff", longCustomBatches.all { it.size == 1 })
         assertEquals(6, longCustomBatches.size)
     }
+
+    @Test
+    fun hyMt3MultilingualLeakGuardsBlockTurkishAndUniversalPromptEchoes() {
+        // Exact real-world leak reported in production must be rejected at every layer
+        val exactTurkishLeak = "[Arka Plan Bilgileri] [Lütfen metni aşağıdaki arka plan bilgilerini dikkate alarak Türkçe'ye çevirin]"
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse(exactTurkishLeak))
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = exactTurkishLeak,
+                sourceText = "Let's go."
+            )
+        )
+        assertNull(
+            AiSubtitlePlanner.parseHyMt3BatchResponse(
+                rawOutput = "Merhaba. ||| $exactTurkishLeak",
+                expectedCount = 2,
+                sourceLines = listOf("Hello.", "Let's go.")
+            )
+        )
+
+        // Full multi-line translated Turkish prompt leak & non-Turkish localized header leaks
+        val turkishFullLeak = "[Arka Plan Bilgileri]\nÖnceki satır\n\nLütfen aşağıdaki metni verilen arka plan bilgilerini dikkate alarak Türkçe'ye çevirin.\n\n[Kaynak Metin]\nMerhaba"
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse(turkishFullLeak))
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse("[Hintergrundinformationen]\nVorheriger Satz\n\n[Quelltext]\nHallo"))
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse("【背景信息】\n上一句\n【待翻译文本】\n你好"))
+
+        // Language-agnostic structural bracket leak (2 bracket blocks or single >= 30 char bracket block)
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "[Contexte] [Veuillez traduire le texte suivant en français]",
+                sourceText = "Good morning."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "[Bitte übersetzen Sie den folgenden Text ohne zusätzliche Erklärung]",
+                sourceText = "Okay."
+            )
+        )
+
+        // Numbered [Translation Tasks] echo & echoed active custom instruction
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "1. Kısa sinema dili kullan. 2. Metni çevir.",
+                sourceText = "Let's move."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Use crisp cinema phrasing. Hemen gidelim.",
+                sourceText = "Let's go right now.",
+                activeInstructionText = "Use crisp cinema phrasing."
+            )
+        )
+
+        // Short cue (< 8 chars) inflated by long leaked prompt is caught, while natural CJK->TR expansion passes
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Bu cümle kısa bir kelimenin çevirisi olamayacak kadar uzun bir talimat metni ve ekstra açıklama içeriyor.",
+                sourceText = "Okay."
+            )
+        )
+        assertFalse(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Tamam, anlaşıldı.",
+                sourceText = "Okay."
+            )
+        )
+        assertFalse(
+            "Dense Japanese sentence expanding naturally into Turkish must NOT false-positive",
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Bugün burada olduğunuz için hepinize gerçekten çok teşekkür ederim.",
+                sourceText = "本日はお越しいただき本当にありがとうございます。"
+            )
+        )
+
+        // Special token artifacts are stripped cleanly while valid translation passes
+        assertEquals(
+            "Merhaba dünya!",
+            AiSubtitlePlanner.parseGemmaTranslationResponse("<|startoftext|>Merhaba dünya!<|eos|>")
+        )
+
+        // Stray leading/trailing delimiters recover cleanly without breaking strict alignment
+        assertEquals(
+            listOf("Merhaba.", "Nasılsın?"),
+            AiSubtitlePlanner.parseHyMt3BatchResponse(
+                rawOutput = " ||| Merhaba. ||| Nasılsın? ||| ",
+                expectedCount = 2,
+                sourceLines = listOf("Hello.", "How are you?")
+            )
+        )
+
+        // Single prompts for Style and Personalization never emit [Background Information] hybrids
+        val styleSingle = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
+            targetLangCode = "tr",
+            sourceText = "Good evening.",
+            style = AiTranslationStyle.FORMAL,
+            previousLineForContext = "Welcome to the show."
+        )
+        assertFalse(styleSingle.contains("[Background Information]"))
+        val customSingle = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
+            targetLangCode = "tr",
+            sourceText = "Good evening.",
+            style = AiTranslationStyle.NATURAL_DAILY,
+            customUserPrompt = "Use concise cinema subtitles.",
+            previousLineForContext = "Welcome to the show."
+        )
+        assertFalse(customSingle.contains("[Background Information]"))
+    }
+
+    @Test
+    fun hyMt3RepetitionLoopDetectorCatchesRunawayLoopsWithoutFalsePositives() {
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedRepetitionLoop(
+                text = "tamam tamam tamam tamam tamam tamam",
+                sourceText = "Okay."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedRepetitionLoop(
+                text = "bu doğru değil bu doğru değil bu doğru değil",
+                sourceText = "That's not right."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedRepetitionLoop(
+                text = "ありがとうありがとうありがとうありがとう",
+                sourceText = "Thank you."
+            )
+        )
+        // Normal emphatic subtitles and source-present lyrics must NOT trigger
+        assertFalse(AiSubtitlePlanner.isSuspectedRepetitionLoop("Hayır, hayır, hayır!", "No, no, no!"))
+        assertFalse(AiSubtitlePlanner.isSuspectedRepetitionLoop("Bekle, bekle, bekle, bekle!", "Wait, wait, wait!"))
+        assertFalse(AiSubtitlePlanner.isSuspectedRepetitionLoop("la la la la la la", "la la la la la la"))
+
+        // Batch parser rejects a batch if any segment loops
+        assertNull(
+            AiSubtitlePlanner.parseHyMt3BatchResponse(
+                rawOutput = "Merhaba. ||| tamam tamam tamam tamam tamam tamam",
+                expectedCount = 2,
+                sourceLines = listOf("Hello.", "Okay.")
+            )
+        )
+    }
+
+    @Test
+    fun hyMt3ScriptAwareBatchingAndConditionalOverlapAnchoringStayInPrefill128() {
+        // 1. Dense Japanese lines (~35 CJK chars each) shrink to <= 2 cues/batch to fit prefill_128
+        val jaUtterances = (0 until 6).map { i ->
+            AiSubtitlePlanner.TimedUtterance(
+                startMs = i * 2_000L,
+                endMs = i * 2_000L + 1_600L,
+                originalText = "本日は素晴らしいイベントにご参加いただき本当にありがとうございます第${i}部",
+                translatedText = null
+            )
+        }
+        val jaBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(jaUtterances)
+        assertTrue("Dense Japanese batches shrink to <= 2 cues to avoid prefill_1024", jaBatches.all { it.size <= 2 })
+        for (batch in jaBatches) {
+            val payload = AiSubtitlePlanner.estimateHyMt3BatchPayloadTokens(batch.map { jaUtterances[it].originalText })
+            assertTrue(
+                "Every Japanese batch stays within prefill_128 budget (50 + $payload <= 122)",
+                50 + payload <= AiSubtitlePlanner.HY_MT3_PREFILL_128_SAFE_TOKENS
+            )
+        }
+
+        // 2. Conditional 1-cue overlap context anchoring:
+        //    - Batch 0: cues 0..3 (no anchor, first batch)
+        //    - Batch 1: solo trailing cue 4 -> gets anchor = 3!
+        val trailingSolo = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_200L, "Hello everyone.", null),
+            AiSubtitlePlanner.TimedUtterance(1_400L, 2_600L, "Where is the key?", null),
+            AiSubtitlePlanner.TimedUtterance(2_800L, 4_000L, "I put it on the desk.", null),
+            AiSubtitlePlanner.TimedUtterance(4_200L, 5_400L, "Did Sam see it?", null),
+            AiSubtitlePlanner.TimedUtterance(5_700L, 6_900L, "He took it and left.", null)
+        )
+        val trailingPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(trailingSolo)
+        assertEquals(2, trailingPlan.size)
+        assertNull(trailingPlan[0].contextAnchorIndex)
+        assertEquals(listOf(4), trailingPlan[1].targetIndices)
+        assertEquals(3, trailingPlan[1].contextAnchorIndex)
+
+        // 3. Mid-sentence boundary attaches anchor, while clean sentence boundary does NOT waste decode tokens
+        val midSentence = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_000L, "Listen closely.", null),
+            AiSubtitlePlanner.TimedUtterance(1_200L, 2_200L, "We have no time.", null),
+            AiSubtitlePlanner.TimedUtterance(2_400L, 3_400L, "Check the door.", null),
+            AiSubtitlePlanner.TimedUtterance(3_600L, 4_600L, "If you see him,", null),
+            AiSubtitlePlanner.TimedUtterance(4_900L, 5_900L, "tell him I'm sorry.", null),
+            AiSubtitlePlanner.TimedUtterance(6_100L, 7_100L, "That is all.", null)
+        )
+        val midPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(midSentence)
+        assertEquals(2, midPlan.size)
+        assertEquals(3, midPlan[1].contextAnchorIndex)
+
+        val cleanBoundary = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_000L, "Listen closely.", null),
+            AiSubtitlePlanner.TimedUtterance(1_200L, 2_200L, "We have no time.", null),
+            AiSubtitlePlanner.TimedUtterance(2_400L, 3_400L, "Check the door.", null),
+            AiSubtitlePlanner.TimedUtterance(3_600L, 4_600L, "See you tomorrow.", null),
+            AiSubtitlePlanner.TimedUtterance(4_900L, 5_900L, "Good morning everyone.", null),
+            AiSubtitlePlanner.TimedUtterance(6_100L, 7_100L, "Let's begin today.", null)
+        )
+        val cleanPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(cleanBoundary)
+        assertEquals(2, cleanPlan.size)
+        assertNull("Clean multi-cue sentence boundary skips overlap anchor to save GPU decode tokens", cleanPlan[1].contextAnchorIndex)
+
+        // 4. Scene cut (> 3.8s gap) and literal `|||` cue never attach an overlap anchor
+        val sceneCutAndPipe = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_000L, "First scene ends.", null),
+            AiSubtitlePlanner.TimedUtterance(10_000L, 11_000L, "New scene starts.", null),
+            AiSubtitlePlanner.TimedUtterance(11_500L, 12_500L, "Choice A ||| Choice B", null)
+        )
+        val cutPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(sceneCutAndPipe)
+        assertTrue(cutPlan.all { it.contextAnchorIndex == null })
+    }
 }
+
 

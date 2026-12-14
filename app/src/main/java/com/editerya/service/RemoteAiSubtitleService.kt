@@ -47,6 +47,7 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.LogSeverity
+import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingMode
@@ -989,17 +990,20 @@ class RemoteAiSubtitleService : Service() {
                         usedSmartTurnV3 = vadResult.usedSmartTurnV3
                     )
 
-                    val resolvedTargetCode = concreteTargetLangCode!!
+                    val resolvedTargetCode = requireNotNull(concreteTargetLangCode)
                     val cleanCustomPrompt = customSystemPrompt?.trim()?.takeIf { it.isNotEmpty() }
-                    val hasEffectiveCustomPrompt = AiSubtitlePlanner
+                    val (resolvedStyleLabel, resolvedCustomPrompt) = AiSubtitlePlanner
                         .resolveEffectiveStyleAndCustomPrompt(translationStyle, cleanCustomPrompt)
-                        .second != null
+                    val hasEffectiveCustomPrompt = resolvedCustomPrompt != null
+                    val activeInstructionHint = resolvedCustomPrompt ?: resolvedStyleLabel
 
                     // Hy-MT3-1.8B LiteRT-LM official optimal config:
                     // - Greedy decoding: temperature = 0.0, topK = 1 (54.32 chrF++ on Snapdragon/Pixel, fastest)
                     // - prefillPrefaceOnInit = false & NO systemInstruction (official card: no default system_prompt)
-                    // - Fresh conversation per delimited batch sized cleanly inside prefill_128 bucket
+                    // - Fresh single-turn conversation per prefill_128-sized Delimiters batch (no [Background Information])
+                    // - Tencent official repetitionPenalty = 1.05 engaged only on repetition-loop retries
                     val baseSampler = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0)
+                    val retryRepetitionPenalty = RepetitionPenaltyConfig(repetitionPenalty = 1.05f, windowSize = 64)
                     val specOff = SpeculativeDecodingConfig(mode = SpeculativeDecodingMode.OFF)
 
                     val translatedList = ArrayList<AiSubtitlePlanner.TimedUtterance>(asrUtterances.size)
@@ -1035,7 +1039,11 @@ class RemoteAiSubtitleService : Service() {
                         )
                     )
 
-                    fun runHyMt3Query(userPrompt: String, maxOutTokens: Int): String {
+                    fun runHyMt3Query(
+                        userPrompt: String,
+                        maxOutTokens: Int,
+                        useRepetitionPenalty: Boolean = false
+                    ): String {
                         val cfg = ConversationConfig(
                             samplerConfig = baseSampler,
                             prefillPrefaceOnInit = false,
@@ -1045,10 +1053,28 @@ class RemoteAiSubtitleService : Service() {
                         val conv = activeEngine.engine.createConversation(cfg)
                         activeConversationRef.set(conv)
                         return try {
-                            val responseMsg = conv.sendMessage(
-                                contents = Contents.of(Content.Text(userPrompt)),
-                                maxOutputToken = maxOutTokens
-                            )
+                            val contents = Contents.of(Content.Text(userPrompt))
+                            val responseMsg = if (useRepetitionPenalty) {
+                                try {
+                                    conv.sendMessage(
+                                        contents = contents,
+                                        repetitionPenaltyConfig = retryRepetitionPenalty,
+                                        maxOutputToken = maxOutTokens
+                                    )
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    conv.sendMessage(
+                                        contents = contents,
+                                        maxOutputToken = maxOutTokens
+                                    )
+                                }
+                            } else {
+                                conv.sendMessage(
+                                    contents = contents,
+                                    maxOutputToken = maxOutTokens
+                                )
+                            }
                             responseMsg.contents.toString()
                         } finally {
                             activeConversationRef.compareAndSet(conv, null)
@@ -1056,65 +1082,146 @@ class RemoteAiSubtitleService : Service() {
                         }
                     }
 
-                    fun translateSingleWithOfficialFallback(uttIdx: Int): String {
+                    fun translateSingleClean(uttIdx: Int): String {
                         val utt = asrUtterances[uttIdx]
-                        val prevLine = asrUtterances.getOrNull(uttIdx - 1)?.originalText
                         val maxOut = AiSubtitlePlanner.computeHyMt3MaxOutputTokens(utt.originalText.length, 1)
-                        val promptWithCtx = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
+
+                        // Attempt 1: Pure isolated official prompt (NEVER emits [Background Information]!)
+                        val primaryPrompt = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
                             targetLangCode = resolvedTargetCode,
                             sourceText = utt.originalText,
                             style = translationStyle,
                             customUserPrompt = cleanCustomPrompt,
                             detectedSourceLangCode = detectedSpokenLangCode,
-                            previousLineForContext = prevLine
+                            previousLineForContext = null
                         )
-                        val raw1 = runCatching { runHyMt3Query(promptWithCtx, maxOut) }.getOrDefault("")
+                        val raw1 = try {
+                            runHyMt3Query(primaryPrompt, maxOut, useRepetitionPenalty = false)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            ""
+                        }
                         if (raw1.isNotBlank()) {
                             cumulativeApproxTokens += (raw1.length / 3.5).toLong().coerceAtLeast(1L)
                         }
-                        var translated = AiSubtitlePlanner.parseGemmaTranslationResponse(raw1)
-
-                        if (AiSubtitlePlanner.isSuspectedContextLeak(translated, utt.originalText, prevLine, null)) {
-                            val isolatedPrompt = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
-                                targetLangCode = resolvedTargetCode,
+                        val parsed1 = AiSubtitlePlanner.parseGemmaTranslationResponse(raw1)
+                        val looped1 = parsed1 != null && AiSubtitlePlanner.isSuspectedRepetitionLoop(parsed1, utt.originalText)
+                        val valid1 = parsed1 != null &&
+                            !looped1 &&
+                            !AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                                translatedText = parsed1,
                                 sourceText = utt.originalText,
-                                style = translationStyle,
-                                customUserPrompt = cleanCustomPrompt,
-                                detectedSourceLangCode = detectedSpokenLangCode,
-                                previousLineForContext = null
+                                activeInstructionText = activeInstructionHint
                             )
-                            val raw2 = runCatching { runHyMt3Query(isolatedPrompt, maxOut) }.getOrDefault("")
-                            if (raw2.isNotBlank()) {
-                                cumulativeApproxTokens += (raw2.length / 3.5).toLong().coerceAtLeast(1L)
-                            }
-                            val retryParsed = AiSubtitlePlanner.parseGemmaTranslationResponse(raw2)
-                            if (!retryParsed.isNullOrBlank()) {
-                                translated = retryParsed
-                            }
+                        if (valid1) {
+                            return parsed1
                         }
-                        return translated?.takeIf { it.isNotBlank() } ?: utt.originalText
+
+                        // Attempt 2: Minimal official Default Translation prompt (zero style/custom/background)
+                        // with Tencent's official 1.05 repetition penalty when Attempt 1 hit a repetition loop.
+                        val minimalPrompt = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
+                            targetLangCode = resolvedTargetCode,
+                            sourceText = utt.originalText,
+                            style = AiTranslationStyle.NATURAL_DAILY,
+                            customUserPrompt = null,
+                            detectedSourceLangCode = detectedSpokenLangCode,
+                            previousLineForContext = null
+                        )
+                        val raw2 = try {
+                            runHyMt3Query(minimalPrompt, maxOut, useRepetitionPenalty = looped1)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        if (raw2.isNotBlank()) {
+                            cumulativeApproxTokens += (raw2.length / 3.5).toLong().coerceAtLeast(1L)
+                        }
+                        val parsed2 = AiSubtitlePlanner.parseGemmaTranslationResponse(raw2)
+                        val valid2 = parsed2 != null &&
+                            !AiSubtitlePlanner.isSuspectedRepetitionLoop(parsed2, utt.originalText) &&
+                            !AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                                translatedText = parsed2,
+                                sourceText = utt.originalText,
+                                activeInstructionText = activeInstructionHint
+                            )
+                        if (valid2) {
+                            return parsed2
+                        }
+
+                        // Strict zero-leak guarantee: never return an unvalidated or leaked model output
+                        return utt.originalText
                     }
 
-                    val plannedBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+                    val plannedBatches = AiSubtitlePlanner.planHyMt3ExecutionBatches(
                         utterances = asrUtterances,
                         style = translationStyle,
                         customUserPrompt = cleanCustomPrompt
                     )
                     var consecutiveBatchParseFailures = 0
 
-                    for (batchIndices in plannedBatches) {
+                    for (plannedBatch in plannedBatches) {
                         ensureActive()
                         if (cancelRequested.get()) {
                             sendDone(replyTo, requestId, RemoteAiSubtitleResult(success = false, cancelled = true, elapsedWallSec = wallSec()))
                             return@launch
                         }
 
+                        val batchIndices = plannedBatch.targetIndices
+                        val anchorIdx = plannedBatch.contextAnchorIndex
                         val batchLines = batchIndices.map { asrUtterances[it].originalText }
                         var batchTranslations: List<String>? = null
-                        val allowMultiLineBatch = batchIndices.size > 1 &&
-                            !(hasEffectiveCustomPrompt && consecutiveBatchParseFailures >= 2)
+                        val batchCircuitTripped = (hasEffectiveCustomPrompt && consecutiveBatchParseFailures >= 2) ||
+                            consecutiveBatchParseFailures >= 3
 
-                        if (allowMultiLineBatch) {
+                        // Path A: Selective 1-cue Delimiters overlap anchor (solo trailing cues or
+                        // mid-sentence batch splits) — full dialogue context with zero [Background Information]
+                        if (anchorIdx != null && !batchCircuitTripped) {
+                            val anchoredLines = ArrayList<String>(batchLines.size + 1).apply {
+                                add(asrUtterances[anchorIdx].originalText)
+                                addAll(batchLines)
+                            }
+                            val anchoredChars = anchoredLines.sumOf { it.length }
+                            val anchoredMaxOut = AiSubtitlePlanner.computeHyMt3MaxOutputTokens(
+                                anchoredChars,
+                                anchoredLines.size
+                            )
+                            val anchoredPrompt = AiSubtitlePlanner.buildHyMt3OfficialBatchPrompt(
+                                targetLangCode = resolvedTargetCode,
+                                sourceLines = anchoredLines,
+                                style = translationStyle,
+                                customUserPrompt = cleanCustomPrompt,
+                                detectedSourceLangCode = detectedSpokenLangCode
+                            )
+                            val rawAnchored = try {
+                                runHyMt3Query(anchoredPrompt, anchoredMaxOut)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                if (cancelRequested.get()) {
+                                    sendDone(replyTo, requestId, RemoteAiSubtitleResult(success = false, cancelled = true, elapsedWallSec = wallSec()))
+                                    return@launch
+                                }
+                                ""
+                            }
+                            if (rawAnchored.isNotBlank()) {
+                                cumulativeApproxTokens += (rawAnchored.length / 3.5).toLong().coerceAtLeast(1L)
+                            }
+                            val parsedAnchored = AiSubtitlePlanner.parseHyMt3BatchResponse(
+                                rawOutput = rawAnchored,
+                                expectedCount = anchoredLines.size,
+                                sourceLines = anchoredLines,
+                                activeInstructionText = activeInstructionHint
+                            )
+                            if (parsedAnchored != null) {
+                                batchTranslations = parsedAnchored.drop(1)
+                                consecutiveBatchParseFailures = 0
+                            }
+                        }
+
+                        // Path B: Standard official Delimiters batch (2–4 cues inside prefill_128)
+                        if (batchTranslations == null && batchIndices.size > 1 && !batchCircuitTripped) {
                             val totalChars = batchLines.sumOf { it.length }
                             val maxOut = AiSubtitlePlanner.computeHyMt3MaxOutputTokens(totalChars, batchIndices.size)
                             val batchPrompt = AiSubtitlePlanner.buildHyMt3OfficialBatchPrompt(
@@ -1141,7 +1248,8 @@ class RemoteAiSubtitleService : Service() {
                             batchTranslations = AiSubtitlePlanner.parseHyMt3BatchResponse(
                                 rawOutput = rawBatch,
                                 expectedCount = batchIndices.size,
-                                sourceLines = batchLines
+                                sourceLines = batchLines,
+                                activeInstructionText = activeInstructionHint
                             )
                             if (batchTranslations != null) {
                                 consecutiveBatchParseFailures = 0
@@ -1150,11 +1258,10 @@ class RemoteAiSubtitleService : Service() {
                             }
                         }
 
+                        // Path C: Clean isolated single-line fallback (zero [Background Information])
                         val resolvedLines: List<String> = if (batchTranslations != null) {
                             batchTranslations
                         } else {
-                            // Solo batch or delimiter-count mismatch: clean official single-line path
-                            // emitting progress after each line so the UI never appears frozen.
                             val fallbackList = ArrayList<String>(batchIndices.size)
                             for ((localIdx, uIdx) in batchIndices.withIndex()) {
                                 ensureActive()
@@ -1162,7 +1269,7 @@ class RemoteAiSubtitleService : Service() {
                                     sendDone(replyTo, requestId, RemoteAiSubtitleResult(success = false, cancelled = true, elapsedWallSec = wallSec()))
                                     return@launch
                                 }
-                                fallbackList.add(translateSingleWithOfficialFallback(uIdx))
+                                fallbackList.add(translateSingleClean(uIdx))
                                 if (batchIndices.size > 1 && localIdx < batchIndices.lastIndex) {
                                     val subDone = uIdx + 1
                                     val subNowMs = SystemClock.elapsedRealtime()
@@ -1923,7 +2030,7 @@ class RemoteAiSubtitleService : Service() {
 
     /**
      * Initializes Tencent **Hy-MT3-1.8B** (`Hy-MT3-1.8B_int8.litertlm`) via LiteRT-LM in pure
-     * text-only mode (`visionBackend = null, audioBackend = null`, `maxNumTokens = 1536`), trying
+     * text-only mode (`visionBackend = null, audioBackend = null`, `maxNumTokens = 1280`), trying
      * Adreno GPU OpenCL first and falling back cleanly to 4-thread CPU XNNPACK (matches the
      * `litert-community/Hy-MT3-1.8B` thermal/speed sweet spot on big.LITTLE ARM64 SoCs).
      */
@@ -1949,7 +2056,7 @@ class RemoteAiSubtitleService : Service() {
                     backend = attempt.backend,
                     visionBackend = null,
                     audioBackend = null,
-                    maxNumTokens = 1536,
+                    maxNumTokens = 1280,
                     cacheDir = gpuCacheDir.absolutePath,
                     speculativeDecodingConfig = SpeculativeDecodingConfig(
                         mode = SpeculativeDecodingMode.OFF

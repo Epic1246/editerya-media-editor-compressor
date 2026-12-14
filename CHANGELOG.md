@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.4.11
+- **Hy-MT3-1.8B Zero-Leak Translation & Context/Performance Optimization:**
+  - Permanently eliminated translated prompt/instruction leaks (such as `[Arka Plan Bilgileri] [Lütfen metni aşağıdaki arka plan bilgilerini dikkate alarak Türkçe'ye çevirin]`) from Stage 3 subtitle outputs and live previews by removing runtime `[Background Information]` single-line prompts and untrained `Style`/`Personalization` hybrid headers, and hardening `parseGemmaTranslationResponse`, `parseHyMt3BatchResponse`, and `isSuspectedPromptOrContextLeak` with 4-layer multilingual + language-agnostic bracket, numbered-task, custom-prompt echo, CJK-weighted expansion, and repetition-loop filtering plus a strict zero-leak fallback guarantee.
+  - Added script-aware Hunyuan 120k BPE token estimation (`estimateHyMt3Tokens`, `HY_MT3_PREFILL_128_SAFE_TOKENS = 122`) so multi-cue batches stay strictly inside LiteRT-LM's fast `prefill_128` bucket across Latin, Turkish/EU, Arabic/Cyrillic, and CJK/Japanese/Korean scripts instead of silently spilling into `prefill_1024`.
+  - Added selective 1-cue Delimiters overlap context anchoring (`planHyMt3ExecutionBatches` / `HyMt3PlannedBatch`) for solo trailing cues and mid-sentence batch boundaries (preserving cross-batch pronoun & clause continuity inside Tencent's official `|||` Delimiters template without `[Background Information]` headers or wasted decode tokens on clean sentence boundaries), safe stray edge-delimiter recovery, targeted `RepetitionPenaltyConfig(1.05f, windowSize = 64)` retry recovery on greedy repetition loops, and right-sized `EngineConfig.maxNumTokens = 1280`.
+- **Stage-3-Only 1% Translation Waiting Card:**
+  - Gated `AiLiveFeedEmptyCard` (`"%1 görünüyorsa sorun etmeyin..."`) in `AiSubtitleProcessingScreen` strictly to Stage 3 (`AiSubtitleStage.TRANSLATING`) when `previewGroups` is empty so it never appears during Stage 1 (VAD/audio extraction) or Stage 2 (ASR transcription).
+
 ## v2.4.10
 - **Third-Party License Compliance & In-App Attribution (`Balbal-v2-Manas`):**
   - Corrected `Balbal-v2-Manas` (`erayyapagci/balbal-v2-manas`) licensing across `README.md` and `THIRD_PARTY_LICENSES.md` from `Apache 2.0 / MIT` to **balbal Community License 1.1** for optional user-downloaded model weights (code at `github.com/erayyap/balbal`: Apache 2.0), preserving the required visible attribution (`Speech recognition by balbal-v2-manas (Eray Yapağcı)` · `Powered by balbal`) and base-model notice (`NVIDIA stt_en_fastconformer_ctc_large`, CC BY 4.0).

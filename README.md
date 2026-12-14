@@ -4,8 +4,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.10](https://img.shields.io/badge/v2.4.10-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.10)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.10)
+[![v2.4.11](https://img.shields.io/badge/v2.4.11-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.11)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.11)
 
 <p>
   <a href="#why-editerya">
@@ -13,14 +13,14 @@
   </a>
 </p>
 
-<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.10/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.10)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.10" height="64" />
+<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.11/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.11)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.11" height="64" />
 </a>
 
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.10">Release v2.4.10 (Signed APK, SHA-256 &amp; Source Code)</a> · <a href="#build-from-source--release-verification">Verify APK (SHA-256 &amp; Sigstore) / Build from Source</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.11">Release v2.4.11 (Signed APK, SHA-256 &amp; Source Code)</a> · <a href="#build-from-source--release-verification">Verify APK (SHA-256 &amp; Sigstore) / Build from Source</a></sub>
 
 </div>
 
