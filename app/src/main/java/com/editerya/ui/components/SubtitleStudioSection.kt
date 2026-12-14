@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -355,6 +356,8 @@ fun SubtitleStudioSection(
     onUpdateCue: (cueId: Long, newText: String, newStartSec: Double?, newEndSec: Double?) -> Unit,
     onAddCueAt: (timeSec: Double) -> Long,
     onDeleteCue: (cueId: Long) -> Unit,
+    onSaveSubtitleClick: () -> Unit = {},
+    exportBanner: String? = null,
     isAiAutoAdded: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -1157,7 +1160,39 @@ fun SubtitleStudioSection(
                 )
             } else {
                 strings.subEmptyHint
-            }
+            },
+            headerTrailing = if (isAiAutoAdded && config.subtitleCues.isNotEmpty()) {
+                {
+                    Surface(
+                        modifier = Modifier.testTag("subtitle_ai_auto_added_badge"),
+                        shape = RoundedCornerShape(999.dp),
+                        color = extColors.losslessContainer,
+                        border = BorderStroke(1.2.dp, extColors.lossless)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = extColors.lossless,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = strings.subAutoAddedBadge,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.1.sp
+                                ),
+                                color = extColors.lossless,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            } else null
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1187,36 +1222,58 @@ fun SubtitleStudioSection(
                     )
                 }
 
-                if (isAiAutoAdded && config.subtitleCues.isNotEmpty()) {
-                    Surface(
+                if (config.subtitleCues.any { it.text.isNotBlank() }) {
+                    FilledTonalButton(
+                        onClick = onSaveSubtitleClick,
                         modifier = Modifier
                             .height(44.dp)
-                            .testTag("subtitle_ai_auto_added_badge"),
+                            .testTag("subtitle_save_srt_button"),
                         shape = MaterialTheme.shapes.small,
-                        color = extColors.losslessContainer,
-                        border = BorderStroke(1.5.dp, extColors.lossless)
+                        contentPadding = PaddingValues(horizontal = 12.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = extColors.lossless,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = strings.subAutoAddedBadge,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.1.sp
-                                ),
-                                color = extColors.lossless,
-                                maxLines = 1
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.SaveAlt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = strings.subSaveSubtitleButton,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (!exportBanner.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("subtitle_source_export_banner"),
+                    shape = MaterialTheme.shapes.small,
+                    color = extColors.losslessContainer,
+                    border = BorderStroke(1.dp, extColors.lossless.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = extColors.lossless,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = exportBanner,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = extColors.onLosslessContainer
+                        )
                     }
                 }
             }

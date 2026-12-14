@@ -369,16 +369,22 @@ private fun AiRunningMonitorCard(state: AiSubtitleJobState) {
         else -> strings.aiSubStepTagAsr
     }
 
+    val isDirectSubtitleTranslation = state.totalSteps == 1 && state.stage == AiSubtitleStage.TRANSLATING
     val summaryBanner = buildString {
-        append("Silero VAD + Smart-Turn v3.2")
-        val knownAsr = state.activeEngineLabel.takeIf {
-            it == "Balbal-v2-Manas" || it == "Parakeet Ultra" || it == "Qwen3-ASR 0.6B"
-        }
-        append(" · ").append(knownAsr ?: strings.aiSubAutoAsrLabel)
-        if (state.totalSteps >= 3 || !state.translatedTargetLanguage.isNullOrBlank()) {
+        if (isDirectSubtitleTranslation) {
+            append(strings.aiSubDirectTranslateBannerLabel)
             append(" · Hy-MT3-1.8B")
+        } else {
+            append("Silero VAD + Smart-Turn v3.2")
+            val knownAsr = state.activeEngineLabel.takeIf {
+                it == "Balbal-v2-Manas" || it == "Parakeet Ultra" || it == "Qwen3-ASR 0.6B"
+            }
+            append(" · ").append(knownAsr ?: strings.aiSubAutoAsrLabel)
+            if (state.totalSteps >= 3 || !state.translatedTargetLanguage.isNullOrBlank()) {
+                append(" · Hy-MT3-1.8B")
+            }
         }
-        val det = state.detectedLanguage?.uppercase(Locale.US)
+        val det = state.detectedLanguage?.takeUnless { it.equals("SUB", ignoreCase = true) }?.uppercase(Locale.US)
         val tgt = state.translatedTargetLanguage?.uppercase(Locale.US)
         if (!det.isNullOrBlank() && !tgt.isNullOrBlank()) {
             append(" · ").append(det).append(" → ").append(tgt)
@@ -598,14 +604,14 @@ private fun AiStageStepperRow(
     val strings = LocalAppStrings.current
     val extColors = LocalExtendedColors.current
     val primary = MaterialTheme.colorScheme.primary
-    val steps = if (totalSteps >= 3) {
-        listOf(
+    val steps = when {
+        totalSteps <= 1 -> listOf(1 to strings.aiSubStepTagTranslate)
+        totalSteps >= 3 -> listOf(
             1 to strings.aiSubStepTagAudio,
             2 to strings.aiSubStepTagAsr,
             3 to strings.aiSubStepTagTranslate
         )
-    } else {
-        listOf(
+        else -> listOf(
             1 to strings.aiSubStepTagAudio,
             2 to if (isTranslatingMode) strings.aiSubStepTagTranslate else strings.aiSubStepTagAsr
         )

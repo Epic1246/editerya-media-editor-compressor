@@ -685,7 +685,7 @@ object ActivePerformanceStamps {
         isTranslationPhase: Boolean = true,
         usedOnnxAsr: Boolean = true,
         usedSmartTurnV3: Boolean = false
-    ): List<String> = buildList(10) {
+    ): List<String> = buildList(8) {
         if (isTranslationPhase) {
             if (usedGpuBackend) {
                 add("GPU OpenCL")
@@ -698,18 +698,12 @@ object ActivePerformanceStamps {
                 if (cpuSimd.hasDotProd) add("DotProd")
                 if (cpuSimd.hasNeon) add("NEON")
             }
-            if (usedOnnxAsr) add("ONNX INT8")
             add("INT8 Weights")
         } else {
             if (usedOnnxAsr) add("ONNX INT8")
             if (cpuSimd.hasI8mm) add("I8MM")
             if (cpuSimd.hasDotProd) add("DotProd")
             if (cpuSimd.hasNeon) add("NEON")
-        }
-        if (usedSmartTurnV3) {
-            add("Silero + Smart-Turn v3")
-        } else if (usedTenVad) {
-            add("Silero VAD")
         }
         if (scudoLazyDecayActive) add("Scudo")
         add("Zero-Copy SAF")

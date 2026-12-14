@@ -528,7 +528,7 @@ object Media3TurboEngine {
             // visual quality, while the 10-tier VBR margin + Audio-First exact byte sync + 1-shot
             // overshoot calibration guard keep outputs strictly under targetMb.
             val useCbr = false
-            val baseMargin = 0.910
+            val baseMargin = 0.892
             val smallTargetNotch = when {
                 targetMb <= 1.0 + 1e-6 -> 0.045
                 targetMb <= 2.0 + 1e-6 -> 0.030
@@ -538,7 +538,7 @@ object Media3TurboEngine {
             }
             val effectiveStressDrop = stress.turboExtraMarginDrop
             val hwRateControlMargin = (baseMargin - smallTargetNotch - effectiveStressDrop)
-                .coerceAtLeast(0.72)
+                .coerceAtLeast(0.70)
             val rawVideoBps = ((availableVideoBytes * hwRateControlMargin * 8.0) / effectiveDurationSec).roundToInt()
 
             // Protect Qualcomm/Exynos/MTK encoders (e.g. AVC Level 5.1) from extreme bitrates on short clips
@@ -1001,22 +1001,71 @@ object Media3TurboEngine {
                     onPlanResolved(activePlan)
                 }
             } else if (media.hasAudio && activePlan.sourceIsAac) {
-                val audioErr = withContext(Dispatchers.IO) {
-                    DirectMediaCodecTranscoder.verifyAudioTrackReadable(
-                        context = context,
-                        sourceUri = sourceUri,
-                        clipStartUs = clipStartUs
-                    )
+                val extractCancelFlag = AtomicBoolean(false)
+                activeCancelAction.set { extractCancelFlag.set(true) }
+                val tempAudioCopy = File(
+                    outputFile.parentFile ?: context.cacheDir,
+                    "audio_first_${System.nanoTime()}.m4a"
+                )
+                val extractRes = withContext(Dispatchers.IO) {
+                    val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) extractCancelFlag.set(true)
+                    }
+                    try {
+                        DirectMediaCodecTranscoder.extractAudioCopyToM4a(
+                            context = context,
+                            sourceUri = sourceUri,
+                            outAudioFile = tempAudioCopy,
+                            clipStartUs = clipStartUs,
+                            clipEndUs = clipEndUs,
+                            cancelFlag = extractCancelFlag
+                        )
+                    } finally {
+                        cancelHook?.dispose()
+                        activeCancelAction.set(null)
+                    }
                 }
-                if (audioErr != null) {
+                if (extractCancelFlag.get()) {
+                    runCatching { tempAudioCopy.delete() }
                     return Media3TurboResult(
                         success = false,
-                        cancelled = false,
-                        isUnsupportedFormat = true,
-                        errorCodeName = "ERROR_CODE_AUDIO_PROCESSING_FAILED",
-                        errorDetail = "Audio-First check failed: $audioErr",
+                        cancelled = true,
                         elapsedSec = 0.0
                     )
+                }
+                if (extractRes.success && extractRes.audioFile != null) {
+                    preEncodedAudioFile = extractRes.audioFile
+                    preEncodedSharedBaselineUs = extractRes.sharedBaselineUs
+                    val measuredAudioBytes = extractRes.audioFile.length()
+                    if (activePlan.isTargetSizeMode && targetMb != null && measuredAudioBytes > 0L) {
+                        activePlan = adjustPlanForMeasuredAudioBytes(
+                            plan = activePlan,
+                            targetMb = targetMb,
+                            measuredAudioBytes = measuredAudioBytes,
+                            hwCaps = hwCaps,
+                            config = config
+                        )
+                        onPlanResolved(activePlan)
+                    }
+                } else {
+                    runCatching { tempAudioCopy.delete() }
+                    val audioErr = withContext(Dispatchers.IO) {
+                        DirectMediaCodecTranscoder.verifyAudioTrackReadable(
+                            context = context,
+                            sourceUri = sourceUri,
+                            clipStartUs = clipStartUs
+                        )
+                    }
+                    if (audioErr != null) {
+                        return Media3TurboResult(
+                            success = false,
+                            cancelled = false,
+                            isUnsupportedFormat = true,
+                            errorCodeName = "ERROR_CODE_AUDIO_PROCESSING_FAILED",
+                            errorDetail = "Audio-First check failed: $audioErr",
+                            elapsedSec = 0.0
+                        )
+                    }
                 }
             }
 

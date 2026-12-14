@@ -364,6 +364,145 @@ internal object DirectMediaCodecTranscoder {
      * Fast (~40-150ms) zero-reencode native MediaMuxer merge combining a freshly encoded
      * video-only MP4 with a pre-encoded Audio-First M4A track while preserving exact orientation.
      */
+    /**
+     * Extracts an already-compatible MP4 AAC audio track losslessly (~20-50 ms, zero re-encoding)
+     * into a clean standalone `.m4a` file with strict monotonic PTS sanitization.
+     * Isolating audio upfront lets Media3 Transformer run strictly video-only (preventing
+     * Media3 1.11.1 EOS muxer/AudioSampleExporter crashes at 99-100% that otherwise trigger a
+     * full second hardware video encode) AND exposes the exact byte size of the audio track
+     * before video bitrate planning begins.
+     */
+    fun extractAudioCopyToM4a(
+        context: Context,
+        sourceUri: Uri,
+        outAudioFile: File,
+        clipStartUs: Long?,
+        clipEndUs: Long?,
+        cancelFlag: AtomicBoolean
+    ): AudioPreTranscodeResult {
+        var aExt: MediaExtractor? = null
+        var aPfd: ParcelFileDescriptor? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        return try {
+            val (ext, pfd) = openExtractor(context, sourceUri)
+            aExt = ext
+            aPfd = pfd
+            val aIdx = findTrackIndex(ext, "audio/")
+            if (aIdx < 0) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "No audio track found for lossless AAC extract"
+                )
+            }
+            val aFmt = ext.getTrackFormat(aIdx)
+            val mime = aFmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (!mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "Audio track is not AAC ($mime)"
+                )
+            }
+
+            // Probe first video PTS for exact untrimmed A/V sync baseline
+            var firstVideoPtsUs: Long? = null
+            val vIdx = findTrackIndex(ext, "video/")
+            if (vIdx >= 0 && (clipStartUs == null || clipStartUs <= 0L)) {
+                ext.selectTrack(vIdx)
+                firstVideoPtsUs = ext.sampleTime.takeIf { it >= 0L }
+                ext.unselectTrack(vIdx)
+            }
+
+            ext.selectTrack(aIdx)
+            val safeStartUs = clipStartUs?.coerceAtLeast(0L) ?: 0L
+            val baselineUs: Long
+            if (safeStartUs > 0L) {
+                ext.seekTo(safeStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                baselineUs = safeStartUs
+            } else {
+                val firstAudioPtsUs = ext.sampleTime.takeIf { it >= 0L }
+                baselineUs = DirectTranscodeMath.resolveUntrimmedAvBaselineUs(
+                    firstVideoPtsUs = firstVideoPtsUs,
+                    firstAudioPtsUs = firstAudioPtsUs
+                ) ?: 0L
+            }
+
+            if (outAudioFile.exists()) runCatching { outAudioFile.delete() }
+            val outMux = MediaMuxer(outAudioFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = outMux
+            val muxTrack = outMux.addTrack(aFmt)
+            outMux.start()
+            muxerStarted = true
+
+            val buf = ByteBuffer.allocateDirect(256 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var lastPtsUs = Long.MIN_VALUE
+            var writtenSamples = 0
+
+            while (!cancelFlag.get()) {
+                val samplePts = ext.sampleTime
+                if (samplePts < 0L) break
+                if (clipEndUs != null && samplePts > clipEndUs) break
+                buf.clear()
+                val sz = ext.readSampleData(buf, 0)
+                if (sz < 0) break
+                if (safeStartUs > 0L && samplePts < safeStartUs) {
+                    ext.advance()
+                    continue
+                }
+                val normalizedPts = (samplePts - baselineUs).coerceAtLeast(0L)
+                val safePts = DirectTranscodeMath.sanitizeMonotonicPtsUs(
+                    candidatePtsUs = normalizedPts,
+                    lastPtsUs = lastPtsUs,
+                    minStepUs = 1_000L
+                )
+                info.offset = 0
+                info.size = sz
+                info.presentationTimeUs = safePts
+                info.flags = mapExtractorFlagsToCodecFlags(ext.sampleFlags)
+                outMux.writeSampleData(muxTrack, buf, info)
+                lastPtsUs = safePts
+                writtenSamples++
+                ext.advance()
+            }
+
+            if (cancelFlag.get()) {
+                runCatching { outAudioFile.delete() }
+                return AudioPreTranscodeResult(success = false, errorDetail = "Cancelled")
+            }
+            if (writtenSamples == 0) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "No readable AAC samples in audio track"
+                )
+            }
+            muxerStarted = false
+            outMux.stop()
+            if (!outAudioFile.exists() || outAudioFile.length() == 0L) {
+                return AudioPreTranscodeResult(
+                    success = false,
+                    errorDetail = "Lossless AAC extract wrote empty file"
+                )
+            }
+            AudioPreTranscodeResult(
+                success = true,
+                audioFile = outAudioFile,
+                sharedBaselineUs = if (safeStartUs <= 0L) baselineUs else null
+            )
+        } catch (t: Throwable) {
+            runCatching { outAudioFile.delete() }
+            AudioPreTranscodeResult(
+                success = false,
+                errorDetail = "${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+            )
+        } finally {
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { aExt?.release() }
+            runCatching { aPfd?.close() }
+        }
+    }
+
     fun muxVideoAndAudioFiles(
         videoOnlyFile: File,
         audioFile: File,

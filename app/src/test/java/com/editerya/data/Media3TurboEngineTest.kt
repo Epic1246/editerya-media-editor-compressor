@@ -870,5 +870,31 @@ class Media3TurboEngineTest {
             }
         }
     }
+
+    @Test
+    fun sampleLiveTurboSizeKbMeasuresSplitVideoOnlyAndAudioFirstFiles() {
+        val dir = java.io.File.createTempFile("turbo_size_test_", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val outFile = java.io.File(dir, "movie_Turbo.mp4")
+            // 1. Before any file exists -> 0 KB
+            assertEquals(0L, com.editerya.service.EncodingForegroundService.sampleLiveTurboSizeKb(outFile))
+
+            // 2. Audio-First pre-extracted/pre-transcoded + video-only temp files -> sum in KB
+            val audioTemp = java.io.File(dir, "audio_first_1001.m4a").apply { writeBytes(ByteArray(256 * 1024)) }
+            val videoTemp = java.io.File(dir, "video_only_1002.mp4").apply { writeBytes(ByteArray(3 * 1024 * 1024)) }
+            assertEquals(3_328L, com.editerya.service.EncodingForegroundService.sampleLiveTurboSizeKb(outFile))
+
+            // 3. Direct outputFile present (DirectMediaCodecTranscoder / final mux) -> prefers outputFile
+            outFile.writeBytes(ByteArray(4 * 1024 * 1024))
+            assertEquals(4_096L, com.editerya.service.EncodingForegroundService.sampleLiveTurboSizeKb(outFile))
+            audioTemp.delete()
+            videoTemp.delete()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
 

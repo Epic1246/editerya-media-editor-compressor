@@ -726,6 +726,7 @@ private fun FFLabAppRoot(
                                 isActiveStage = currentStage == AppScreenStage.CONFIG,
                                 isLoadingSubtitle = uiState.isLoadingSubtitle,
                                 isAiAutoAdded = uiState.aiSubtitlesAutoAdded,
+                                aiExportBanner = uiState.aiExportBanner,
                                 onPlaySourceMedia = { onPlaySourceMedia(media) },
                                 onPickSubtitleFile = {
                                     subtitlePickerLauncher.launch(

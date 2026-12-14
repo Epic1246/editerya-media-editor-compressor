@@ -190,6 +190,7 @@ class RemoteAiSubtitleService : Service() {
                     val customTargetLang = data.getString(KEY_CUSTOM_TARGET_LANG)
                     val styleName = data.getString(KEY_TRANSLATION_STYLE).orEmpty()
                     val customSystemPrompt = data.getString(KEY_CUSTOM_SYSTEM_PROMPT)
+                    val preloadedSubtitlesPath = data.getString(KEY_PRELOADED_SUBTITLES_PATH)
                     val locsBundle = data.getBundle(KEY_MODEL_LOCS_BUNDLE)
                     val modelLocs = LinkedHashMap<String, String>()
                     if (locsBundle != null) {
@@ -218,7 +219,8 @@ class RemoteAiSubtitleService : Service() {
                         customTargetLangCode = customTargetLang,
                         translationStyle = style,
                         customSystemPrompt = customSystemPrompt,
-                        modelLocations = modelLocs
+                        modelLocations = modelLocs,
+                        preloadedSubtitlesPath = preloadedSubtitlesPath
                     )
                 }
                 MSG_CANCEL_JOB -> {
@@ -313,7 +315,8 @@ class RemoteAiSubtitleService : Service() {
         customTargetLangCode: String?,
         translationStyle: AiTranslationStyle,
         customSystemPrompt: String?,
-        modelLocations: Map<String, String>
+        modelLocations: Map<String, String>,
+        preloadedSubtitlesPath: String? = null
     ) {
         cancelRunningJob()
         cancelRequested.set(false)
@@ -324,15 +327,16 @@ class RemoteAiSubtitleService : Service() {
             val workDir = FfmpegEngine.createWorkDir(applicationContext)
             val wavFile = File(workDir, "ai_audio_16k.wav")
             val jobStartMs = SystemClock.elapsedRealtime()
+            val isDirectSubtitleTranslation = !preloadedSubtitlesPath.isNullOrBlank()
 
             val targetLangCode = AiSubtitlePlanner.resolveTargetLanguageCode(
-                sourceChoice = sourceLanguage,
-                customSourceLangCode = customSourceLangCode,
+                sourceChoice = if (isDirectSubtitleTranslation) AiSourceLanguage.AUTO else sourceLanguage,
+                customSourceLangCode = if (isDirectSubtitleTranslation) null else customSourceLangCode,
                 targetChoice = translationTarget,
                 customTargetLangCode = customTargetLangCode
             )
-            val needsTranslation = targetLangCode != null
-            val totalSteps = if (needsTranslation) 3 else 2
+            val needsTranslation = isDirectSubtitleTranslation || targetLangCode != null
+            val totalSteps = if (isDirectSubtitleTranslation) 1 else if (needsTranslation) 3 else 2
 
             val wakeLock = runCatching {
                 val pm = applicationContext.getSystemService(POWER_SERVICE) as? PowerManager
@@ -353,8 +357,13 @@ class RemoteAiSubtitleService : Service() {
 
             try {
                 val requestedAsrEngine = AiSubtitleStack.resolveAsrEngine(sourceLanguage, customSourceLangCode)
-                // Verify all required models for the chosen spoken language + translation mode exist
-                for (spec in AiSubtitleStack.requiredModels(sourceLanguage, customSourceLangCode, needsTranslation)) {
+                val requiredModelSpecs = if (isDirectSubtitleTranslation) {
+                    listOf(AiSubtitleStack.translatorModel)
+                } else {
+                    AiSubtitleStack.requiredModels(sourceLanguage, customSourceLangCode, needsTranslation)
+                }
+                // Verify all required models for the chosen pipeline mode exist
+                for (spec in requiredModelSpecs) {
                     if (resolveLoc(spec).isNullOrBlank()) {
                         sendDone(
                             replyTo,
@@ -379,39 +388,94 @@ class RemoteAiSubtitleService : Service() {
                 val simd = CpuSimdProfile.detect(NativeCpuAffinity::getArm64SimdMask)
                 val initCpu = runCatching { cpuBooster.sampleLiveCpuStatusCached(force = true) }.getOrNull()
 
-                var displaySourceTag = when (sourceLanguage) {
-                    AiSourceLanguage.ENGLISH -> "EN"
-                    AiSourceLanguage.TURKISH -> "TR"
-                    AiSourceLanguage.CUSTOM -> customSourceLangCode?.uppercase(Locale.US) ?: "AUTO"
-                    AiSourceLanguage.AUTO -> "AUTO"
+                var displaySourceTag = if (isDirectSubtitleTranslation) {
+                    "SUB"
+                } else {
+                    when (sourceLanguage) {
+                        AiSourceLanguage.ENGLISH -> "EN"
+                        AiSourceLanguage.TURKISH -> "TR"
+                        AiSourceLanguage.CUSTOM -> customSourceLangCode?.uppercase(Locale.US) ?: "AUTO"
+                        AiSourceLanguage.AUTO -> "AUTO"
+                    }
                 }
                 var displayTargetTag = when (targetLangCode) {
                     null -> null
                     AiSubtitlePlanner.AUTO_TARGET_EN_TO_TR_ELSE_EN -> "TR/EN"
                     else -> targetLangCode.uppercase(Locale.US)
                 }
-                val plannedAsrLabel = when (requestedAsrEngine) {
-                    AiAsrEngine.BALBAL_MANAS_TR -> "Balbal-v2-Manas"
-                    AiAsrEngine.PARAKEET_ULTRA -> "Parakeet Ultra"
-                    AiAsrEngine.QWEN3_ASR -> "Qwen3-ASR 0.6B"
-                    AiAsrEngine.AUTO_ALL -> ""
+                val plannedAsrLabel = if (isDirectSubtitleTranslation) {
+                    ""
+                } else {
+                    when (requestedAsrEngine) {
+                        AiAsrEngine.BALBAL_MANAS_TR -> "Balbal-v2-Manas"
+                        AiAsrEngine.PARAKEET_ULTRA -> "Parakeet Ultra"
+                        AiAsrEngine.QWEN3_ASR -> "Qwen3-ASR 0.6B"
+                        AiAsrEngine.AUTO_ALL -> ""
+                    }
                 }
 
-                val stage1Stamps = ActivePerformanceStamps.resolveForGemmaPipeline(
-                    usedGpuBackend = false,
-                    usedMtp = false,
-                    usedTenVad = true,
-                    cpuSimd = simd,
-                    scudoLazyDecayActive = NativeCpuAffinity.isLoaded,
-                    isTranslationPhase = false,
-                    usedOnnxAsr = true,
-                    usedSmartTurnV3 = true
-                )
+                val asrUtterances = ArrayList<AiSubtitlePlanner.TimedUtterance>()
+                var effectiveTotalDurationSec = mediaDurationSec?.takeIf { it.isFinite() && it > 0.1 } ?: 1.0
+                var activeAsrLabel = plannedAsrLabel
+                var asrStamps: List<String> = emptyList()
+                var detectedSpokenLangCode: String? = null
+                var usedSileroVad = false
+                var usedSmartTurnV3 = false
 
-                // =========================================================================
-                // STAGE 1: Raw Untouched 16 kHz Audio Extraction + Silero VAD + Smart-Turn v3.2 (0->100%)
-                // =========================================================================
-                sendProgress(
+                if (isDirectSubtitleTranslation) {
+                    val subFile = File(preloadedSubtitlesPath!!)
+                    val rawText = if (subFile.isFile) runCatching { subFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty() else ""
+                    val parsedCues = SubtitleParser.parse(rawText).filter { it.text.isNotBlank() }
+                    for (cue in parsedCues) {
+                        val startMs = kotlin.math.round(cue.startSec * 1000.0).toLong().coerceAtLeast(0L)
+                        val endMs = kotlin.math.round(cue.endSec * 1000.0).toLong().coerceAtLeast(startMs + 100L)
+                        val cleanLine = cue.text.replace("\r\n", "\n").replace("\n", " ").trim()
+                        if (cleanLine.isNotEmpty()) {
+                            asrUtterances.add(
+                                AiSubtitlePlanner.TimedUtterance(
+                                    startMs = startMs,
+                                    endMs = endMs,
+                                    originalText = cleanLine,
+                                    translatedText = null
+                                )
+                            )
+                        }
+                    }
+                    if (asrUtterances.isEmpty()) {
+                        sendDone(
+                            replyTo,
+                            requestId,
+                            RemoteAiSubtitleResult(
+                                success = false,
+                                cancelled = false,
+                                elapsedWallSec = wallSec(),
+                                errorMessage = s.errNoSubtitlesLoaded
+                            )
+                        )
+                        return@launch
+                    }
+                    val lastCueSec = (asrUtterances.maxOfOrNull { it.endMs } ?: 1000L) / 1000.0
+                    effectiveTotalDurationSec = maxOf(effectiveTotalDurationSec, lastCueSec, 1.0)
+                    if (targetLangCode == AiSubtitlePlanner.AUTO_TARGET_EN_TO_TR_ELSE_EN) {
+                        val sampleCombined = asrUtterances.take(6).joinToString(" ") { it.originalText }
+                        detectedSpokenLangCode = if (AiSubtitlePlanner.looksLikeEnglishText(sampleCombined)) "en" else null
+                    }
+                } else {
+                    val stage1Stamps = ActivePerformanceStamps.resolveForGemmaPipeline(
+                        usedGpuBackend = false,
+                        usedMtp = false,
+                        usedTenVad = true,
+                        cpuSimd = simd,
+                        scudoLazyDecayActive = NativeCpuAffinity.isLoaded,
+                        isTranslationPhase = false,
+                        usedOnnxAsr = true,
+                        usedSmartTurnV3 = true
+                    )
+
+                    // =========================================================================
+                    // STAGE 1: Raw Untouched 16 kHz Audio Extraction + Silero VAD + Smart-Turn v3.2 (0->100%)
+                    // =========================================================================
+                    sendProgress(
                     replyTo,
                     requestId,
                     RemoteAiProgressUpdate(
@@ -509,7 +573,7 @@ class RemoteAiSubtitleService : Service() {
                     )
                     return@launch
                 }
-                val effectiveTotalDurationSec = mediaDurationSec
+                effectiveTotalDurationSec = mediaDurationSec
                     ?: (wavInfo.totalSamples.toDouble() / AiSubtitlePlanner.SAMPLE_RATE_HZ.toDouble())
                 val totalDurationMs = ((wavInfo.totalSamples * 1000L) / AiSubtitlePlanner.SAMPLE_RATE_HZ)
                     .coerceAtLeast(1L)
@@ -587,15 +651,17 @@ class RemoteAiSubtitleService : Service() {
                 //   - English + 24 EU: moondream/parakeet-ultra (Sherpa-ONNX INT8 TDT)
                 //   - Asian & MENA: Qwen3-ASR-0.6B (Sherpa-ONNX INT8, Apache 2.0)
                 // =========================================================================
-                val asrStamps = ActivePerformanceStamps.resolveForGemmaPipeline(
+                usedSileroVad = vadResult.usedSileroVad
+                usedSmartTurnV3 = vadResult.usedSmartTurnV3
+                asrStamps = ActivePerformanceStamps.resolveForGemmaPipeline(
                     usedGpuBackend = false,
                     usedMtp = false,
-                    usedTenVad = vadResult.usedSileroVad,
+                    usedTenVad = usedSileroVad,
                     cpuSimd = simd,
                     scudoLazyDecayActive = NativeCpuAffinity.isLoaded,
                     isTranslationPhase = false,
                     usedOnnxAsr = true,
-                    usedSmartTurnV3 = vadResult.usedSmartTurnV3
+                    usedSmartTurnV3 = usedSmartTurnV3
                 )
                 sendProgress(
                     replyTo,
@@ -685,13 +751,13 @@ class RemoteAiSubtitleService : Service() {
                     return@launch
                 }
 
-                val activeAsrLabel = resolvedAsr.engineDisplayName
-                var detectedSpokenLangCode = resolvedAsr.detectedLangCode
+                activeAsrLabel = resolvedAsr.engineDisplayName
+                detectedSpokenLangCode = resolvedAsr.detectedLangCode
                 if (displaySourceTag == "AUTO" && !detectedSpokenLangCode.isNullOrBlank()) {
                     displaySourceTag = detectedSpokenLangCode.uppercase(Locale.US)
                 }
 
-                val asrUtterances = ArrayList<AiSubtitlePlanner.TimedUtterance>(vadSegments.size)
+                asrUtterances.ensureCapacity(vadSegments.size)
                 val pendingAsrGroup = ArrayList<AiSubtitlePlanner.TimedUtterance>(AiSubtitlePlanner.PREVIEW_GROUP_UTTERANCES)
                 var asrPreviewSeq = 0
                 val stage2StartMs = SystemClock.elapsedRealtime()
@@ -863,6 +929,7 @@ class RemoteAiSubtitleService : Service() {
                 if (displaySourceTag == "AUTO" && !detectedSpokenLangCode.isNullOrBlank()) {
                     displaySourceTag = detectedSpokenLangCode.uppercase(Locale.US)
                 }
+                }
                 val concreteTargetLangCode: String? = when (targetLangCode) {
                     null -> null
                     AiSubtitlePlanner.AUTO_TARGET_EN_TO_TR_ELSE_EN ->
@@ -881,9 +948,14 @@ class RemoteAiSubtitleService : Service() {
                 val finalTimedUtterances: List<AiSubtitlePlanner.TimedUtterance>
                 var finalStamps = asrStamps
 
-                val effectiveNeedsTranslation = needsTranslation && !concreteTargetLangCode.isNullOrBlank() &&
-                    !concreteTargetLangCode.equals(detectedSpokenLangCode, ignoreCase = true)
-                val effectiveTotalSteps = if (effectiveNeedsTranslation) 3 else 2
+                val effectiveNeedsTranslation = if (isDirectSubtitleTranslation) {
+                    !concreteTargetLangCode.isNullOrBlank()
+                } else {
+                    needsTranslation && !concreteTargetLangCode.isNullOrBlank() &&
+                        !concreteTargetLangCode.equals(detectedSpokenLangCode, ignoreCase = true)
+                }
+                val effectiveTotalSteps = if (isDirectSubtitleTranslation) 1 else if (effectiveNeedsTranslation) 3 else 2
+                val stage3StepIndex = if (isDirectSubtitleTranslation) 1 else 3
                 val effectiveDisplayTargetTag = if (effectiveNeedsTranslation) displayTargetTag else null
 
                 if (!effectiveNeedsTranslation) {
@@ -894,7 +966,7 @@ class RemoteAiSubtitleService : Service() {
                         requestId,
                         RemoteAiProgressUpdate(
                             stage = AiSubtitleStage.TRANSLATING,
-                            stepIndex = 3,
+                            stepIndex = stage3StepIndex,
                             totalSteps = effectiveTotalSteps,
                             percent = 0,
                             detailMessage = s.aiSubStageLoadingGemma(AiSubtitleStack.translatorModel.displayName),
@@ -904,7 +976,7 @@ class RemoteAiSubtitleService : Service() {
                             elapsedWallSec = wallSec(),
                             processedUnits = 0,
                             totalUnits = asrUtterances.size,
-                            detectedLanguage = displaySourceTag.takeUnless { it == "AUTO" },
+                            detectedLanguage = displaySourceTag.takeUnless { it == "AUTO" || it == "SUB" },
                             translatedTargetLanguage = effectiveDisplayTargetTag,
                             liveCpuStatus = runCatching {
                                 cpuBooster.sampleLiveCpuStatusCached(SystemClock.elapsedRealtime())
@@ -938,7 +1010,7 @@ class RemoteAiSubtitleService : Service() {
                                 requestId,
                                 RemoteAiProgressUpdate(
                                     stage = AiSubtitleStage.TRANSLATING,
-                                    stepIndex = 3,
+                                    stepIndex = stage3StepIndex,
                                     totalSteps = effectiveTotalSteps,
                                     percent = 1,
                                     detailMessage = s.aiSubStageLoadingGemma(AiSubtitleStack.translatorModel.displayName),
@@ -948,7 +1020,7 @@ class RemoteAiSubtitleService : Service() {
                                     elapsedWallSec = wallSec(),
                                     processedUnits = 0,
                                     totalUnits = asrUtterances.size,
-                                    detectedLanguage = displaySourceTag.takeUnless { it == "AUTO" },
+                                    detectedLanguage = displaySourceTag.takeUnless { it == "AUTO" || it == "SUB" },
                                     translatedTargetLanguage = effectiveDisplayTargetTag,
                                     liveCpuStatus = runCatching {
                                         cpuBooster.sampleLiveCpuStatusCached(SystemClock.elapsedRealtime())
@@ -982,12 +1054,12 @@ class RemoteAiSubtitleService : Service() {
                     finalStamps = ActivePerformanceStamps.resolveForGemmaPipeline(
                         usedGpuBackend = activeEngine.usedGpu,
                         usedMtp = false,
-                        usedTenVad = vadResult.usedSileroVad,
+                        usedTenVad = usedSileroVad,
                         cpuSimd = simd,
                         scudoLazyDecayActive = NativeCpuAffinity.isLoaded,
                         isTranslationPhase = true,
-                        usedOnnxAsr = true,
-                        usedSmartTurnV3 = vadResult.usedSmartTurnV3
+                        usedOnnxAsr = !isDirectSubtitleTranslation,
+                        usedSmartTurnV3 = usedSmartTurnV3
                     )
 
                     val resolvedTargetCode = requireNotNull(concreteTargetLangCode)
@@ -1020,7 +1092,7 @@ class RemoteAiSubtitleService : Service() {
                         requestId,
                         RemoteAiProgressUpdate(
                             stage = AiSubtitleStage.TRANSLATING,
-                            stepIndex = 3,
+                            stepIndex = stage3StepIndex,
                             totalSteps = effectiveTotalSteps,
                             percent = 2,
                             detailMessage = s.aiSubStageGemmaFirstBatch(AiSubtitleStack.translatorModel.displayName),
@@ -1284,7 +1356,7 @@ class RemoteAiSubtitleService : Service() {
                                         requestId,
                                         RemoteAiProgressUpdate(
                                             stage = AiSubtitleStage.TRANSLATING,
-                                            stepIndex = 3,
+                                            stepIndex = stage3StepIndex,
                                             totalSteps = effectiveTotalSteps,
                                             percent = subPct,
                                             detailMessage = s.aiSubStageGemmaProcessing(subDone, asrUtterances.size),
@@ -1365,7 +1437,7 @@ class RemoteAiSubtitleService : Service() {
                             requestId,
                             RemoteAiProgressUpdate(
                                 stage = AiSubtitleStage.TRANSLATING,
-                                stepIndex = 3,
+                                stepIndex = stage3StepIndex,
                                 totalSteps = effectiveTotalSteps,
                                 percent = pct,
                                 detailMessage = s.aiSubStageGemmaProcessing(lineNum, asrUtterances.size),
@@ -1472,6 +1544,7 @@ class RemoteAiSubtitleService : Service() {
                 runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
                 runCatching { cpuBooster.stop() }
                 runCatching { workDir.deleteRecursively() }
+                preloadedSubtitlesPath?.let { runCatching { File(it).delete() } }
                 activeRequestId.compareAndSet(requestId, 0)
             }
         }
@@ -2480,6 +2553,7 @@ class RemoteAiSubtitleService : Service() {
         const val KEY_SUCCESS = "success"
         const val KEY_CANCELLED = "cancelled"
         const val KEY_RESULT_SRT_PATH = "result_srt_path"
+        const val KEY_PRELOADED_SUBTITLES_PATH = "preloaded_subtitles_path"
         const val KEY_CUE_COUNT = "cue_count"
         const val KEY_ERROR_MSG = "error_msg"
     }
@@ -2523,6 +2597,7 @@ internal object RemoteAiSubtitleClient {
             translationStyle: AiTranslationStyle = AiTranslationStyle.NATURAL_DAILY,
             customSystemPrompt: String? = null,
             modelLocations: Map<String, String> = emptyMap(),
+            preloadedSubtitlesPath: String? = null,
             onProgress: (RemoteAiProgressUpdate) -> Unit
         ): RemoteAiSubtitleResult {
             if (closed.get()) {
@@ -2550,6 +2625,9 @@ internal object RemoteAiSubtitleClient {
                         putString(RemoteAiSubtitleService.KEY_TRANSLATION_STYLE, translationStyle.name)
                         if (!customSystemPrompt.isNullOrBlank()) {
                             putString(RemoteAiSubtitleService.KEY_CUSTOM_SYSTEM_PROMPT, customSystemPrompt.trim())
+                        }
+                        if (!preloadedSubtitlesPath.isNullOrBlank()) {
+                            putString(RemoteAiSubtitleService.KEY_PRELOADED_SUBTITLES_PATH, preloadedSubtitlesPath)
                         }
                         if (modelLocations.isNotEmpty()) {
                             putBundle(

@@ -681,6 +681,13 @@ interface AppStrings {
     val aiSubLinkNoneMatched: String
     val aiSubActionDeleteModels: String
     val aiSubActionGenerate: String
+    val aiSubActionTranslateLoaded: String
+    val subSaveSubtitleButton: String
+    val aiSubLoadedSubtitleBanner: (name: String, count: Int) -> String
+    val aiSubUseAudioInsteadButton: String
+    val aiSubUseLoadedSubtitleButton: String
+    val aiSubDirectTranslateBannerLabel: String
+    val aiSubSelectTargetHint: String
     val aiSubActionCancel: String
     val aiSubActionExportSrt: String
     val aiSubActionExportAss: String
@@ -1361,6 +1368,15 @@ object TurkishStrings : AppStrings {
     override val aiSubLinkNoneMatched = "Seçilen dosyalardan uyumlu AI modeli bulunamadı."
     override val aiSubActionDeleteModels = "Modelleri Sil"
     override val aiSubActionGenerate = "Otomatik Altyazı Oluştur"
+    override val aiSubActionTranslateLoaded = "Yüklü Altyazıyı Çevir"
+    override val subSaveSubtitleButton = "Altyazıyı Kaydet"
+    override val aiSubLoadedSubtitleBanner: (String, Int) -> String = { name, count ->
+        "Yüklü altyazı seçildi: $name ($count satır) · Doğrudan Hy-MT3 ile çevrilecek"
+    }
+    override val aiSubUseAudioInsteadButton = "Sesten Üret"
+    override val aiSubUseLoadedSubtitleButton = "Yüklü Altyazıyı Çevir"
+    override val aiSubDirectTranslateBannerLabel = "Yüklü Altyazı"
+    override val aiSubSelectTargetHint = "Yüklü altyazıyı çevirmek için yukarıdan bir çıktı dili seçin."
     override val aiSubActionCancel = "Durdur"
     override val aiSubActionExportSrt = ".SRT Kaydet"
     override val aiSubActionExportAss = ".ASS Kaydet"
@@ -2043,6 +2059,15 @@ object EnglishStrings : AppStrings {
     override val aiSubLinkNoneMatched = "No compatible AI model matched."
     override val aiSubActionDeleteModels = "Delete Models"
     override val aiSubActionGenerate = "Generate Auto-Subtitles"
+    override val aiSubActionTranslateLoaded = "Translate Loaded Subtitle"
+    override val subSaveSubtitleButton = "Save Subtitle"
+    override val aiSubLoadedSubtitleBanner: (String, Int) -> String = { name, count ->
+        "Loaded subtitle selected: $name ($count lines) · Translates directly via Hy-MT3"
+    }
+    override val aiSubUseAudioInsteadButton = "Use Audio"
+    override val aiSubUseLoadedSubtitleButton = "Translate Loaded Subtitle"
+    override val aiSubDirectTranslateBannerLabel = "Loaded Subtitle"
+    override val aiSubSelectTargetHint = "Select an output language above to translate the loaded subtitle."
     override val aiSubActionCancel = "Stop"
     override val aiSubActionExportSrt = "Save .SRT"
     override val aiSubActionExportAss = "Save .ASS"

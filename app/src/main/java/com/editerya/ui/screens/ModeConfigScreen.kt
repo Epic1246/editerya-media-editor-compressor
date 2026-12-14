@@ -117,6 +117,7 @@ fun ModeConfigScreen(
     isActiveStage: Boolean = true,
     isLoadingSubtitle: Boolean = false,
     isAiAutoAdded: Boolean = false,
+    aiExportBanner: String? = null,
     onPlaySourceMedia: () -> Unit = {},
     onPickSubtitleFile: () -> Unit = {},
     onStartAiSubtitleClick: () -> Unit = { viewModel.startAiSubtitleGeneration() },
@@ -770,6 +771,8 @@ fun ModeConfigScreen(
                             onUpdateCue = viewModel::updateSubtitleCue,
                             onAddCueAt = viewModel::addSubtitleCueAt,
                             onDeleteCue = viewModel::deleteSubtitleCue,
+                            onSaveSubtitleClick = { viewModel.exportSubtitlesAsFile(asAss = false) },
+                            exportBanner = aiExportBanner,
                             isAiAutoAdded = isAiAutoAdded
                         )
                     }
@@ -867,6 +870,44 @@ private fun TwoPassTargetSummaryCard(
     } else null
     val vkbps = adaptivePlan?.videoBitrateKbps
     val abps = adaptivePlan?.audioBitrateKbps ?: reqAbps
+    val turboVkbps = remember(
+        media,
+        config.mode,
+        config.targetMbInput,
+        config.manualDurationInput,
+        config.codec,
+        config.bitDepth,
+        config.resolution,
+        config.fps,
+        config.audioBitrateInput
+    ) {
+        if (dur != null && dur > 0.0) {
+            runCatching {
+                (com.editerya.data.Media3TurboEngine.estimateInitialVideoBitrateBps(media, config) / 1000)
+                    .coerceAtLeast(48)
+            }.getOrNull()
+        } else null
+    }
+    val (outW, outH) = FfmpegMath.resolveEffectiveOutputDimensions(
+        width = media.width,
+        height = media.height,
+        resolution = config.resolution,
+        sampleAspectRatio = media.sampleAspectRatio
+    )
+    val rawSrcFps = (media.fps ?: 30.0).coerceIn(15.0, 120.0)
+    val effFps = if (config.fps == com.editerya.domain.FpsOption.FPS_30) minOf(rawSrcFps, 30.0) else rawSrcFps
+    val fpsTag = FfmpegMath.formatFpsCompact(effFps) ?: "${effFps.toInt()}fps"
+    val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
+    val qualityLabel = if (vkbps != null) {
+        val rawBpp = (vkbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
+        val effBpp = if (config.codec == com.editerya.domain.VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
+        when {
+            effBpp >= 0.045 -> if (isTurkish) "Çok Net" else "Ultra Crisp"
+            effBpp >= 0.024 -> if (isTurkish) "Net" else "Crisp"
+            effBpp >= 0.015 -> if (isTurkish) "Dengeli" else "Balanced"
+            else -> if (isTurkish) "Sıkı Bütçe" else "Tight"
+        }
+    } else null
 
     ConfigSectionCard(
         title = strings.twoPassTitle,
@@ -920,6 +961,26 @@ private fun TwoPassTargetSummaryCard(
                         style = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
+                    if (turboVkbps != null || qualityLabel != null) {
+                        Spacer(Modifier.height(4.dp))
+                        val liveDetailLine = buildString {
+                            if (turboVkbps != null) {
+                                append("MediaCodec: ${turboVkbps}k")
+                                append("  ·  ")
+                            }
+                            append("${outW}×${outH} ${fpsTag}")
+                            if (!qualityLabel.isNullOrBlank()) {
+                                append("  ·  ")
+                                append(qualityLabel)
+                            }
+                        }
+                        Text(
+                            text = liveDetailLine,
+                            style = MonoLabelStyle.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                            modifier = Modifier.testTag("two_pass_live_engine_bitrate_row")
+                        )
+                    }
                     if (FfmpegMath.isBitrateWarningLow(vkbps)) {
                         Spacer(Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {

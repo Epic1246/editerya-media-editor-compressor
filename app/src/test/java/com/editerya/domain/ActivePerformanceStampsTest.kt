@@ -200,10 +200,18 @@ class ActivePerformanceStampsTest {
             usedSmartTurnV3 = true
         )
         assertEquals(
-            listOf("GPU OpenCL", "ML Drift", "ONNX INT8", "INT8 Weights", "Silero + Smart-Turn v3", "Scudo", "Zero-Copy SAF"),
+            listOf("GPU OpenCL", "ML Drift", "INT8 Weights", "Scudo", "Zero-Copy SAF"),
             gpuSmartTurnStamps
         )
-        assertFalse(gpuSmartTurnStamps.any { it.contains("Gemma", ignoreCase = true) || it.contains("Whisper", ignoreCase = true) || it.contains("Qwen", ignoreCase = true) })
+        assertFalse(
+            gpuSmartTurnStamps.any {
+                it.contains("Gemma", ignoreCase = true) ||
+                    it.contains("Whisper", ignoreCase = true) ||
+                    it.contains("Qwen", ignoreCase = true) ||
+                    it.contains("Silero", ignoreCase = true) ||
+                    it.contains("Smart-Turn", ignoreCase = true)
+            }
+        )
 
         val gpuOnlyStamps = ActivePerformanceStamps.resolveForGemmaPipeline(
             usedGpuBackend = true,
@@ -213,7 +221,7 @@ class ActivePerformanceStampsTest {
             scudoLazyDecayActive = false
         )
         assertEquals(
-            listOf("GPU OpenCL", "ML Drift", "ONNX INT8", "INT8 Weights", "Silero VAD", "Zero-Copy SAF"),
+            listOf("GPU OpenCL", "ML Drift", "INT8 Weights", "Zero-Copy SAF"),
             gpuOnlyStamps
         )
         assertFalse("MTP Adaptive" in gpuOnlyStamps)
@@ -226,7 +234,7 @@ class ActivePerformanceStampsTest {
             scudoLazyDecayActive = false
         )
         assertEquals(
-            listOf("CPU XNNPACK", "NEON", "ONNX INT8", "INT8 Weights", "Silero VAD", "Zero-Copy SAF"),
+            listOf("CPU XNNPACK", "NEON", "INT8 Weights", "Zero-Copy SAF"),
             cpuFallbackStamps
         )
 
@@ -241,8 +249,13 @@ class ActivePerformanceStampsTest {
             usedSmartTurnV3 = true
         )
         assertEquals(
-            listOf("ONNX INT8", "I8MM", "DotProd", "NEON", "Silero + Smart-Turn v3", "Scudo", "Zero-Copy SAF"),
+            listOf("ONNX INT8", "I8MM", "DotProd", "NEON", "Scudo", "Zero-Copy SAF"),
             asrStageStamps
+        )
+        assertFalse(
+            asrStageStamps.any {
+                it.contains("Silero", ignoreCase = true) || it.contains("Smart-Turn", ignoreCase = true)
+            }
         )
     }
 }
