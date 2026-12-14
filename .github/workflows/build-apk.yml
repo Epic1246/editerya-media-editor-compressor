@@ -402,7 +402,8 @@ jobs:
 
       - name: Build Provenance Attestation (Sigstore SLSA)
         id: provenance
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event.repository.private != true
+        continue-on-error: true
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/${{ env.APK_ADI }}
@@ -423,7 +424,7 @@ jobs:
             ### Verification & Build Provenance
             - **APK SHA-256:** `${{ steps.checksums.outputs.apk_sha256 }}`
             - **Signing Certificate SHA-256:** `${{ steps.checksums.outputs.cert_sha256 }}`
-            - **Sigstore SLSA Provenance:** [View Attestation](${{ steps.provenance.outputs.attestation-url }})
+            - **Sigstore SLSA Provenance:** ${{ steps.provenance.outputs.attestation-url && format('[View Attestation]({0})', steps.provenance.outputs.attestation-url) || 'Skipped on private repository' }}
 
             ```bash
             sha256sum -c ${{ env.APK_ADI }}.sha256
