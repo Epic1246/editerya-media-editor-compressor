@@ -90,15 +90,16 @@ object FfmpegMath {
         val rawBpp = (videoBitrateKbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
         val effectiveBpp = if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
         val effShort = minOf(outW, outH)
-        return (effShort >= 1000 && effectiveBpp < 0.018) ||
-            (effFps > 35.0 && effectiveBpp < 0.022)
+        return (effShort >= 1000 && effectiveBpp < 0.023) ||
+            (effFps > 35.0 && effectiveBpp < 0.026)
     }
 
     /**
      * Automatically picks clean FPS and Resolution targets for Target-Size modes based on effective
      * Bits-Per-Pixel (BPP), codec efficiency (H.265 = 1.35x), source resolution/FPS, and audio
-     * bitrate budget. Strictly preserves any axis the user manually touched while still adapting
-     * the untouched axis against the locked choice.
+     * bitrate budget. Crispness floors (~1.45 Mbps H.264 / ~1.05 Mbps H.265 for 1080p30;
+     * ~385 kbps H.264 / ~285 kbps H.265 for 720p30) prevent hardware 1-pass macroblocking.
+     * Strictly preserves any axis the user manually touched while still adapting the untouched axis.
      */
     fun recommendTargetSizeFpsAndResolution(
         media: MediaInfo?,
@@ -144,7 +145,7 @@ object FfmpegMath {
             val evalRes = if (resolutionTouched) currentResolution else ResolutionOption.ORIGINAL
             when {
                 lowBitrate -> FpsOption.FPS_30
-                rawSrcFps > 35.0 && effectiveBppFor(evalRes, FpsOption.ORIGINAL) < 0.022 -> FpsOption.FPS_30
+                rawSrcFps > 35.0 && effectiveBppFor(evalRes, FpsOption.ORIGINAL) < 0.026 -> FpsOption.FPS_30
                 else -> FpsOption.ORIGINAL
             }
         }
@@ -154,25 +155,25 @@ object FfmpegMath {
         } else if (lowBitrate) {
             when {
                 hasDims && srcShort < 720 -> ResolutionOption.P480
-                effectiveBppFor(ResolutionOption.P720, newFps) < 0.011 -> ResolutionOption.P480
+                effectiveBppFor(ResolutionOption.P720, newFps) < 0.014 -> ResolutionOption.P480
                 else -> ResolutionOption.P720
             }
         } else {
             val origBpp = effectiveBppFor(ResolutionOption.ORIGINAL, newFps)
             when {
                 srcShort >= 1440 -> when {
-                    origBpp >= 0.022 -> ResolutionOption.ORIGINAL
-                    effectiveBppFor(ResolutionOption.P1080, newFps) >= 0.018 -> ResolutionOption.P1080
-                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.011 -> ResolutionOption.P720
+                    origBpp >= 0.024 -> ResolutionOption.ORIGINAL
+                    effectiveBppFor(ResolutionOption.P1080, newFps) >= 0.023 -> ResolutionOption.P1080
+                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.014 -> ResolutionOption.P720
                     else -> ResolutionOption.P480
                 }
                 srcShort >= 1000 -> when {
-                    origBpp >= 0.018 -> ResolutionOption.ORIGINAL
-                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.011 -> ResolutionOption.P720
+                    origBpp >= 0.023 -> ResolutionOption.ORIGINAL
+                    effectiveBppFor(ResolutionOption.P720, newFps) >= 0.014 -> ResolutionOption.P720
                     else -> ResolutionOption.P480
                 }
                 srcShort >= 720 -> when {
-                    origBpp >= 0.011 -> ResolutionOption.ORIGINAL
+                    origBpp >= 0.014 -> ResolutionOption.ORIGINAL
                     else -> ResolutionOption.P480
                 }
                 else -> ResolutionOption.ORIGINAL

@@ -1692,13 +1692,10 @@ object Media3TurboEngine {
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
                         if (wants10BitHevc) {
-                            val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
-                            val safeOpRate = (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
                             fun build10BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
                                 val settingsBuilder = VideoEncoderSettings.Builder()
                                     .setBitrate(bitrateBps)
                                     .setiFrameIntervalSeconds(targetGopSec.toFloat())
-                                    .setEncoderPerformanceParameters(safeOpRate, CODEC_PRIORITY_NON_REALTIME)
                                 if (useCbrMode) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                                 } else if (hwCaps.supportsVbr) {
@@ -1730,13 +1727,9 @@ object Media3TurboEngine {
                                 aacCaps = aacCaps
                             )
                         } else {
-                            val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
-                            val safeOpRate = if (isHighResStream) {
-                                (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
-                            } else {
-                                chipMaxFps?.roundToInt()?.coerceIn(30, 480) ?: 240
-                            }
-
+                            // Never pass high KEY_OPERATING_RATE (240/480 fps) to Qualcomm/MTK/Exynos VPUs:
+                            // high operating-rate forces hardware encoders into fast low-quality ME/RDO mode
+                            // with heavy macroblocking at the same bitrate.
                             fun build8BitFactory(
                                 useCbrMode: Boolean,
                                 bitrateBps: Int,
@@ -1745,7 +1738,6 @@ object Media3TurboEngine {
                                 val settingsBuilder = VideoEncoderSettings.Builder()
                                     .setBitrate(bitrateBps)
                                     .setiFrameIntervalSeconds(targetGopSec.toFloat())
-                                    .setEncoderPerformanceParameters(safeOpRate, CODEC_PRIORITY_NON_REALTIME)
                                 if (useCbrMode) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                                 } else if (hwCaps.supportsVbr) {
@@ -1814,15 +1806,9 @@ object Media3TurboEngine {
                         } else {
                             fallbackAdjustedBps.coerceAtMost(24_000_000)
                         }
-                        val delegateOpRate = if (attemptMode == EncoderAttemptMode.SAFE_FPS_FALLBACK) {
-                            30
-                        } else {
-                            (hwCaps.maxFpsForSize(outW, outH) ?: effectiveFps).roundToInt().coerceIn(30, 120)
-                        }
                         val fallbackVideoSettings = VideoEncoderSettings.Builder()
                             .setBitrate(cappedBitrate)
                             .setiFrameIntervalSeconds(targetGopSec.toFloat())
-                            .setEncoderPerformanceParameters(delegateOpRate, CODEC_PRIORITY_NON_REALTIME)
                             .apply {
                                 if (hwCaps.supportsVbr) {
                                     setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
@@ -2630,8 +2616,12 @@ object Media3TurboEngine {
                 highestHevcMainLevel = highestHevcMainLevel
             )
 
-            fun buildMediaFormat(withCbr: Boolean, profileLevel: Pair<Int, Int>?): MediaFormat {
-                val bps = if (withCbr) targetVideoBitrateBps else vbrFallbackBitrateBps
+            fun buildMediaFormat(bitrateMode: Int?, profileLevel: Pair<Int, Int>?): MediaFormat {
+                val bps = if (bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) {
+                    targetVideoBitrateBps
+                } else {
+                    vbrFallbackBitrateBps
+                }
                 return MediaFormat.createVideoFormat(mime, width, height).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bps)
@@ -2660,25 +2650,25 @@ object Media3TurboEngine {
                         setInteger(MediaFormat.KEY_PROFILE, profileLevel.first)
                         setInteger(MediaFormat.KEY_LEVEL, profileLevel.second)
                     }
-                    if (withCbr) {
-                        setInteger(
-                            MediaFormat.KEY_BITRATE_MODE,
-                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                        )
+                    if (bitrateMode != null) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
                     }
                 }
             }
 
-            val attempts = buildList<Pair<Boolean, Pair<Int, Int>?>> {
+            val attempts = buildList<Pair<Int?, Pair<Int, Int>?>> {
                 if (useCbrIfSupported) {
-                    if (preferredProfileLevel != null) add(true to preferredProfileLevel)
-                    add(true to null)
+                    if (preferredProfileLevel != null) add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR to preferredProfileLevel)
+                    add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR to null)
                 }
-                if (preferredProfileLevel != null) add(false to preferredProfileLevel)
-                add(false to null)
+                if (preferredProfileLevel != null) add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR to preferredProfileLevel)
+                add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR to null)
+                if (preferredProfileLevel != null) add(null to preferredProfileLevel)
+                add(null to null)
             }
-            for ((withCbr, profileLevel) in attempts) {
-                val attemptFormat = if (withCbr) {
+            for ((bitrateMode, profileLevel) in attempts) {
+                val isCbr = bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                val attemptFormat = if (isCbr) {
                     configFormat
                 } else {
                     configFormat.buildUpon().setAverageBitrate(vbrFallbackBitrateBps).build()
@@ -2687,7 +2677,7 @@ object Media3TurboEngine {
                     DefaultCodec(
                         context,
                         attemptFormat,
-                        buildMediaFormat(withCbr, profileLevel),
+                        buildMediaFormat(bitrateMode, profileLevel),
                         codecName,
                         /* isDecoder= */ false,
                         /* outputSurface= */ null

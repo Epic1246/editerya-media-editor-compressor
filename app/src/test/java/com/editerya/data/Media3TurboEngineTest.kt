@@ -803,5 +803,72 @@ class Media3TurboEngineTest {
         assertTrue(detail.contains("NullPointerException"))
         assertTrue(detail.contains("nextEncoderInputBuffer.data was null"))
     }
+
+    @Test
+    fun exhaustiveTargetSizeMatrixNeverOvershootsAndAlwaysUsesVbrAcrossResolutionsAndCodecs() {
+        val targets = listOf(1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 100.0)
+        val durations = listOf(15.0, 60.0, 120.0, 240.0)
+        val profiles = listOf(
+            Triple(3840, 2160, 60.0),
+            Triple(1920, 1080, 60.0),
+            Triple(1920, 1080, 30.0),
+            Triple(1280, 720, 30.0)
+        )
+        val caps = defaultVideoCaps(supportsCbr = true).copy(minBitrateBps = 64_000)
+        val aac = defaultAudioCaps()
+
+        for (targetMb in targets) {
+            for (dur in durations) {
+                // Skip physically impossible extreme combos like 240s into 1 MB (audio+video floor > 1 MB)
+                if ((targetMb * 1_000_000.0 * 8.0) / dur < 110_000.0) continue
+                for ((w, h, fps) in profiles) {
+                    for (codec in listOf(VideoCodecOption.H264, VideoCodecOption.H265)) {
+                        val media = sampleMedia(width = w, height = h, durationSec = dur, fps = fps)
+                        val cfg = ModeConfigState(
+                            mode = ProcessingMode.CUSTOM_SIZE,
+                            targetMbInput = targetMb.toString(),
+                            codec = codec,
+                            audioBitrateInput = ""
+                        )
+                        val probe = SourceTrackProbe(
+                            displayDims = w to h,
+                            durationSec = dur,
+                            sourceTotalBitrateBps = 25_000_000,
+                            sourceAudioBitrateBps = 192_000,
+                            sourceAudioMime = "audio/mp4a-latm",
+                            sourceAudioChannels = 2,
+                            sourceAudioSampleRate = 48_000,
+                            sourceVideoFps = fps
+                        )
+                        val turboPlan = Media3TurboEngine.computeTurboBitratePlan(media, cfg, probe, caps, aac)
+                        assertFalse("VBR must always be active for target=$targetMb dur=$dur", turboPlan.useCbr)
+                        val turboBytes = ((turboPlan.videoBitrateBps + turboPlan.audioBitrateBps).toDouble() / 8.0) * dur
+                        assertTrue(
+                            "Turbo projected $turboBytes bytes >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
+                            turboBytes < targetMb * 1_000_000.0
+                        )
+
+                        val effAudio = com.editerya.domain.FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, cfg, targetMb)
+                        val ffPlan = com.editerya.domain.FfmpegMath.calculateAdaptiveTwoPassPlan(
+                            targetMb = targetMb,
+                            durationSec = dur,
+                            audioBitrateKbps = effAudio,
+                            codec = codec,
+                            width = w,
+                            height = h,
+                            resolution = cfg.resolution,
+                            fpsOption = cfg.fps,
+                            sourceFps = fps
+                        )
+                        val ffMb = ((ffPlan.videoBitrateKbps + ffPlan.audioBitrateKbps) * dur) / 8000.0
+                        assertTrue(
+                            "FFmpeg projected ${ffMb}MB >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
+                            ffMb < targetMb
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 

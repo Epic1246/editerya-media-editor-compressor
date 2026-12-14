@@ -703,8 +703,8 @@ class FfmpegMathTest {
             fps = 60.0
         )
 
-        // 1) 60s 1080p60 -> 10 MB H.264 @ 128k audio (1152k): auto-drops FPS to 30fps, keeps sharp 1080p30
-        val (fps60s, res60s) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+        // 1) 60s 1080p60 -> 10 MB H.264 @ 128k audio (1152k, 1080p30 BPP=0.0185 < 0.023): auto-picks crisp 720p30!
+        val (fps60sH264, res60sH264) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
             durationSec = 60.0,
@@ -715,26 +715,26 @@ class FfmpegMathTest {
             currentFps = FpsOption.ORIGINAL,
             currentResolution = ResolutionOption.ORIGINAL
         )
-        assertEquals(FpsOption.FPS_30, fps60s)
-        assertEquals(ResolutionOption.ORIGINAL, res60s)
+        assertEquals(FpsOption.FPS_30, fps60sH264)
+        assertEquals(ResolutionOption.P720, res60sH264)
 
-        // 2) Raising audio bitrate to 320k cuts video budget to 960k -> automatically steps untouched resolution to 720p30!
-        val (fpsHighAudio, resHighAudio) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+        // 2) Switching codec to H.265 (+35% efficiency -> eff BPP=0.0250 >= 0.023) automatically restores crisp 1080p30!
+        val (fps60sH265, res60sH265) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
             durationSec = 60.0,
-            audioBitrateKbps = 320,
-            codec = VideoCodecOption.H264,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H265,
             fpsTouched = false,
             resolutionTouched = false,
-            currentFps = fps60s,
-            currentResolution = res60s
+            currentFps = fps60sH264,
+            currentResolution = res60sH264
         )
-        assertEquals(FpsOption.FPS_30, fpsHighAudio)
-        assertEquals(ResolutionOption.P720, resHighAudio)
+        assertEquals(FpsOption.FPS_30, fps60sH265)
+        assertEquals(ResolutionOption.ORIGINAL, res60sH265)
 
-        // 3) Switching codec to H.265 (+35% efficiency) restores crisp 1080p30 at the same 320k audio!
-        val (fpsH265, resH265) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+        // 3) Raising audio bitrate to 320k on H.265 cuts video budget to 960k (eff BPP=0.0208 < 0.023) -> auto-steps to 720p30!
+        val (fpsHighAudioH265, resHighAudioH265) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
             durationSec = 60.0,
@@ -742,17 +742,17 @@ class FfmpegMathTest {
             codec = VideoCodecOption.H265,
             fpsTouched = false,
             resolutionTouched = false,
-            currentFps = fpsHighAudio,
-            currentResolution = resHighAudio
+            currentFps = fps60sH265,
+            currentResolution = res60sH265
         )
-        assertEquals(FpsOption.FPS_30, fpsH265)
-        assertEquals(ResolutionOption.ORIGINAL, resH265)
+        assertEquals(FpsOption.FPS_30, fpsHighAudioH265)
+        assertEquals(ResolutionOption.P720, resHighAudioH265)
 
-        // 4) Locking FPS to Original (60fps) on 60s 1080p60 -> 10 MB H.264 adapts untouched resolution to 720p60
+        // 4) Locking FPS to Original (60fps) on 45s 1080p60 -> 10 MB H.264 adapts untouched resolution to 720p60
         val (fpsLocked60, resAdapted60) = FfmpegMath.recommendTargetSizeFpsAndResolution(
             media = media1080p60,
             targetMb = 10.0,
-            durationSec = 60.0,
+            durationSec = 45.0,
             audioBitrateKbps = 128,
             codec = VideoCodecOption.H264,
             fpsTouched = true,
