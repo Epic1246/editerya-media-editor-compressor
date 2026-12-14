@@ -4,7 +4,7 @@ Editerya Media Editor & Compressor builds on the work of the open-source media, 
 
 ## Media & Video Processing
 - **FFmpeg** (`https://ffmpeg.org`) — GPLv3 (compiled with GPL components)
-- **arthenica/ffmpeg-kit-next** (`https://github.com/arthenica/ffmpeg-kit-next`) — LGPLv3 / GPLv3
+- **arthenica/ffmpeg-kit-next (Taner Sener)** (`https://github.com/arthenica/ffmpeg-kit-next`) — LGPLv3 / GPLv3
 - **x264** (`https://www.videolan.org/developers/x264.html`) — GPLv2+
 - **x265** (`https://www.videolan.org/developers/x265.html`) — GPLv2+
 - **libass** (`https://github.com/libass/libass`) — ISC License

@@ -4,8 +4,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.12](https://img.shields.io/badge/v2.4.12-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.12)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.12)
+[![v2.4.14](https://img.shields.io/badge/v2.4.14-2E7D32?style=flat-square)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.14)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.14)
 
 <p>
   <a href="#why-editerya">
@@ -13,14 +13,14 @@
   </a>
 </p>
 
-<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.12/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.12)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.12" height="64" />
+<a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/download/v2.4.14/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.14)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.14" height="64" />
 </a>
 
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.12">Release v2.4.12 (Signed APK, SHA-256 &amp; Source Code)</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/tag/v2.4.14">Release v2.4.14 (Signed APK, SHA-256 &amp; Source Code)</a></sub>
 
 </div>
 
@@ -71,7 +71,7 @@ Editerya is distributed under **GNU GPL-3.0-or-later** (`SPDX-License-Identifier
 
 | Component | Purpose | License |
 | :--- | :--- | :--- |
-| **FFmpeg & `ffmpeg-kit-next`** | Core transcoding, muxing, `ffprobe`, `libass`, `libzimg` | LGPL / GPLv3 |
+| **FFmpeg & `ffmpeg-kit-next` (Taner Sener)** | Core transcoding, muxing, `ffprobe`, `libass`, `libzimg` | LGPL / GPLv3 |
 | **`libx264` & `libx265`** | H.264 & 10-bit HEVC software encoders | GPLv2+ |
 | **AndroidX Media3 & Jetpack Compose** | Hardware Transformer, ExoPlayer, 120Hz UI | Apache 2.0 |
 | **Sherpa-ONNX & ONNX Runtime** | On-device ASR & VAD inference runtimes | Apache 2.0 / MIT |
