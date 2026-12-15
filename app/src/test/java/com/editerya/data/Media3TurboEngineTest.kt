@@ -744,7 +744,7 @@ class Media3TurboEngineTest {
             h264ProjectedWith18PctVbrDrift < 10_000_000.0
         )
 
-        // Verify H.264 quality plan enables B-frames, max complexity, anti-burst min-QP, and crisp IDR max-QP
+        // Verify 7-tier BPP H.264 quality plan (Tier 6: 24s 4K30 -> 10 MB @ ~2.46 Mbps, bpp ~0.0099)
         val qPlan4k = Media3TurboEngine.computeH264QualityPlan(
             videoMime = android.media.MediaFormat.MIMETYPE_VIDEO_AVC,
             width = 3840,
@@ -758,11 +758,43 @@ class Media3TurboEngineTest {
         assertEquals(2, qPlan4k!!.preferredMaxBFrames)
         assertEquals(1, qPlan4k.fallbackMaxBFrames)
         assertEquals(2, qPlan4k.complexity)
-        assertEquals(28, qPlan4k.qpIMin)
-        assertEquals(41, qPlan4k.qpIMax)
-        assertEquals(30, qPlan4k.qpPMin)
-        assertEquals(47, qPlan4k.qpPMax)
-        assertEquals(34, qPlan4k.initialQpI)
+        assertEquals(33, qPlan4k.qpIMin)
+        assertEquals(40, qPlan4k.qpIMax)
+        assertEquals(35, qPlan4k.qpPMin)
+        assertEquals(44, qPlan4k.qpPMax)
+        assertEquals(36, qPlan4k.initialQpI)
+
+        // Tier 1 (abundant BPP >= 0.080, e.g. 1080p30 @ 6 Mbps): wide studio sharpness down to QP 16/18
+        val qPlanAbundant = Media3TurboEngine.computeH264QualityPlan(
+            videoMime = android.media.MediaFormat.MIMETYPE_VIDEO_AVC,
+            width = 1920,
+            height = 1080,
+            fps = 30,
+            videoBitrateBps = 6_000_000,
+            isTargetSizeMode = true,
+            maxComplexity = 2
+        )!!
+        assertEquals(16, qPlanAbundant.qpIMin)
+        assertEquals(32, qPlanAbundant.qpIMax)
+        assertEquals(18, qPlanAbundant.qpPMin)
+        assertEquals(36, qPlanAbundant.qpPMax)
+
+        // Tier 7 (long video extreme starvation < 0.0085 bpp, e.g. 3-min 4K30 -> 10 MB @ 400 kbps):
+        // leaves qpPMax/BMax uncapped at 51 so long clips never overshoot target MB, while guarding I-frames
+        val qPlanLong4k = Media3TurboEngine.computeH264QualityPlan(
+            videoMime = android.media.MediaFormat.MIMETYPE_VIDEO_AVC,
+            width = 3840,
+            height = 2160,
+            fps = 30,
+            videoBitrateBps = 400_000,
+            isTargetSizeMode = true,
+            maxComplexity = 2
+        )!!
+        assertEquals(34, qPlanLong4k.qpIMin)
+        assertEquals(45, qPlanLong4k.qpIMax)
+        assertEquals(36, qPlanLong4k.qpPMin)
+        assertEquals(51, qPlanLong4k.qpPMax)
+        assertEquals(51, qPlanLong4k.qpBMax)
 
         // Apply to MediaFormat on SDK 36 with Qualcomm vendor extensions
         val fmtWithB = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
@@ -778,11 +810,11 @@ class Media3TurboEngineTest {
         )
         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_MAX_B_FRAMES))
         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_COMPLEXITY))
-        assertEquals(41, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
-        assertEquals(47, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
-        assertEquals(49, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
-        assertEquals(41, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
-        assertEquals(34, fmtWithB.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
+        assertEquals(40, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(44, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
+        assertEquals(46, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
+        assertEquals(40, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
+        assertEquals(36, fmtWithB.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
 
         // When B-frames fall back to 0, B-frame QP keys are omitted while I/P QP bounds stay active
         val fmtNoB = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
@@ -794,7 +826,7 @@ class Media3TurboEngineTest {
         )
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
-        assertEquals(41, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(40, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
 
         // H.265 returns null (left completely untouched)
         assertEquals(

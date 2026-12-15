@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.4.27
+- **Fine-Grained 7-Tier BPP Hardware H.264 QP Ladder & Strict `< 10 MB` VBR Calibration (`Media3TurboEngine`):**
+  - Expanded `computeH264QualityPlan` from 3 coarse buckets to a smooth **7-tier BPP-calibrated QP ladder** (`≥ 0.080`, `0.045–0.080`, `0.028–0.045`, `0.018–0.028`, `0.012–0.018`, `0.0085–0.012`, `< 0.0085`):
+    - Abundant/high-BPP videos (short clips, 720p/1080p) unlock low `qpMin` (`16..24`) for crisp detail while capping spikes at `36..42`.
+    - Tight 4K/1080p target-size clips (`0.0085–0.012 bpp`, e.g. 24s 4K → 10 MB) raise `qpPMin` to `35` (`qpIMin = 33`, `initialQp = 36/38`) so easy scenes stop overspending bits at `QP 32–34` and redirect budget so high-motion peaks stay capped at **`QP 44`** (eliminating remaining `QP 47` bursts).
+    - Extreme long-video starvation (`< 0.0085 bpp`, e.g. multi-minute 4K/1080p into 10–20 MB) leaves `qpPMax/BMax = 51` uncapped so long clips never overshoot their MB limit while still blocking opening reservoir blowouts and `QP=51` IDR collapse (`qpIMax = 45`).
+  - Restored non-MediaTek H.264 VBR `baseMargin` to `0.855` (`0.75×` stress drop) to eliminate the `+284 KB` 10 MB overshoot observed in `v2.4.26` while preserving H.265 completely unchanged.
+
 ## v2.4.26
 - **Fixed MediaCodec Hardware H.264 Post-5s Macroblock / `QP=51` Collapse (`Media3TurboEngine`, `DirectMediaCodecTranscoder`):**
   - Enabled **H.264 B-frames** (`KEY_MAX_B_FRAMES = 2` → fallback `1` → `0` on API 29+ with `AVCProfileHigh`) in both `DirectMediaCodecTranscoder` (with B-frame-safe non-monotonic `MediaMuxer` PTS pass-through so `ctts` timestamps stay exact) and `CleanHardwareEncoderFactory` (promoted to primary for 8-bit SDR H.264 Target-Size with `DefaultEncoderFactory` fallback), upgrading hardware H.264 from 0-B-frame `I-P-P-P` (`maxRef=1`) to bidirectional `I-B-B-P` prediction.

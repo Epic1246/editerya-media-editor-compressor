@@ -365,18 +365,22 @@ object Media3TurboEngine {
     ): Int = if (codec == VideoCodecOption.H264 && isTargetSizeMode) 5 else 2
 
     /**
-     * Computes hardware H.264 quality tuning parameters (B-frames, offline complexity, and
-     * BPP-aware QP bounds / initial QP) to prevent the classic mobile H.264 "first 4–5 seconds
-     * clean, then permanent QP=51 macroblock collapse" failure mode:
-     * 1. Enables `KEY_MAX_B_FRAMES = 2` (fallback `1`, then `0` on API 29+ with `AVCProfileHigh`)
-     *    so hardware encoders switch from 0-B-frame `I-P-P-P` (`maxRef=1`) to `I-B-B-P`
-     *    bidirectional prediction (~25–40% bitrate efficiency gain).
-     * 2. Requests maximum hardware complexity (`KEY_COMPLEXITY = complexityRange.upper`).
-     * 3. On Target-Size H.264 encodes (API 31+), sets BPP-calibrated `qpIMin`/`qpPMin` (preventing
-     *    a `t=0..2s` bit-reservoir blowout from starting at low `initQp=20` and starving the rest
-     *    of the clip), `qpIMax` (preventing periodic IDRs from collapsing into 21 KB `QP=50-51`
-     *    mosaics that poison the entire next GOP), and safe `qpPMax`/`qpBMax` ceilings that keep
-     *    macroblocks coherent without causing target-MB overshoot.
+     * Computes hardware H.264 quality tuning parameters (B-frames, offline complexity, and a
+     * fine-grained 7-tier BPP-calibrated QP window + initial QP) across every resolution, FPS,
+     * and clip duration:
+     * 1. Requests `KEY_MAX_B_FRAMES = 2` (fallback `1`, then `0` on API 29+ with `AVCProfileHigh`)
+     *    and maximum hardware `KEY_COMPLEXITY` (`complexityRange.upper`).
+     * 2. On Target-Size H.264 encodes (API 31+ standard `KEY_VIDEO_QP_*` + runtime-checked
+     *    Qualcomm `vendor.qti-ext-enc-qp-range.*` / `initial-qp.*`), selects one of **7 BPP tiers**:
+     *    - Tiers 1–3 (`bpp >= 0.028`, high/normal budget): low `qpMin` (`16..24`) for maximum crispness
+     *      and tight `qpMax` (`36..42`) to block any sudden quality dip.
+     *    - Tiers 4–6 (`0.0085 <= bpp < 0.028`, tight 1080p/4K targets such as 24s 4K → 10 MB):
+     *      progressively raises `qpMin` (`28..35`) and `initialQp` (`31..38`) so easy scenes and the
+     *      opening 2 seconds never burn excess reservoir bits, redirecting budget to cap high-motion
+     *      P-frames cleanly at `qpPMax = 43..44` and IDRs at `qpIMax = 39..40` without target-MB overflow.
+     *    - Tier 7 (`bpp < 0.0085`, very long videos into small MB targets): keeps `qpPMax/BMax = 51`
+     *      (uncapped H.264 ceiling) so long clips NEVER overshoot target MB, while still preventing
+     *      `t=0..2s` blowout (`qpIMin=34, qpPMin=36`) and `QP=51` IDR mosaic collapse (`qpIMax=45`).
      * Returns `null` for non-H.264 codecs (leaving H.265 completely untouched).
      */
     internal fun computeH264QualityPlan(
@@ -410,47 +414,114 @@ object Media3TurboEngine {
             fps.toDouble().coerceIn(15.0, 120.0)
         val bpp = videoBitrateBps.toDouble().coerceAtLeast(64_000.0) / pixelsPerSec
         return when {
-            bpp < 0.018 -> HardwareH264QualityPlan(
+            // Tier 1: Abundant BPP (e.g. short clips, 720p30 >= 2.2 Mbps, 1080p30 >= 5.0 Mbps)
+            bpp >= 0.080 -> HardwareH264QualityPlan(
                 preferredMaxBFrames = 2,
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
-                qpIMin = 28,
-                qpIMax = 41,
-                qpPMin = 30,
-                qpPMax = 47,
-                qpBMin = 32,
-                qpBMax = 49,
-                initialQpI = 34,
-                initialQpP = 36,
-                initialQpB = 38
+                qpIMin = 16,
+                qpIMax = 32,
+                qpPMin = 18,
+                qpPMax = 36,
+                qpBMin = 20,
+                qpBMax = 38,
+                initialQpI = 22,
+                initialQpP = 24,
+                initialQpB = 26
             )
-            bpp < 0.035 -> HardwareH264QualityPlan(
+            // Tier 2: High BPP (e.g. 720p30 1.2–2.2 Mbps, 1080p30 2.8–5.0 Mbps, 4K30 11–20 Mbps)
+            bpp >= 0.045 -> HardwareH264QualityPlan(
                 preferredMaxBFrames = 2,
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
-                qpIMin = 24,
+                qpIMin = 19,
+                qpIMax = 35,
+                qpPMin = 21,
+                qpPMax = 40,
+                qpBMin = 23,
+                qpBMax = 42,
+                initialQpI = 25,
+                initialQpP = 27,
+                initialQpB = 29
+            )
+            // Tier 3: Healthy Target-Size BPP (e.g. 1080p30 1.7–2.8 Mbps, 4K30 7–11 Mbps)
+            bpp >= 0.028 -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 22,
+                qpIMax = 37,
+                qpPMin = 24,
+                qpPMax = 42,
+                qpBMin = 26,
+                qpBMax = 44,
+                initialQpI = 28,
+                initialQpP = 30,
+                initialQpB = 32
+            )
+            // Tier 4: Moderate-Tight BPP (e.g. 60s 1080p30 -> 10 MB, 4K30 4.5–7 Mbps)
+            bpp >= 0.018 -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 26,
                 qpIMax = 39,
-                qpPMin = 26,
-                qpPMax = 44,
-                qpBMin = 28,
-                qpBMax = 46,
+                qpPMin = 28,
+                qpPMax = 43,
+                qpBMin = 30,
+                qpBMax = 45,
                 initialQpI = 31,
                 initialQpP = 33,
                 initialQpB = 35
             )
+            // Tier 5: Tight BPP (e.g. 1080p30 750k–1.1M, 1080p60 1.5–2.2M, 4K30 3.0–4.5M)
+            bpp >= 0.012 -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 30,
+                qpIMax = 40,
+                qpPMin = 32,
+                qpPMax = 44,
+                qpBMin = 34,
+                qpBMax = 46,
+                initialQpI = 34,
+                initialQpP = 36,
+                initialQpB = 38
+            )
+            // Tier 6: Ultra-Tight BPP (e.g. 24s 4K30 -> 10 MB @ ~2.5 Mbps, 2m 1080p30 -> 10 MB)
+            // Raises qpPMin=35 so easy scenes stop overspending bits at QP 32–34 and redirects
+            // budget so motion peaks stay capped at QP 44 (eliminating QP 47–51 macroblock bursts).
+            bpp >= 0.0085 -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 33,
+                qpIMax = 40,
+                qpPMin = 35,
+                qpPMax = 44,
+                qpBMin = 37,
+                qpBMax = 46,
+                initialQpI = 36,
+                initialQpP = 38,
+                initialQpB = 40
+            )
+            // Tier 7: Extreme Long-Video Starvation (< 0.0085 bpp, e.g. 2–10 min 4K/1080p -> 10–20 MB)
+            // Keeps qpPMax/BMax uncapped at 51 so long clips NEVER overshoot target MB, while still
+            // preventing opening reservoir blowout (qpMin 34/36) and QP=51 IDR collapse (qpIMax=45).
             else -> HardwareH264QualityPlan(
                 preferredMaxBFrames = 2,
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
-                qpIMin = 20,
-                qpIMax = 36,
-                qpPMin = 22,
-                qpPMax = 42,
-                qpBMin = 24,
-                qpBMax = 44,
-                initialQpI = 27,
-                initialQpP = 29,
-                initialQpB = 31
+                qpIMin = 34,
+                qpIMax = 45,
+                qpPMin = 36,
+                qpPMax = 51,
+                qpBMin = 38,
+                qpBMax = 51,
+                initialQpI = 38,
+                initialQpP = 40,
+                initialQpB = 42
             )
         }
     }
@@ -755,18 +826,15 @@ object Media3TurboEngine {
 
             // Hardware rate-control selection:
             // - H.264 uses single-pass hardware VBR (when supported) with B-frames, max complexity,
-            //   5s GOP, and BPP-aware QP bounds so hardware rate control never collapses after 4–5s.
-            //   Non-MediaTek H.264 VBR retains a tight `0.885` base margin (`0.55x` stress drop)
-            //   so we don't starve 4K/1080p H.264 by throwing away >20% of the user's MB budget,
-            //   while MediaTek VBR keeps `0.855` + full stress drop.
+            //   5s GOP, and the 7-tier BPP-calibrated QP ladder so quality stays uniform without
+            //   post-5s macroblock bursts. Non-MediaTek H.264 VBR uses `0.855` base margin with
+            //   `0.75x` stress drop (preventing the +284 KB 10 MB overshoot observed at `0.885`
+            //   when QP ceilings protect high-motion scenes), while MediaTek VBR keeps `0.855` +
+            //   full stress drop.
             // - Non-MediaTek H.265 keeps CBR-first (`0.900` base margin) with in-place VBR fallback.
             val useCbr = resolveShouldUseCbr(config.codec, hwCaps)
             val isNonMtkH264Vbr = !useCbr && !hwCaps.isMediaTekEncoder && config.codec == VideoCodecOption.H264
-            val baseMargin = when {
-                useCbr -> 0.900
-                isNonMtkH264Vbr -> 0.885
-                else -> 0.855
-            }
+            val baseMargin = if (useCbr) 0.900 else 0.855
             val smallTargetNotch = when {
                 targetMb <= 1.0 + 1e-6 -> 0.055
                 targetMb <= 2.0 + 1e-6 -> 0.040
@@ -777,7 +845,7 @@ object Media3TurboEngine {
             }
             val effectiveStressDrop = when {
                 useCbr -> (stress.turboExtraMarginDrop * 0.5).coerceAtMost(0.06)
-                isNonMtkH264Vbr -> (stress.turboExtraMarginDrop * 0.55).coerceAtMost(0.065)
+                isNonMtkH264Vbr -> (stress.turboExtraMarginDrop * 0.75).coerceAtMost(0.085)
                 else -> stress.turboExtraMarginDrop
             }
             val hwRateControlMargin = (baseMargin - smallTargetNotch - effectiveStressDrop)
