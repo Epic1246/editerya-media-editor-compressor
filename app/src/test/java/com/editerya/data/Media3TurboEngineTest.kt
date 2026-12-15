@@ -95,11 +95,27 @@ class Media3TurboEngineTest {
             aacCaps = defaultAudioCaps()
         )
         assertTrue(plan.isTargetSizeMode)
-        assertTrue("Non-MediaTek target-size MediaCodec should use single-pass CBR when supported", plan.useCbr)
+        assertFalse("H.264 target-size MediaCodec must use VBR when supported to avoid Qualcomm CBR QP=51 collapse", plan.useCbr)
         assertTrue(plan.forceAudioReencode)
         assertEquals(128_000, plan.audioBitrateBps)
         val projectedBytes = ((plan.videoBitrateBps + plan.audioBitrateBps).toDouble() / 8.0) * 60.0
         assertTrue("Expected projected bytes ($projectedBytes) strictly below 20,000,000", projectedBytes < 20_000_000.0)
+
+        // H.265 on non-MediaTek keeps single-pass CBR-first
+        val hevcPlan = Media3TurboEngine.computeTurboBitratePlan(
+            media = media,
+            config = config.copy(codec = VideoCodecOption.H265),
+            probe = highAudioProbe,
+            hwCaps = defaultVideoCaps(supportsCbr = true).copy(codecName = "c2.qti.hevc.encoder"),
+            aacCaps = defaultAudioCaps()
+        )
+        assertTrue("Non-MediaTek H.265 target-size MediaCodec should keep single-pass CBR when supported", hevcPlan.useCbr)
+
+        // H.264 Target-Size uses 4s GOP while H.265 and CRF/Trim retain 2s GOP
+        assertEquals(4, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = true))
+        assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = false))
+        assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H265, isTargetSizeMode = true))
+        assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H265, isTargetSizeMode = false))
 
         // When source AAC is already <= requested + 12k, pass-through cleanly without re-encoding audio
         val matchingAudioProbe = highAudioProbe.copy(sourceAudioBitrateBps = 128_000)
@@ -624,18 +640,31 @@ class Media3TurboEngineTest {
         )
         val plan60s = Media3TurboEngine.computeTurboBitratePlan(
             media = sampleMedia(durationSec = 60.0, fps = 30.0),
-            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "128"),
+            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, codec = VideoCodecOption.H264, audioBitrateInput = "128"),
             probe = probe60s,
             hwCaps = defaultVideoCaps(supportsCbr = true),
             aacCaps = defaultAudioCaps()
         )
-        assertTrue("Non-MediaTek target-size plan should use single-pass hardware CBR", plan60s.useCbr)
+        assertFalse("H.264 target-size plan should use single-pass hardware VBR", plan60s.useCbr)
         assertTrue(
-            "Expected healthy CBR bitrate >= 2.05 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
-            plan60s.videoBitrateBps >= 2_050_000
+            "Expected healthy H.264 VBR bitrate >= 2.00 Mbps on 60s->20MB (got ${plan60s.videoBitrateBps})",
+            plan60s.videoBitrateBps >= 2_000_000
         )
         val projected60s = ((plan60s.videoBitrateBps + plan60s.audioBitrateBps).toDouble() / 8.0) * 60.0
         assertTrue("Expected projected bytes ($projected60s) strictly below 20,000,000", projected60s < 20_000_000.0)
+
+        val plan60sHevc = Media3TurboEngine.computeTurboBitratePlan(
+            media = sampleMedia(durationSec = 60.0, fps = 30.0),
+            config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, codec = VideoCodecOption.H265, audioBitrateInput = "128"),
+            probe = probe60s,
+            hwCaps = defaultVideoCaps(supportsCbr = true).copy(codecName = "c2.qti.hevc.encoder"),
+            aacCaps = defaultAudioCaps()
+        )
+        assertTrue("Non-MediaTek H.265 target-size plan should keep single-pass hardware CBR", plan60sHevc.useCbr)
+        assertTrue(
+            "Expected healthy H.265 CBR bitrate >= 2.05 Mbps on 60s->20MB (got ${plan60sHevc.videoBitrateBps})",
+            plan60sHevc.videoBitrateBps >= 2_050_000
+        )
 
         // Changing audio bitrate (128k -> 320k) on a 320k source must automatically lower MediaCodec video bitrate
         val probe60sHighSrcAudio = probe60s.copy(sourceAudioBitrateBps = 320_000)
@@ -660,11 +689,84 @@ class Media3TurboEngineTest {
             plan60sHighAudio.videoBitrateBps < plan60sLowAudio.videoBitrateBps
         )
 
-        // VBR fallback from CBR applies a safety trim so VBR stays under targetMb
-        val vbrFallback = Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s)
+        // VBR fallback from CBR applies a safety trim on CBR plans (H.265) and preserves VBR plans (H.264) without double-trimming
+        val vbrFallbackHevc = Media3TurboEngine.computeVbrFallbackBitrateBps(plan60sHevc)
         assertTrue(
-            "Expected VBR fallback ($vbrFallback) strictly below CBR plan (${plan60s.videoBitrateBps})",
-            vbrFallback < plan60s.videoBitrateBps
+            "Expected H.265 VBR fallback ($vbrFallbackHevc) strictly below CBR plan (${plan60sHevc.videoBitrateBps})",
+            vbrFallbackHevc < plan60sHevc.videoBitrateBps
+        )
+        assertEquals(plan60s.videoBitrateBps, Media3TurboEngine.computeVbrFallbackBitrateBps(plan60s))
+    }
+
+    @Test
+    fun fourKTenMbH264UsesVbrAndFourSecondGopWhileHevcPreservesCbrAndTenBit() {
+        val media4k10Bit = sampleMedia(
+            width = 3840,
+            height = 2160,
+            durationSec = 24.155,
+            audioCodec = "aac",
+            fps = 30.0,
+            pixFmt = "yuv420p10le"
+        ).copy(videoCodec = "hevc", sizeBytes = 42_000_000L)
+        val probe4k = SourceTrackProbe(
+            displayDims = 3840 to 2160,
+            durationSec = 24.155,
+            sourceTotalBitrateBps = 13_900_000,
+            sourceAudioBitrateBps = 128_000,
+            sourceAudioMime = "audio/mp4a-latm",
+            sourceAudioChannels = 2,
+            sourceAudioSampleRate = 48_000,
+            sourceVideoFps = 30.0
+        )
+        val qcomAvcCaps = defaultVideoCaps(supportsCbr = true).copy(codecName = "c2.qti.avc.encoder")
+        val qcomHevcCaps = defaultVideoCaps(supportsCbr = true).copy(codecName = "c2.qti.hevc.encoder")
+
+        val h264Config = ModeConfigState(
+            mode = ProcessingMode.CUSTOM_SIZE,
+            targetMbInput = "10",
+            codec = VideoCodecOption.H264,
+            bitDepth = BitDepthOption.BIT_8,
+            audioBitrateInput = "128"
+        )
+        val h264Plan = Media3TurboEngine.computeTurboBitratePlan(
+            media = media4k10Bit,
+            config = h264Config,
+            probe = probe4k,
+            hwCaps = qcomAvcCaps,
+            aacCaps = defaultAudioCaps()
+        )
+        assertFalse("4K 10MB H.264 must use VBR (not CBR) to prevent Qualcomm QP=51 collapse after 4-5s", h264Plan.useCbr)
+        assertEquals(4, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = true))
+        val h264ProjectedWith18PctVbrDrift =
+            ((h264Plan.videoBitrateBps * 1.18 + h264Plan.audioBitrateBps) / 8.0) * 24.155 + 220_000.0
+        assertTrue(
+            "4K 10MB H.264 VBR with +18% drift ($h264ProjectedWith18PctVbrDrift) must stay < 10,000,000 bytes",
+            h264ProjectedWith18PctVbrDrift < 10_000_000.0
+        )
+
+        // Rare CBR-only H.264 hardware encoder (supportsVbr = false) still falls back cleanly to CBR
+        val cbrOnlyAvcCaps = qcomAvcCaps.copy(supportsVbr = false)
+        assertTrue(Media3TurboEngine.resolveShouldUseCbr(VideoCodecOption.H264, cbrOnlyAvcCaps))
+
+        // 10-bit H.265 keeps CBR-first, 2s GOP, and 10-bit Media3 pipeline
+        val hevcConfig = h264Config.copy(codec = VideoCodecOption.H265, bitDepth = BitDepthOption.BIT_10)
+        val hevcPlan = Media3TurboEngine.computeTurboBitratePlan(
+            media = media4k10Bit,
+            config = hevcConfig,
+            probe = probe4k,
+            hwCaps = qcomHevcCaps,
+            aacCaps = defaultAudioCaps()
+        )
+        assertTrue("Non-MTK H.265 10-bit must keep CBR-first", hevcPlan.useCbr)
+        assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H265, isTargetSizeMode = true))
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = true,
+                sourceIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = false
+            )
         )
     }
 
@@ -886,10 +988,14 @@ class Media3TurboEngineTest {
                             sourceVideoFps = fps
                         )
                         val qcomPlan = Media3TurboEngine.computeTurboBitratePlan(media, cfg, probe, qcomCaps, aac)
-                        assertTrue("Non-MTK CBR must be active for target=$targetMb dur=$dur", qcomPlan.useCbr)
+                        if (codec == VideoCodecOption.H264) {
+                            assertFalse("Non-MTK H.264 must use VBR to avoid CBR QP=51 collapse for target=$targetMb dur=$dur", qcomPlan.useCbr)
+                        } else {
+                            assertTrue("Non-MTK H.265 CBR must be active for target=$targetMb dur=$dur", qcomPlan.useCbr)
+                        }
                         val qcomBytes = ((qcomPlan.videoBitrateBps + qcomPlan.audioBitrateBps).toDouble() / 8.0) * dur
                         assertTrue(
-                            "Turbo CBR projected $qcomBytes bytes >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
+                            "Turbo plan projected $qcomBytes bytes >= ${targetMb}MB for ${w}x${h}@${fps} $codec ${dur}s",
                             qcomBytes < targetMb * 1_000_000.0
                         )
 

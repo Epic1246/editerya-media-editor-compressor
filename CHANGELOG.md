@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.4.24
+- **Fixed MediaCodec Hardware H.264 Quality Collapse After 4–5 Seconds (`Media3TurboEngine`):**
+  - Switched hardware **H.264** target-size encoding to single-pass **`BITRATE_MODE_VBR`** (`resolveShouldUseCbr`) whenever VBR is supported, preventing Qualcomm `c2.qti.avc.encoder`'s strict CBR leaky-bucket catch-up from starving IDR keyframes to `QP=51` (~20 KB for 4K IDRs) and locking P-frames into a permanent `QP=51` macroblock spiral after the first 4–5 seconds, while activating Android 12+ VBR quality floors and preserving strict single-pass anti-overshoot headroom (`0.855` base margin).
+  - Applied a **4-second GOP** (`resolveTargetGopSeconds`) on H.264 target-size encodes so periodic forced IDRs stop consuming 25–30% of tight 4K/1080p budgets (~350–400 kbps reclaimed for sharper IDRs and cleaner P-frames) and requested resolution/FPS-safe `AVCProfileHigh` (CABAC + 8×8 DCT) via `resolveSafeSdrProfileLevel` in Media3's 8-bit H.264 VBR factory (`setEnableFallback(true)`).
+  - Preserved non-MediaTek **H.265** CBR-first, 2-second GOP, and 10-bit HEVC Main10 output behavior completely unchanged.
+
 ## v2.4.23
 - **1:1 `108dp`-Framed Adaptive Launcher Icon (`drawable-nodpi/ic_launcher_editorial_pencil.png`):**
   - Framed the exact `#06` (`512×512`) editorial pencil artwork inside a `768×768` adaptive foreground canvas (`128px` seamless terracotta gradient + continuous 3D yellow barrel bleed on all four sides, exact `72/108` ratio) so Android's `72dp` launcher mask renders the installed icon identically to the preview without `1.5×` zoom cropping.

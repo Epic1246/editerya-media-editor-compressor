@@ -317,6 +317,37 @@ object Media3TurboEngine {
         }
     }
 
+    /**
+     * Resolves whether hardware Target-Size encoding should request `BITRATE_MODE_CBR` or
+     * `BITRATE_MODE_VBR`:
+     * - MediaTek encoders (`c2.mtk.*` / `OMX.MTK.*`) always use VBR.
+     * - Hardware H.264 encoders (especially Qualcomm `c2.qti.avc.encoder`) run strict live/WebRTC
+     *   leaky-bucket rate control in `BITRATE_MODE_CBR` without Android 12+ VBR quality floors:
+     *   after an initial 3–5 s burst on high-resolution or scene-cut clips, CBR starves IDR
+     *   keyframes to QP=51 (~20 KB for 4K IDRs) and locks subsequent P-frames into a permanent
+     *   QP=51 macroblock spiral. H.264 therefore uses `BITRATE_MODE_VBR` whenever supported.
+     * - Non-MediaTek H.265 encoders keep CBR-first (64×64 CTU / 10-bit HEVC tracks CBR cleanly).
+     */
+    internal fun resolveShouldUseCbr(
+        codec: VideoCodecOption,
+        hwCaps: HardwareVideoEncoderCaps
+    ): Boolean {
+        if (!hwCaps.supportsCbr || hwCaps.isMediaTekEncoder) return false
+        if (codec == VideoCodecOption.H264 && hwCaps.supportsVbr) return false
+        return true
+    }
+
+    /**
+     * Resolves the hardware encoder keyframe interval (`KEY_I_FRAME_INTERVAL`):
+     * - H.264 Target-Size uses a 4-second GOP so periodic forced IDRs do not consume 25–30% of
+     *   tight 4K/1080p budgets (reclaiming ~350–400 kbps for sharper IDRs and cleaner P-frames).
+     * - H.265 and all CRF/Trim modes retain a 2-second GOP.
+     */
+    internal fun resolveTargetGopSeconds(
+        codec: VideoCodecOption,
+        isTargetSizeMode: Boolean
+    ): Int = if (codec == VideoCodecOption.H264 && isTargetSizeMode) 4 else 2
+
     internal fun computeVbrFallbackBitrateBps(plan: TurboBitratePlan): Int {
         if (!plan.isTargetSizeMode || !plan.useCbr) return plan.videoBitrateBps
         val vbrFactor = if (plan.stressTier >= 3) 0.90 else 0.92
@@ -556,11 +587,13 @@ object Media3TurboEngine {
                 baseAvailableVideoBytes.coerceAtLeast(effectiveDurationSec * 12_500.0)
             }
 
-            // Prefer single-pass hardware CBR on non-MediaTek encoders while reserving enough
-            // headroom against Qualcomm c2.qti.* (+7% to +11%) and Exynos 1-pass CBR rate-control
-            // overshoot so strict decimal MB targets (especially 10 MB = 10,000,000 bytes) never
-            // overflow without needing a second encode pass. MediaTek uses hardware VBR.
-            val useCbr = hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
+            // Hardware rate-control selection:
+            // - H.264 uses single-pass hardware VBR (when supported) so Qualcomm c2.qti.avc.encoder
+            //   never enters its 4–5 s CBR leaky-bucket QP=51 lockup & starved-IDR death spiral,
+            //   while retaining Android 12+ VBR quality floors and strict anti-overshoot headroom.
+            // - Non-MediaTek H.265 keeps CBR-first (`0.900` base margin) with in-place VBR fallback;
+            //   MediaTek always uses VBR (`0.855` base margin).
+            val useCbr = resolveShouldUseCbr(config.codec, hwCaps)
             val baseMargin = if (useCbr) 0.900 else 0.855
             val smallTargetNotch = when {
                 targetMb <= 1.0 + 1e-6 -> 0.055
@@ -1416,7 +1449,7 @@ object Media3TurboEngine {
                 hdrPeakNits = hdrPeakNits,
                 preEncodedAudioFile = preEncodedAudioFile,
                 preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
-                iFrameIntervalSec = 2,
+                iFrameIntervalSec = resolveTargetGopSeconds(config.codec, plan.isTargetSizeMode),
                 widthAlignment = hwCaps.videoCapabilities?.widthAlignment ?: 2,
                 heightAlignment = hwCaps.videoCapabilities?.heightAlignment ?: 2,
                 isTargetSizeMode = plan.isTargetSizeMode
@@ -1664,7 +1697,22 @@ object Media3TurboEngine {
                 val targetFrameRate = resolveEffectiveEncoderFrameRate(srcFps, needsFpsDrop)
                 val canUseCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
                 val vbrFallbackBps = computeVbrFallbackBitrateBps(plan)
-                val targetGopSec = 2
+                val targetGopSec = resolveTargetGopSeconds(config.codec, plan.isTargetSizeMode)
+                val (encProfileW, encProfileH) = if (displayDims != null) {
+                    resolveTargetDimensionsForDisplay(displayDims.first, displayDims.second, config)
+                } else {
+                    resolveTargetDimensions(media, config)
+                }
+                val safeAvcHighProfileLevel = if (!wants10BitHevc && config.codec == VideoCodecOption.H264) {
+                    resolveSafeSdrProfileLevel(
+                        videoMime = videoMime,
+                        width = encProfileW,
+                        height = encProfileH,
+                        fps = targetFrameRate.roundToInt().coerceIn(15, 120),
+                        highestAvcHighLevel = hwCaps.highestAvcHighLevel,
+                        highestHevcMainLevel = hwCaps.highestHevcMainLevel
+                    )
+                } else null
 
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
@@ -1706,8 +1754,8 @@ object Media3TurboEngine {
                         } else {
                             // Never pass high KEY_OPERATING_RATE (240/480 fps) or oversized
                             // highestAvcHighLevel (e.g. Level 6.2) to Qualcomm/MTK/Exynos VPUs:
-                            // let Media3's DefaultEncoderFactory negotiate the native optimal
-                            // profile/level with clean CBR-first (falling back in-place to VBR).
+                            // request resolution/FPS-safe AVCProfileHigh (CABAC + 8x8 DCT) for H.264
+                            // VBR with setEnableFallback(true), and clean CBR-first for non-MTK H.265.
                             fun build8BitFactory(
                                 useCbrMode: Boolean,
                                 bitrateBps: Int
@@ -1719,6 +1767,12 @@ object Media3TurboEngine {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                                 } else if (hwCaps.supportsVbr) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                }
+                                if (!useCbrMode && safeAvcHighProfileLevel != null) {
+                                    settingsBuilder.setEncodingProfileLevel(
+                                        safeAvcHighProfileLevel.first,
+                                        safeAvcHighProfileLevel.second
+                                    )
                                 }
                                 return DefaultEncoderFactory.Builder(context)
                                     .setRequestedVideoEncoderSettings(settingsBuilder.build())
