@@ -759,9 +759,9 @@ class Media3TurboEngineTest {
         assertEquals(1, qPlan4k.fallbackMaxBFrames)
         assertEquals(2, qPlan4k.complexity)
         assertEquals(33, qPlan4k.qpIMin)
-        assertEquals(40, qPlan4k.qpIMax)
+        assertEquals(44, qPlan4k.qpIMax)
         assertEquals(35, qPlan4k.qpPMin)
-        assertEquals(44, qPlan4k.qpPMax)
+        assertEquals(50, qPlan4k.qpPMax)
         assertEquals(36, qPlan4k.initialQpI)
 
         // Tier 1 (abundant BPP >= 0.080, e.g. 1080p30 @ 6 Mbps): wide studio sharpness down to QP 16/18
@@ -791,7 +791,7 @@ class Media3TurboEngineTest {
             maxComplexity = 2
         )!!
         assertEquals(34, qPlanLong4k.qpIMin)
-        assertEquals(45, qPlanLong4k.qpIMax)
+        assertEquals(46, qPlanLong4k.qpIMax)
         assertEquals(36, qPlanLong4k.qpPMin)
         assertEquals(51, qPlanLong4k.qpPMax)
         assertEquals(51, qPlanLong4k.qpBMax)
@@ -810,10 +810,10 @@ class Media3TurboEngineTest {
         )
         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_MAX_B_FRAMES))
         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_COMPLEXITY))
-        assertEquals(40, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
-        assertEquals(44, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
-        assertEquals(46, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
-        assertEquals(40, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
+        assertEquals(44, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(50, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
+        assertEquals(51, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
+        assertEquals(44, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
         assertEquals(36, fmtWithB.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
 
         // When B-frames fall back to 0, B-frame QP keys are omitted while I/P QP bounds stay active
@@ -826,7 +826,7 @@ class Media3TurboEngineTest {
         )
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
-        assertEquals(40, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(44, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
 
         // H.265 returns null (left completely untouched)
         assertEquals(
@@ -845,6 +845,38 @@ class Media3TurboEngineTest {
         // Rare CBR-only H.264 hardware encoder (supportsVbr = false) still falls back cleanly to CBR
         val cbrOnlyAvcCaps = qcomAvcCaps.copy(supportsVbr = false)
         assertTrue(Media3TurboEngine.resolveShouldUseCbr(VideoCodecOption.H264, cbrOnlyAvcCaps))
+
+        // 8-bit SDR H.264 Target-Size routes to DirectMediaCodecTranscoder for 2-Pass ABR control
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = false,
+                sourceIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = false,
+                hasHardsubOverlay = false,
+                isH264TargetSize = true
+            )
+        )
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = false,
+                sourceIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = false,
+                hasHardsubOverlay = true,
+                isH264TargetSize = true
+            )
+        )
+        assertTrue(
+            Media3TurboEngine.isRecoverableAttemptError(
+                Media3TurboResult(success = false, errorCodeName = "DIRECT_MEDIACODEC_ERROR")
+            )
+        )
+        assertTrue(
+            Media3TurboEngine.isRecoverableAttemptError(
+                Media3TurboResult(success = false, errorCodeName = "DIRECT_EMPTY_OUTPUT")
+            )
+        )
 
         // 10-bit H.265 keeps CBR-first, 2s GOP, and 10-bit Media3 pipeline
         val hevcConfig = h264Config.copy(codec = VideoCodecOption.H265, bitDepth = BitDepthOption.BIT_10)

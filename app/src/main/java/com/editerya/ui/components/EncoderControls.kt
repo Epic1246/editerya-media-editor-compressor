@@ -291,7 +291,8 @@ fun FpsAndResolutionSection(
     onSelectResolution: (ResolutionOption) -> Unit,
     recommend30Fps720p: Boolean = false,
     calculatedVideoBitrateKbps: Int? = null,
-    recommendedTargetLabel: String? = null
+    recommendedTargetLabel: String? = null,
+    recommendationSatisfied: Boolean? = null
 ) {
     val strings = LocalAppStrings.current
     val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
@@ -316,19 +317,25 @@ fun FpsAndResolutionSection(
         )
     } else null
 
-    val needs30FpsOr720p = selectedFps != FpsOption.FPS_30 ||
-        (selectedResolution != ResolutionOption.P720 && selectedResolution != ResolutionOption.P480)
-    val isStrictlyBelow700k = calculatedVideoBitrateKbps != null &&
-        calculatedVideoBitrateKbps < FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
-    val showBanner = recommend30Fps720p && isStrictlyBelow700k
+    val needsAdaptation = recommendationSatisfied?.not() ?: (
+        selectedFps != FpsOption.FPS_30 ||
+            (selectedResolution != ResolutionOption.P720 && selectedResolution != ResolutionOption.P480)
+        )
+    val showBanner = recommend30Fps720p && calculatedVideoBitrateKbps != null
 
     ConfigSectionCard(
         title = strings.fpsResSectionTitle,
         subtitle = strings.fpsResSectionSub
     ) {
-        if (showBanner && calculatedVideoBitrateKbps != null) {
-            val isWarning = needs30FpsOr720p
-            val bannerText = if (isWarning) {
+        if (showBanner) {
+            val isWarning = needsAdaptation
+            val bannerText = if (recommendedTargetLabel != null) {
+                if (isWarning) {
+                    strings.recommendSmartTargetText(calculatedVideoBitrateKbps, recommendedTargetLabel)
+                } else {
+                    strings.recommendSmartTargetAppliedText(calculatedVideoBitrateKbps, recommendedTargetLabel)
+                }
+            } else if (isWarning) {
                 strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
             } else {
                 strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)

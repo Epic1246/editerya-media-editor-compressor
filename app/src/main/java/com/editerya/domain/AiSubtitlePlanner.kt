@@ -949,6 +949,109 @@ object AiSubtitlePlanner {
     }
 
     /**
+     * Multi-letter English function words that do NOT collide with common Japanese/Korean/Chinese
+     * romanized syllables ("no", "to", "so", "do", "in", "on", "na", "ni") when a European-only
+     * ASR model attempts to decode East Asian speech.
+     */
+    private val ENGLISH_STRONG_PROBE_WORDS = setOf(
+        "the", "and", "you", "that", "this", "with", "have", "from", "they", "what",
+        "just", "like", "know", "don't", "i'm", "it's", "about", "here", "there", "right",
+        "would", "will", "going", "because", "think", "want", "really", "something",
+        "actually", "people", "today", "thank", "please", "sorry", "good", "time",
+        "make", "take", "some", "very", "more", "when", "where", "which", "their",
+        "could", "should", "been", "were", "into", "your", "our", "out", "not", "but",
+        "are", "was", "for", "can", "come", "okay", "yeah", "hello", "everyone", "welcome"
+    )
+
+    /**
+     * Selects up to [maxClips] speech segments stratified across the ENTIRE video timeline rather
+     * than only the first few seconds, preventing a brief 3–5s English intro greeting ("Hey hello!")
+     * at the start of a Japanese/Korean/Turkish video from hijacking `AUTO` language detection.
+     */
+    fun selectStratifiedAutoProbeSegments(
+        vadSegments: List<VadSpeechSegment>,
+        maxClips: Int = 5
+    ): List<VadSpeechSegment> {
+        if (vadSegments.isEmpty()) return emptyList()
+        val safeMax = maxClips.coerceIn(1, 7)
+        val longCandidates = vadSegments.filter { it.durationMs >= 1_200L }
+        val pool = if (longCandidates.size >= minOf(3, vadSegments.size)) longCandidates else vadSegments
+        if (pool.size <= safeMax) return pool
+
+        // Spread anchors from 12%..88% of speech segments so index 0 (brief intro greeting)
+        // never dominates auto language detection on multi-segment videos.
+        val pickedIndices = LinkedHashSet<Int>(safeMax)
+        val n = pool.size
+        for (k in 0 until safeMax) {
+            val frac = if (safeMax == 1) 0.5 else 0.12 + (0.76 * k.toDouble() / (safeMax - 1).toDouble())
+            var idx = kotlin.math.round(frac * (n - 1)).toInt().coerceIn(0, n - 1)
+            while (idx in pickedIndices && idx < n - 1) idx++
+            while (idx in pickedIndices && idx > 0) idx--
+            pickedIndices.add(idx)
+        }
+        return pickedIndices.sorted().map { pool[it] }
+    }
+
+    /**
+     * Checks whether a single Parakeet Ultra probe clip transcript is genuinely high-confidence
+     * English speech (requiring >= 4 words, >= 2 distinct non-ambiguous English words, and strong
+     * English stopword density), preventing East Asian phoneme hallucinations ("no to so in") or
+     * short "hey hello" greetings from short-circuiting `AUTO` probing away from Qwen3-ASR.
+     */
+    fun isStrongEnglishAutoProbeClip(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        val nonAsciiLetters = clean.count { it.isLetter() && it.code > 127 }
+        val totalLetters = clean.count { it.isLetter() }.coerceAtLeast(1)
+        if (nonAsciiLetters.toDouble() / totalLetters.toDouble() > 0.08) return false
+
+        val tokens = clean.lowercase(Locale.US)
+            .replace(COMPARE_TOKEN_CLEAN_REGEX, " ")
+            .split(WHITESPACE_COLLAPSE_REGEX)
+            .filter { it.isNotEmpty() }
+        if (tokens.size < 4) return false
+
+        val distinctStrongHits = tokens.filter { it in ENGLISH_STRONG_PROBE_WORDS }.toSet().size
+        if (distinctStrongHits < 2) return false
+        return scoreEnglishText(clean) >= 0.55
+    }
+
+    /**
+     * Requires a strict majority (`> 50%` and `>= 2` clips on multi-clip probes) of stratified
+     * probe clips to be high-confidence English before short-circuiting `AUTO_ALL` to Parakeet
+     * Ultra without checking Balbal-v2-Manas and Qwen3-ASR.
+     */
+    fun hasStrongEnglishAutoProbeConsensus(clipTexts: List<String>): Boolean {
+        if (clipTexts.isEmpty()) return false
+        val strongCount = clipTexts.count { isStrongEnglishAutoProbeClip(it) }
+        if (clipTexts.size == 1) {
+            val words = clipTexts[0].trim().split(WHITESPACE_COLLAPSE_REGEX).count { it.isNotEmpty() }
+            return strongCount == 1 && words >= 6
+        }
+        return strongCount >= 2 && strongCount * 2 > clipTexts.size
+    }
+
+    /**
+     * Resolves the winning Asian/MENA specialist language from Qwen3-ASR's per-clip probe results.
+     * Wins when specialist clips cover at least half of all probed clips (or >= 2 clips and >= half
+     * of non-empty clips on bilingual intro videos), choosing the most frequent specialist language.
+     */
+    fun resolveQwen3AutoProbeWinner(
+        clipDetectedCodes: List<String?>,
+        totalClips: Int
+    ): String? {
+        if (totalClips <= 0 || clipDetectedCodes.isEmpty()) return null
+        val specialistVotes = clipDetectedCodes.filterNotNull().filter { isQwen3SpecialistLang(it) }
+        if (specialistVotes.isEmpty()) return null
+        val nonNullVotes = clipDetectedCodes.count { it != null }.coerceAtLeast(1)
+        val hasMajority = specialistVotes.size * 2 >= totalClips ||
+            (specialistVotes.size >= 2 && specialistVotes.size * 2 >= nonNullVotes)
+        if (!hasMajority) return null
+        return specialistVotes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            ?: specialistVotes.first()
+    }
+
+    /**
      * Builds the COMPLETE, ultra-short, editable raw system prompt sent verbatim to Gemma 4 E2B
      * for text-only subtitle translation (Thinking mode is enforced OFF via LiteRT-LM API).
      */

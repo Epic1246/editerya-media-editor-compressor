@@ -465,11 +465,11 @@ object Media3TurboEngine {
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
                 qpIMin = 26,
-                qpIMax = 39,
+                qpIMax = 42,
                 qpPMin = 28,
-                qpPMax = 43,
+                qpPMax = 47,
                 qpBMin = 30,
-                qpBMax = 45,
+                qpBMax = 49,
                 initialQpI = 31,
                 initialQpP = 33,
                 initialQpB = 35
@@ -480,41 +480,42 @@ object Media3TurboEngine {
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
                 qpIMin = 30,
-                qpIMax = 40,
+                qpIMax = 44,
                 qpPMin = 32,
-                qpPMax = 44,
+                qpPMax = 49,
                 qpBMin = 34,
-                qpBMax = 46,
+                qpBMax = 51,
                 initialQpI = 34,
                 initialQpP = 36,
                 initialQpB = 38
             )
             // Tier 6: Ultra-Tight BPP (e.g. 24s 4K30 -> 10 MB @ ~2.5 Mbps, 2m 1080p30 -> 10 MB)
-            // Raises qpPMin=35 so easy scenes stop overspending bits at QP 32–34 and redirects
-            // budget so motion peaks stay capped at QP 44 (eliminating QP 47–51 macroblock bursts).
+            // Keeps qpPMin=35 & initialQp=36/38/40 so opening/easy scenes never burn the VBV
+            // reservoir, while allowing qpPMax=50 so closed-loop 2-Pass ABR can always brake hard
+            // motion scenes without overshooting target MB.
             bpp >= 0.0085 -> HardwareH264QualityPlan(
                 preferredMaxBFrames = 2,
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
                 qpIMin = 33,
-                qpIMax = 40,
+                qpIMax = 44,
                 qpPMin = 35,
-                qpPMax = 44,
+                qpPMax = 50,
                 qpBMin = 37,
-                qpBMax = 46,
+                qpBMax = 51,
                 initialQpI = 36,
                 initialQpP = 38,
                 initialQpB = 40
             )
             // Tier 7: Extreme Long-Video Starvation (< 0.0085 bpp, e.g. 2–10 min 4K/1080p -> 10–20 MB)
             // Keeps qpPMax/BMax uncapped at 51 so long clips NEVER overshoot target MB, while still
-            // preventing opening reservoir blowout (qpMin 34/36) and QP=51 IDR collapse (qpIMax=45).
+            // preventing opening reservoir blowout (qpMin 34/36) and QP=51 IDR collapse (qpIMax=46).
             else -> HardwareH264QualityPlan(
                 preferredMaxBFrames = 2,
                 fallbackMaxBFrames = 1,
                 complexity = maxComplexity,
                 qpIMin = 34,
-                qpIMax = 45,
+                qpIMax = 46,
                 qpPMin = 36,
                 qpPMax = 51,
                 qpBMin = 38,
@@ -834,7 +835,7 @@ object Media3TurboEngine {
             // - Non-MediaTek H.265 keeps CBR-first (`0.900` base margin) with in-place VBR fallback.
             val useCbr = resolveShouldUseCbr(config.codec, hwCaps)
             val isNonMtkH264Vbr = !useCbr && !hwCaps.isMediaTekEncoder && config.codec == VideoCodecOption.H264
-            val baseMargin = if (useCbr) 0.900 else 0.855
+            val baseMargin = if (useCbr) 0.900 else 0.840
             val smallTargetNotch = when {
                 targetMb <= 1.0 + 1e-6 -> 0.055
                 targetMb <= 2.0 + 1e-6 -> 0.040
@@ -1302,16 +1303,19 @@ object Media3TurboEngine {
                 }
             }
 
-            // Route 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs (without Hardsub overlay)
-            // directly to DirectMediaCodecTranscoder as Tier 1 so our Studio ITU-R BT.2390-9 ES 3.0 GPU
-            // shader preserves full contrast, deep blacks, vivid chroma, and 10->8-bit dithering
-            // (bypassing Media3's sdrMax=500 green-channel dimming shader).
+            // Route 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs AND 8-bit H.264
+            // Target-Size encodes (without Hardsub overlay) to DirectMediaCodecTranscoder as Tier 1:
+            // - 10-bit/HDR sources use our Studio ITU-R BT.2390-9 ES 3.0 GPU shader (bypassing
+            //   Media3's sdrMax=500 dimming bug and guaranteeing identical color at all resolutions).
+            // - H.264 Target-Size uses our fast hardware 2-Pass ABR complexity profiler + real-time
+            //   closed-loop budget controller (preventing opening VBV starvation and MB overshoots).
             val preferDirectColor = shouldPreferDirectColorPipeline(
                 wants10BitHevc = wants10BitHevc,
                 sourceIsHdr = sourceIsHdr,
                 sourceIsWideGamutSdr = sourceIsWideGamutSdr,
                 sourceIs10Bit = sourceIs10Bit,
-                hasHardsubOverlay = hasHardsubOverlay
+                hasHardsubOverlay = hasHardsubOverlay,
+                isH264TargetSize = activePlan.isTargetSizeMode && config.codec == VideoCodecOption.H264
             )
 
             // Tier 1
@@ -1539,10 +1543,11 @@ object Media3TurboEngine {
         sourceIsHdr: Boolean,
         sourceIsWideGamutSdr: Boolean,
         sourceIs10Bit: Boolean,
-        hasHardsubOverlay: Boolean
+        hasHardsubOverlay: Boolean,
+        isH264TargetSize: Boolean = false
     ): Boolean = !wants10BitHevc &&
         !hasHardsubOverlay &&
-        (sourceIsHdr || sourceIsWideGamutSdr || sourceIs10Bit)
+        (sourceIsHdr || sourceIsWideGamutSdr || sourceIs10Bit || isH264TargetSize)
 
     internal fun shouldPreTranscodeAudioFirst(
         hasAudio: Boolean,
@@ -1655,6 +1660,9 @@ object Media3TurboEngine {
             val wantsSdrToneMap = !wants10BitHevc
             val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
             val sourceIs10Bit = media.bitDepthIn != "8bit"
+            val targetSizeBytes = resolveTargetMb(config)?.let { (it * 1_000_000.0).toLong() }
+            val codecHardCeiling = if (config.codec == VideoCodecOption.H264) 28_000_000 else 34_000_000
+            val maxEncBps = minOf(hwCaps.maxBitrateBps, codecHardCeiling).coerceAtLeast(2_000_000)
 
             val request = DirectTranscodeRequest(
                 sourceUri = sourceUri,
@@ -1693,7 +1701,13 @@ object Media3TurboEngine {
                 widthAlignment = hwCaps.videoCapabilities?.widthAlignment ?: 2,
                 heightAlignment = hwCaps.videoCapabilities?.heightAlignment ?: 2,
                 isTargetSizeMode = plan.isTargetSizeMode,
-                maxComplexity = hwCaps.maxComplexity
+                maxComplexity = hwCaps.maxComplexity,
+                targetSizeBytes = targetSizeBytes,
+                minEncoderBitrateBps = hwCaps.minBitrateBps,
+                maxEncoderBitrateBps = maxEncBps,
+                enableTwoPassH264Abr = plan.isTargetSizeMode &&
+                    config.codec == VideoCodecOption.H264 &&
+                    !wants10BitHevc
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -1732,7 +1746,9 @@ object Media3TurboEngine {
             "ERROR_CODE_MUXING_FAILED",
             "ERROR_CODE_MUXING_TIMEOUT",
             "ERROR_CODE_FAILED_RUNTIME_CHECK",
-            "ERROR_CODE_UNSPECIFIED"
+            "ERROR_CODE_UNSPECIFIED",
+            "DIRECT_MEDIACODEC_ERROR",
+            "DIRECT_EMPTY_OUTPUT"
         )
     }
 
@@ -2416,6 +2432,26 @@ object Media3TurboEngine {
             if (br != null && br > 0) {
                 totalBitrateBps = br
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val mmrTransfer = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)?.toIntOrNull()
+                val mmrStandard = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_STANDARD)?.toIntOrNull()
+                val mmrRange = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_RANGE)?.toIntOrNull()
+                if (mmrTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+                    sourceIsHdr = true
+                } else if (mmrTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
+                    sourceIsHdr = true
+                    sourceIsHlg = true
+                } else if (mmrStandard == MediaFormat.COLOR_STANDARD_BT2020 &&
+                    mmrTransfer != MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                ) {
+                    sourceIsHdr = true
+                }
+                if (mmrRange == MediaFormat.COLOR_RANGE_FULL) {
+                    sourceColorRangeFull = true
+                } else if (mmrRange == MediaFormat.COLOR_RANGE_LIMITED) {
+                    sourceColorRangeFull = false
+                }
+            }
         } catch (_: Throwable) {
             // Fall back to MediaInfo fields
         } finally {
@@ -2937,17 +2973,14 @@ object Media3TurboEngine {
                     val ci = format.colorInfo
                     val colorStandard = when (ci?.colorSpace) {
                         C.COLOR_SPACE_BT601 -> MediaFormat.COLOR_STANDARD_BT601_NTSC
-                        C.COLOR_SPACE_BT709 -> MediaFormat.COLOR_STANDARD_BT709
-                        else -> if (width >= 1280 || height >= 720) MediaFormat.COLOR_STANDARD_BT709 else null
+                        else -> MediaFormat.COLOR_STANDARD_BT709
                     }
                     val colorRange = when (ci?.colorRange) {
                         C.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
                         C.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
                         else -> MediaFormat.COLOR_RANGE_LIMITED
                     }
-                    if (colorStandard != null) {
-                        setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStandard)
-                    }
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStandard)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
                     if (profileLevel != null) {

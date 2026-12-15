@@ -397,18 +397,30 @@ fun ModeConfigScreen(
                             ).first
                         } else null
                         val effectiveVkbps = adaptiveVkbps ?: baseVkbps
-                        val shouldRecommend = effectiveVkbps != null && dur != null &&
-                            FfmpegMath.shouldRecommend30Fps720p(
-                                videoBitrateKbps = effectiveVkbps,
-                                codec = config.codec,
-                                durationSec = dur,
+                        val (recFps, recRes) = if (effectiveVkbps != null && dur != null) {
+                            FfmpegMath.recommendTargetSizeFpsAndResolutionForBitrate(
                                 width = media.width,
                                 height = media.height,
-                                resolution = config.resolution,
-                                fpsOption = config.fps,
+                                sampleAspectRatio = media.sampleAspectRatio,
                                 sourceFps = media.fps,
-                                sampleAspectRatio = media.sampleAspectRatio
+                                videoBitrateKbps = effectiveVkbps,
+                                codec = config.codec,
+                                fpsTouched = false,
+                                resolutionTouched = false,
+                                currentFps = com.editerya.domain.FpsOption.ORIGINAL,
+                                currentResolution = com.editerya.domain.ResolutionOption.ORIGINAL
                             )
+                        } else {
+                            com.editerya.domain.FpsOption.ORIGINAL to com.editerya.domain.ResolutionOption.ORIGINAL
+                        }
+                        val recommendedLabel = FfmpegMath.formatRecommendedTargetLabel(recFps, recRes)
+                        val shouldRecommend = recommendedLabel != null
+                        val recSatisfied = FfmpegMath.isTargetRecommendationSatisfied(
+                            selectedFps = config.fps,
+                            selectedRes = config.resolution,
+                            recommendedFps = recFps,
+                            recommendedRes = recRes
+                        )
 
                         FpsAndResolutionSection(
                             media = media,
@@ -418,7 +430,8 @@ fun ModeConfigScreen(
                             onSelectResolution = viewModel::updateResolution,
                             recommend30Fps720p = shouldRecommend,
                             calculatedVideoBitrateKbps = effectiveVkbps,
-                            recommendedTargetLabel = null
+                            recommendedTargetLabel = recommendedLabel,
+                            recommendationSatisfied = recSatisfied
                         )
                     }
                     if (media.hasAudio) {
@@ -443,7 +456,7 @@ fun ModeConfigScreen(
                     item {
                         PresetSection(
                             selectedPreset = config.preset,
-                            recommendedPreset = PresetOption.FAST,
+                            recommendedPreset = PresetOption.SLOW,
                             isTargetSizeMode = true,
                             onSelectPreset = viewModel::updatePreset
                         )

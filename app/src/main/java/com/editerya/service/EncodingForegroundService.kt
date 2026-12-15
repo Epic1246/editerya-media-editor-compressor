@@ -1839,6 +1839,30 @@ class EncodingForegroundService : Service() {
             val executedCommands = mutableListOf<String>()
             var lastAttemptedStepArgs: List<String>? = null
 
+            // Single one-shot color tier log for 10-bit/HDR/wide-gamut jobs (zero runtime overhead)
+            if (media.bitDepthIn != "8bit" || media.needsHdrToSdrTonemap || media.isWideGamutSdr) {
+                val srcTransfer = media.colorTransfer?.takeIf { it.isNotBlank() } ?: "unknown"
+                val srcPrim = media.colorPrimaries?.takeIf { it.isNotBlank() } ?: "unknown"
+                val peakLabel = "${kotlin.math.round(colorExecPlan.effectivePeakNits).toInt()} nit"
+                val colorSummary = when {
+                    effectiveConfig.bitDepth == BitDepthOption.BIT_10 ->
+                        "10-bit Passthrough ($srcTransfer/$srcPrim)"
+                    activeHybridConfig != null -> {
+                        val trLabel = if (colorExecPlan.sourceIsHlg) "HLG" else "PQ"
+                        "Katman 1 GPU Pipe ($trLabel→BT.709 · $peakLabel)"
+                    }
+                    !activeLutPath.isNullOrBlank() -> {
+                        val trLabel = if (colorExecPlan.sourceIsHlg) "HLG" else "PQ"
+                        "Katman 2 33³ LUT ($trLabel→BT.709 · $peakLabel)"
+                    }
+                    media.isWideGamutSdr ->
+                        "Katman 0B BT.2020→BT.709 ($srcTransfer/$srcPrim)"
+                    else ->
+                        "Katman 0A 10-bit SDR→BT.709 ($srcTransfer/$srcPrim)"
+                }
+                appendLog("${s.logTagColor} $colorSummary")
+            }
+
             while (true) {
                 if (!EncodingJobController.isRunActive(runId)) return
                 val steps = FfmpegMath.buildFfmpegSteps(
@@ -2041,6 +2065,7 @@ class EncodingForegroundService : Service() {
                         }.getOrNull()
                     }
                     activeLutPath = fallbackLut?.absolutePath
+                    appendLog("${s.logTagColor} Katman 1 → Katman 2 33³ LUT")
                     continue
                 }
 

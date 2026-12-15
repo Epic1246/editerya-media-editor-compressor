@@ -521,7 +521,7 @@ object HdrSdrColorScience {
     }
 
     /**
-     * Shared ITU-R BT.2020 YUV -> RGB column-major matrices used identically by both
+     * Shared ITU-R BT.2020 & BT.709 YUV -> RGB column-major matrices used identically by both
      * `DirectMediaCodecTranscoder` (MediaCodec Turbo) and `HybridGpuPipeFeeder` (FFmpeg Katman 1).
      */
     val BT2020_FULL_RANGE_YUV_TO_RGB = floatArrayOf(
@@ -533,6 +533,16 @@ object HdrSdrColorScience {
         1.1689f, 1.1689f, 1.1689f,
         0.0000f, -0.1881f, 2.1502f,
         1.6853f, -0.6530f, 0.0000f
+    )
+    val BT709_FULL_RANGE_YUV_TO_RGB = floatArrayOf(
+        1.0000f, 1.0000f, 1.0000f,
+        0.0000f, -0.1873f, 1.8556f,
+        1.5748f, -0.4681f, 0.0000f
+    )
+    val BT709_LIMITED_RANGE_YUV_TO_RGB = floatArrayOf(
+        1.1689f, 1.1689f, 1.1689f,
+        0.0000f, -0.2141f, 2.1207f,
+        1.7998f, -0.5350f, 0.0000f
     )
 
     /**
@@ -639,10 +649,14 @@ object HdrSdrColorScience {
             return clamp(c + vec3(d), 0.0, 1.0);
         }
 
-        vec3 mapStudioColorToBt709Sdr(vec3 elecRgb2020, int mode, float peakNits, float ditherStrength) {
+        vec3 mapStudioColorToBt709Sdr(vec3 elecRgb, int mode, float peakNits, float ditherStrength) {
+            if (mode == 0 || mode == 4) {
+                // Standard BT.709 8-bit/10-bit SDR -> BT.709 8-bit SDR (matrix-locked, optional IGN dither)
+                return applyTriangularDither(elecRgb, ditherStrength);
+            }
             if (mode == 3) {
                 // Wide-gamut BT.2020 SDR (BT.709 transfer) -> BT.709 SDR
-                vec3 lin2020 = vec3(bt709EotfScalar(elecRgb2020.r), bt709EotfScalar(elecRgb2020.g), bt709EotfScalar(elecRgb2020.b));
+                vec3 lin2020 = vec3(bt709EotfScalar(elecRgb.r), bt709EotfScalar(elecRgb.g), bt709EotfScalar(elecRgb.b));
                 vec3 c7 = BT2020_TO_BT709 * lin2020;
                 float y7 = max(0.0, dot(c7, LUMA_709));
                 float lo = min(c7.r, min(c7.g, c7.b));
@@ -661,7 +675,7 @@ object HdrSdrColorScience {
             }
 
             // HDR PQ (mode == 1) or HLG (mode == 2) -> Studio BT.2390-9 SDR
-            vec3 rgbNits = (mode == 2) ? hlgEotfRgbNits(elecRgb2020) : pqEotfRgbNits(elecRgb2020);
+            vec3 rgbNits = (mode == 2) ? hlgEotfRgbNits(elecRgb) : pqEotfRgbNits(elecRgb);
             float m2020 = max(rgbNits.r, max(rgbNits.g, rgbNits.b));
             if (m2020 <= 1e-5) {
                 return vec3(0.0);

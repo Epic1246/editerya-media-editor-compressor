@@ -52,12 +52,16 @@ object FfmpegMath {
     )
 
     const val LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS = 700
+    const val EXTREME_FPS_DROP_THRESHOLD_KBPS = 500
+    private const val BPP_DROP_ABOVE_1080P = 0.036
+    private const val BPP_DROP_TO_720P = 0.022
+    private const val BPP_DROP_TO_480P = 0.015
+    private const val BPP_EXTREME_FPS_DROP = 0.014
 
     fun isBitrateWarningLow(videoBitrateKbps: Int): Boolean = videoBitrateKbps <= 120
 
     /**
-     * Recommends 30 FPS and 720p strictly when calculated 2-pass video bitrate drops below
-     * [LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS] (`700 kbps`). Never warns at `>= 700 kbps`.
+     * Quick bitrate-only heuristic used when source dimensions are unknown.
      */
     fun shouldRecommend30Fps720p(
         videoBitrateKbps: Int,
@@ -68,9 +72,9 @@ object FfmpegMath {
     }
 
     /**
-     * Recommends 30 FPS and 720p strictly when calculated video bitrate drops below
-     * [LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS] (`700 kbps`). Never recommends resolution or FPS
-     * changes when bitrate is `>= 700 kbps`.
+     * Returns `true` whenever smart resolution or FPS adaptation is recommended for the given
+     * bitrate, codec, and source resolution/FPS (including proactive 4K/1440p -> 1080p drops
+     * while preserving >30 FPS unless bitrate is severely starved).
      */
     fun shouldRecommend30Fps720p(
         videoBitrateKbps: Int,
@@ -83,14 +87,30 @@ object FfmpegMath {
         sourceFps: Double?,
         sampleAspectRatio: Double? = null
     ): Boolean {
-        return videoBitrateKbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
+        val (recFps, recRes) = recommendTargetSizeFpsAndResolutionForBitrate(
+            width = width,
+            height = height,
+            sampleAspectRatio = sampleAspectRatio,
+            sourceFps = sourceFps,
+            videoBitrateKbps = videoBitrateKbps,
+            codec = codec,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        return recFps != FpsOption.ORIGINAL || recRes != ResolutionOption.ORIGINAL
     }
 
     /**
-     * Automatically picks 30 FPS and 720p/480p for Target-Size modes strictly when calculated
-     * video bitrate drops below [LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS] (`700 kbps`).
-     * Whenever bitrate is `>= 700 kbps`, untouched axes strictly preserve [FpsOption.ORIGINAL]
-     * and [ResolutionOption.ORIGINAL] without recommending or auto-applying downgrades.
+     * Proactively recommends the sharpest resolution (`1080p` / `720p` / `480p`) for Target-Size
+     * modes based on effective BPP (with H.265 `1.35x` efficiency weighting):
+     * - Drops `> 1080p` sources (4K / 1440p) down to `1080p` more readily whenever original
+     *   resolution BPP drops below `0.036` (e.g. 4K30 H.264 `< ~9 Mbps`, 4K60 `< ~18 Mbps`).
+     * - Drops to `720p` below `0.022` BPP and `480p` below `0.015` BPP.
+     * - Preserves high frame rates (`> 30 FPS`) via resolution scaling first, recommending `30 FPS`
+     *   only as a last resort under extreme bitrate starvation (`< 500 kbps` or `< 0.014` BPP even
+     *   after downscaling).
      * Strictly preserves any axis the user manually touched.
      */
     fun recommendTargetSizeFpsAndResolution(
@@ -112,42 +132,144 @@ object FfmpegMath {
         }
 
         val baseVkbps = calculateTwoPassVideoBitrateKbps(targetMb, dur, audioBitrateKbps)
-        val lowBitrate = baseVkbps < LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
-        if (!lowBitrate) {
-            val keptFps = if (fpsTouched) currentFps else FpsOption.ORIGINAL
-            val keptRes = if (resolutionTouched) currentResolution else ResolutionOption.ORIGINAL
-            return keptFps to keptRes
-        }
+        return recommendTargetSizeFpsAndResolutionForBitrate(
+            width = media?.width,
+            height = media?.height,
+            sampleAspectRatio = media?.sampleAspectRatio,
+            sourceFps = media?.fps,
+            videoBitrateKbps = baseVkbps,
+            codec = codec,
+            fpsTouched = fpsTouched,
+            resolutionTouched = resolutionTouched,
+            currentFps = currentFps,
+            currentResolution = currentResolution
+        )
+    }
 
-        val mediaW = media?.width
-        val mediaH = media?.height
-        val hasDims = mediaW != null && mediaH != null
+    internal fun recommendTargetSizeFpsAndResolutionForBitrate(
+        width: Int?,
+        height: Int?,
+        sampleAspectRatio: Double?,
+        sourceFps: Double?,
+        videoBitrateKbps: Int,
+        codec: VideoCodecOption,
+        fpsTouched: Boolean,
+        resolutionTouched: Boolean,
+        currentFps: FpsOption,
+        currentResolution: ResolutionOption
+    ): Pair<FpsOption, ResolutionOption> {
+        val hasDims = width != null && height != null
         val (dispW, dispH) = if (hasDims) {
-            resolveDisplayDimensions(mediaW, mediaH, media.sampleAspectRatio)
+            resolveDisplayDimensions(width, height, sampleAspectRatio)
         } else {
             1920 to 1080
         }
         val srcShort = minOf(dispW, dispH)
-        val rawSrcFps = (media?.fps ?: 30.0).coerceIn(15.0, 120.0)
+        val rawSrcFps = (sourceFps ?: 30.0).coerceIn(15.0, 120.0)
+        val isHighFpsSource = rawSrcFps > 30.5
 
         fun effectiveBppFor(res: ResolutionOption, fps: FpsOption): Double {
-            val (w, h) = resolveEffectiveOutputDimensions(media?.width, media?.height, res, media?.sampleAspectRatio)
+            val (w, h) = resolveEffectiveOutputDimensions(width, height, res, sampleAspectRatio)
             val effFps = if (fps == FpsOption.FPS_30) minOf(rawSrcFps, 30.0) else rawSrcFps
-            val rawBpp = (baseVkbps * 1000.0) / (w.toDouble() * h.toDouble() * effFps).coerceAtLeast(1.0)
+            val rawBpp = (videoBitrateKbps.coerceAtLeast(32) * 1000.0) /
+                (w.toDouble() * h.toDouble() * effFps).coerceAtLeast(1.0)
             return if (codec == VideoCodecOption.H265) rawBpp * 1.35 else rawBpp
         }
 
-        val newFps = if (fpsTouched) currentFps else FpsOption.FPS_30
+        fun pickResolutionForFps(evalFps: FpsOption): ResolutionOption = when {
+            hasDims && srcShort > 1080 -> {
+                if (effectiveBppFor(ResolutionOption.ORIGINAL, evalFps) >= BPP_DROP_ABOVE_1080P) {
+                    ResolutionOption.ORIGINAL
+                } else if (effectiveBppFor(ResolutionOption.P1080, evalFps) >= BPP_DROP_TO_720P) {
+                    ResolutionOption.P1080
+                } else if (effectiveBppFor(ResolutionOption.P720, evalFps) >= BPP_DROP_TO_480P) {
+                    ResolutionOption.P720
+                } else {
+                    ResolutionOption.P480
+                }
+            }
+            !hasDims || srcShort > 720 -> {
+                if (effectiveBppFor(ResolutionOption.ORIGINAL, evalFps) >= BPP_DROP_TO_720P) {
+                    ResolutionOption.ORIGINAL
+                } else if (effectiveBppFor(ResolutionOption.P720, evalFps) >= BPP_DROP_TO_480P) {
+                    ResolutionOption.P720
+                } else {
+                    ResolutionOption.P480
+                }
+            }
+            srcShort > 480 -> {
+                if (effectiveBppFor(ResolutionOption.ORIGINAL, evalFps) >= BPP_DROP_TO_480P) {
+                    ResolutionOption.ORIGINAL
+                } else {
+                    ResolutionOption.P480
+                }
+            }
+            else -> ResolutionOption.ORIGINAL
+        }
+
+        val initialEvalFps = if (fpsTouched) currentFps else FpsOption.ORIGINAL
+        val resAtOriginalFps = if (resolutionTouched) currentResolution else pickResolutionForFps(initialEvalFps)
+
+        val newFps = when {
+            fpsTouched -> currentFps
+            !isHighFpsSource -> FpsOption.ORIGINAL
+            videoBitrateKbps < EXTREME_FPS_DROP_THRESHOLD_KBPS ||
+                effectiveBppFor(resAtOriginalFps, FpsOption.ORIGINAL) < BPP_EXTREME_FPS_DROP -> FpsOption.FPS_30
+            else -> FpsOption.ORIGINAL
+        }
+
         val newResolution = if (resolutionTouched) {
             currentResolution
+        } else if (newFps != initialEvalFps) {
+            pickResolutionForFps(newFps)
         } else {
-            when {
-                hasDims && srcShort < 720 -> ResolutionOption.P480
-                effectiveBppFor(ResolutionOption.P720, newFps) < 0.014 -> ResolutionOption.P480
-                else -> ResolutionOption.P720
-            }
+            resAtOriginalFps
         }
         return newFps to newResolution
+    }
+
+    /**
+     * Formats a concise human-readable label for a smart `(FpsOption, ResolutionOption)` recommendation
+     * (e.g., `"1080p"`, `"720p"`, `"480p"`, `"30 FPS · 720p"`, or `null` if both are `ORIGINAL`).
+     */
+    fun formatRecommendedTargetLabel(
+        recommendedFps: FpsOption,
+        recommendedRes: ResolutionOption
+    ): String? {
+        val parts = mutableListOf<String>()
+        if (recommendedFps == FpsOption.FPS_30) parts.add("30 FPS")
+        when (recommendedRes) {
+            ResolutionOption.P2160 -> parts.add("4K")
+            ResolutionOption.P1440 -> parts.add("1440p")
+            ResolutionOption.P1080 -> parts.add("1080p")
+            ResolutionOption.P720 -> parts.add("720p")
+            ResolutionOption.P480 -> parts.add("480p")
+            ResolutionOption.ORIGINAL -> Unit
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+
+    /**
+     * Returns `true` when the user's currently selected `(selectedFps, selectedRes)` is at least
+     * as compact as the recommended `(recommendedFps, recommendedRes)` target.
+     */
+    fun isTargetRecommendationSatisfied(
+        selectedFps: FpsOption,
+        selectedRes: ResolutionOption,
+        recommendedFps: FpsOption,
+        recommendedRes: ResolutionOption
+    ): Boolean {
+        fun resRank(res: ResolutionOption): Int = when (res) {
+            ResolutionOption.ORIGINAL -> 6
+            ResolutionOption.P2160 -> 5
+            ResolutionOption.P1440 -> 4
+            ResolutionOption.P1080 -> 3
+            ResolutionOption.P720 -> 2
+            ResolutionOption.P480 -> 1
+        }
+        val fpsOk = recommendedFps != FpsOption.FPS_30 || selectedFps == FpsOption.FPS_30
+        val resOk = resRank(selectedRes) <= resRank(recommendedRes)
+        return fpsOk && resOk
     }
 
     data class AspectRatioDescriptor(

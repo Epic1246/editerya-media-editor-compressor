@@ -206,4 +206,77 @@ class HdrSdrColorScienceTest {
         assertEquals(33 * 33 * 33, wgDataLines.size)
         assertEquals("0.00000 0.00000 0.00000", wgDataLines.first())
     }
+
+    @Test
+    fun bt709YuvMatricesAndUnifiedGlslShaderHandleNeutralBlackWhiteAndMode4() {
+        fun mulColMajor3x3(m: FloatArray, y: Float, u: Float, v: Float): Triple<Float, Float, Float> {
+            val r = m[0] * y + m[3] * u + m[6] * v
+            val g = m[1] * y + m[4] * u + m[7] * v
+            val b = m[2] * y + m[5] * u + m[8] * v
+            return Triple(r, g, b)
+        }
+
+        // Limited-range BT.709 white (Y = 235/255 - 16/256 ≈ 0.85907, U=0, V=0) -> ~1.0 neutral white
+        val (wr, wg, wb) = mulColMajor3x3(
+            HdrSdrColorScience.BT709_LIMITED_RANGE_YUV_TO_RGB,
+            (235f / 255f) - 0.0625f,
+            0f,
+            0f
+        )
+        assertEquals(1.0f, wr, 0.01f)
+        assertEquals(1.0f, wg, 0.01f)
+        assertEquals(1.0f, wb, 0.01f)
+
+        // Full-range BT.709 white (Y = 1.0, U=0, V=0) -> exact 1.0 neutral white
+        val (fr, fg, fb) = mulColMajor3x3(HdrSdrColorScience.BT709_FULL_RANGE_YUV_TO_RGB, 1.0f, 0f, 0f)
+        assertEquals(1.0f, fr, 1e-4f)
+        assertEquals(1.0f, fg, 1e-4f)
+        assertEquals(1.0f, fb, 1e-4f)
+
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("mode == 0 || mode == 4"))
+    }
+
+    @Test
+    fun parseFirstFrameColorJsonRecoversBitstreamHdr10AndSideData() {
+        val sampleJson = """
+            {
+              "frames": [
+                {
+                  "color_range": "tv",
+                  "color_space": "bt2020nc",
+                  "color_primaries": "bt2020",
+                  "color_transfer": "smpte2084",
+                  "side_data_list": [
+                    {
+                      "side_data_type": "Mastering display metadata",
+                      "red_x": "34000/50000",
+                      "red_y": "16000/50000",
+                      "green_x": "13250/50000",
+                      "green_y": "34500/50000",
+                      "blue_x": "7500/50000",
+                      "blue_y": "3000/50000",
+                      "white_point_x": "15635/50000",
+                      "white_point_y": "16450/50000",
+                      "min_luminance": "50/10000",
+                      "max_luminance": "10000000/10000"
+                    },
+                    {
+                      "side_data_type": "Content light level metadata",
+                      "max_content": 1200,
+                      "max_average": 400
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = com.editerya.data.FfmpegEngine.parseFirstFrameColorJson(sampleJson)
+        assertEquals("smpte2084", parsed.transfer)
+        assertEquals("bt2020", parsed.primaries)
+        assertEquals("bt2020nc", parsed.space)
+        assertEquals("tv", parsed.range)
+        assertEquals("1200,400", parsed.hdrMaxCll)
+        assertTrue(parsed.hdrMasterDisplay?.contains("L(10000000,50)") == true)
+    }
 }

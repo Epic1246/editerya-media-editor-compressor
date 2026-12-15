@@ -13,6 +13,7 @@ Offline speech-to-subtitle generation and translation execute inside the isolate
 1. **European Multilingual Specialist:** `parakeet-ultra-*` (`Parakeet Ultra 0.6B TDT INT8` · EN + 24 EU)
 2. **Asian & MENA Specialist:** `qwen3-asr-*` (`Qwen3-ASR 0.6B INT8` · 11 languages, using in-RAM PCM slicing)
 3. **Turkish Specialist:** `balbal-manas-*` (`Balbal-v2-Manas` · 40 ms CTC)
+- **Timeline-Stratified `AUTO` Language Probing (`selectStratifiedAutoProbeSegments`, `hasStrongEnglishAutoProbeConsensus`, `resolveQwen3AutoProbeWinner`):** Instead of probing only the first 3 VAD segments (where a brief 3–5 s English greeting could hijack a Japanese/Korean/Turkish video), `AUTO_ALL` samples up to 5 speech clips stratified across 12%–88% of the video timeline, requires a strict multi-clip high-confidence English majority (`>= 4` words, `>= 2` non-ambiguous English words per clip) before short-circuiting to Parakeet Ultra, and applies Qwen3-ASR majority voting across clips.
 
 After ASR completes, the ONNX recognizer is explicitly released before loading the translation model so peak RAM stays well within mobile memory budgets.
 
@@ -44,3 +45,4 @@ After ASR completes, the ONNX recognizer is explicitly released before loading t
   - **Input row (TR & EN):** `Auto` | `English` | `<Pinned 2nd Lang + inline edit icon>` | `Other ▾`.
   - **Output row (TR & EN):** `No Translation` (`Çeviri Yok`, always full opacity when active while translation targets gently dim via draw-phase `graphicsLayer`) | `English` | `<Pinned 2nd Lang + inline edit icon>` | `Other ▾`.
   - Before the user customizes the 2nd quick language, Turkish UI defaults to **Turkish (`tr`)** and English UI defaults to **German (`de`)**; once customized via the inline edit icon, the selection persists across restarts in `PreferencesRepository` (`ai_pinned_secondary_lang_v1`).
+- **Delete Models Confirmation Guard:** Tapping the model trash icon (`ai_delete_models_button`) opens a warning `AlertDialog` matching `ProcessingScreen`'s cancel confirmation dialog (`aiSubDeleteModelsConfirmTitle`/`Body`/`Yes`/`No`) before calling `viewModel.deleteAllAiStackModels()`.

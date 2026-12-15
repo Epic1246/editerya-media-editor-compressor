@@ -232,4 +232,77 @@ class DirectMediaCodecTranscoderTest {
         assertEquals(1.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = false, videoBitrateBps = 8_000_000))
         assertEquals(1.0f, DirectTranscodeMath.resolveIgnDitherStrength(isTargetSizeMode = false, videoBitrateBps = 14_000_000))
     }
+
+    @Test
+    fun pass1AnalysisDimensionsCapLongSideAt640AndAlignTo16() {
+        val (w4k, h4k) = DirectTranscodeMath.computePass1AnalysisDimensions(3840, 2160)
+        assertEquals(640, w4k)
+        assertEquals(352, h4k)
+        assertEquals(0, w4k % 16)
+        assertEquals(0, h4k % 16)
+
+        val (wPort, hPort) = DirectTranscodeMath.computePass1AnalysisDimensions(1080, 1920)
+        assertEquals(352, wPort)
+        assertEquals(640, hPort)
+
+        // Small sources never upscale
+        val (wSmall, hSmall) = DirectTranscodeMath.computePass1AnalysisDimensions(480, 360)
+        assertTrue(wSmall <= 480 && hSmall <= 360)
+        assertEquals(0, wSmall % 16)
+        assertEquals(0, hSmall % 16)
+    }
+
+    @Test
+    fun hardwareTwoPassRateControllerAllocatesComplexityAndPreventsHotVbrOvershoot() {
+        // 24s video -> 10 MB target, 384 KB audio; easy first half (1.0), complex second half (2.5)
+        val complexity = DoubleArray(24) { sec -> if (sec < 12) 1.0 else 2.5 }
+        val controller = HardwareTwoPassRateController(
+            strictTargetBytes = 10_000_000L,
+            measuredAudioBytes = 384_000L,
+            effectiveDurationSec = 24.0,
+            bucketComplexity = complexity,
+            sceneCutSeconds = setOf(9, 16)
+        )
+
+        // Second half weights must exceed first half weights (qcomp = 0.60 complexity allocation)
+        val firstHalfAvgW = (0 until 12).map { controller.weights[it] }.average()
+        val secondHalfAvgW = (12 until 24).map { controller.weights[it] }.average()
+        assertTrue(
+            "Complex second half weight ($secondHalfAvgW) must exceed easy first half ($firstHalfAvgW)",
+            secondHalfAvgW > firstHalfAvgW * 1.35
+        )
+
+        // Simulate a hot Qualcomm hardware VBR encoder that emits +30% more bytes than requested
+        val fps = 30
+        val totalFrames = 24 * fps
+        var currentBps = controller.initialBitrateBps()
+        var firstHalfBytes = 0L
+        var secondHalfBytes = 0L
+        for (f in 0 until totalFrames) {
+            val ptsUs = (f * 1_000_000L) / fps
+            val hotFrameBytes = ((currentBps * 1.30) / (8.0 * fps)).toInt().coerceAtLeast(100)
+            if (f < totalFrames / 2) firstHalfBytes += hotFrameBytes else secondHalfBytes += hotFrameBytes
+            controller.onEncodedFrame(ptsUs, hotFrameBytes)?.let { updated ->
+                currentBps = updated
+            }
+        }
+        val totalProjectedFileBytes = controller.totalEncodedVideoBytes + controller.measuredAudioBytes + controller.muxOverheadBytes
+        assertTrue(
+            "Closed-loop controller must hold +30% hot VBR strictly under 10 MB (got $totalProjectedFileBytes bytes)",
+            totalProjectedFileBytes <= 10_000_000L
+        )
+        assertTrue(
+            "Closed-loop controller must use budget efficiently (>82% of 10 MB, got $totalProjectedFileBytes bytes)",
+            totalProjectedFileBytes >= 8_200_000L
+        )
+        assertTrue(
+            "Complex second half ($secondHalfBytes B) must receive more bits than easy first half ($firstHalfBytes B)",
+            secondHalfBytes > firstHalfBytes
+        )
+
+        // Scene-cut IDR trigger fires on detected seconds and enforces >=2.5s cooldown
+        assertTrue(controller.shouldRequestSceneCutSyncFrame(9_033_000L))
+        assertFalse(controller.shouldRequestSceneCutSyncFrame(9_066_000L))
+        assertTrue(controller.shouldRequestSceneCutSyncFrame(16_000_000L))
+    }
 }

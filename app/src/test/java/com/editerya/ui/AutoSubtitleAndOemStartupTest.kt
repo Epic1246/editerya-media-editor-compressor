@@ -443,4 +443,83 @@ class AutoSubtitleAndOemStartupTest {
         composeRule.onNodeWithTag("ai_pinned_bottom_actions").assertDoesNotExist()
         composeRule.onNodeWithTag("start_encoding_button").assertExists()
     }
+
+    @Test
+    fun deleteAiModelsTrashIconAsksForConfirmationBeforeDeleting() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val modelDir = java.io.File(app.filesDir, "ai_models").apply { mkdirs() }
+        val dummyModel = java.io.File(modelDir, AiModelSpec.SILERO_VAD.fileName).apply {
+            writeBytes(ByteArray(AiModelSpec.SILERO_VAD.expectedBytes.toInt()))
+        }
+        try {
+            val vm = MainViewModel(app)
+            vm.refreshAiInstalledModels()
+
+            composeRule.setContent {
+                FFLabTheme {
+                    CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            AiSubtitleStudioCard(
+                                media = sampleMedia(),
+                                hasSubtitles = false,
+                                viewModel = vm
+                            )
+                        }
+                    }
+                }
+            }
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                vm.uiState.value.aiInstalledModelIds.contains(AiModelSpec.SILERO_VAD.id)
+            }
+            composeRule.waitForIdle()
+
+            // Tapping delete trash icon opens confirmation dialog without deleting yet
+            composeRule.onNodeWithTag("ai_delete_models_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(TurkishStrings.aiSubDeleteModelsConfirmTitle).assertExists()
+            assertTrue("Model must NOT be deleted before user confirms", dummyModel.exists())
+
+            // Tapping cancel keeps the model intact and closes dialog
+            composeRule.onNodeWithText(TurkishStrings.aiSubDeleteModelsConfirmNo).performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(TurkishStrings.aiSubDeleteModelsConfirmTitle).assertDoesNotExist()
+            assertTrue("Model must remain after cancelling delete dialog", dummyModel.exists())
+
+            // Re-opening and confirming deletes the model
+            composeRule.onNodeWithTag("ai_delete_models_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(TurkishStrings.aiSubDeleteModelsConfirmYes).performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(TurkishStrings.aiSubDeleteModelsConfirmTitle).assertDoesNotExist()
+            composeRule.waitUntil(timeoutMillis = 5_000L) { !dummyModel.exists() }
+            assertFalse("Model must be deleted after user confirms", dummyModel.exists())
+        } finally {
+            dummyModel.delete()
+        }
+    }
+
+    @Test
+    fun twoPassAbrDefaultsToSlowPresetWhileCrfKeepsFastPreset() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = MainViewModel(app)
+        vm.setMediaInfoForTests(sampleMedia())
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.CUSTOM_SIZE)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.DISCORD_20MB)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.WHATSAPP_100MB)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.GMAIL_25MB)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.VIDEO_ONLY_CRF)
+        assertEquals(com.editerya.domain.PresetOption.FAST, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.VIDEO_AND_AUDIO_CRF)
+        assertEquals(com.editerya.domain.PresetOption.FAST, vm.uiState.value.activeConfig?.preset)
+    }
 }

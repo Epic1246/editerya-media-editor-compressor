@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -168,6 +169,7 @@ fun AiSubtitleStudioCard(
     val exportBanner = uiState.aiExportBanner
 
     var activeLangPicker by remember { mutableStateOf(AiLangPickerMode.NONE) }
+    var showDeleteModelsConfirmDialog by remember { mutableStateOf(false) }
 
     val activeConfig = uiState.activeConfig
     val loadedSubtitleCues = remember(activeConfig?.subtitleCues) {
@@ -777,8 +779,10 @@ fun AiSubtitleStudioCard(
                                 }
                                 if (hasAnyModelInstalled && !jobState.isRunning) {
                                     IconButton(
-                                        onClick = { viewModel.deleteAllAiStackModels() },
-                                        modifier = Modifier.size(30.dp)
+                                        onClick = { showDeleteModelsConfirmDialog = true },
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .testTag("ai_delete_models_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
@@ -910,6 +914,57 @@ fun AiSubtitleStudioCard(
                 }
             }
         }
+    }
+
+    if (showDeleteModelsConfirmDialog && hasAnyModelInstalled && !jobState.isRunning) {
+        AlertDialog(
+            onDismissRequest = { showDeleteModelsConfirmDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(28.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = strings.aiSubDeleteModelsConfirmTitle,
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = strings.aiSubDeleteModelsConfirmBody,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteModelsConfirmDialog = false
+                        viewModel.deleteAllAiStackModels()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("ai_delete_models_confirm_yes")
+                ) {
+                    Text(strings.aiSubDeleteModelsConfirmYes)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteModelsConfirmDialog = false },
+                    modifier = Modifier.testTag("ai_delete_models_confirm_no")
+                ) {
+                    Text(strings.aiSubDeleteModelsConfirmNo)
+                }
+            }
+        )
     }
 
     if (activeLangPicker != AiLangPickerMode.NONE) {

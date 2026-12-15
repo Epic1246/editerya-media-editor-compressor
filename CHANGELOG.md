@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.4.28
+- **Hardware 2-Pass ABR H.264 Rate Control & Zero-Overshoot Budget Lock (`DirectMediaCodecTranscoder`, `Media3TurboEngine`):**
+  - Added an ultra-fast GPU-downscaled (`<= 640px` 16-aligned, zero disk I/O) hardware Pass 1 complexity & scene-cut profiler (`runHardwarePass1ComplexityScan`) paired with `HardwareTwoPassRateController` (`qcomp = 0.60` per-second allocation, real-time 0.5 s `PARAMETER_KEY_VIDEO_BITRATE` closed-loop feedback, live hardware `emaGain` calibration, and scene-cut `PARAMETER_KEY_REQUEST_SYNC_FRAME` triggers) routed as Tier 1 for non-Hardsub 8-bit H.264 Target-Size encodes with Tier 2 Media3 fallback.
+  - Relaxed tight-tier H.264 upper QP ceilings (`qpPMax = 47..51`) while keeping calm opening `qpMin`/`initialQp` so closed-loop rate control eliminates both second-half quality collapse and target-MB overshoots; tightened Tier 2 fallback VBR margin to `0.840`.
+- **Consistent 10-Bit → 8-Bit Color Fidelity Across All Resolutions & FFmpeg HDR Detection (`DirectMediaCodecTranscoder`, `HybridGpuPipeFeeder`, `Media3TurboEngine`, `FfmpegEngine`, `EncodingForegroundService`, `HdrSdrColorScience`):**
+  - Fixed invalid `#extension GL_OES_EGL_image_external : require` inside `#version 300 es` YUV shaders (switched to valid ESSL 3.00 `GL_EXT_YUV_target` + `essl3` alt + OES fallback), unified the Studio ES 3.0 shader for all 10-bit→8-bit inputs with runtime `INFO_OUTPUT_FORMAT_CHANGED` transfer/standard/range upgrades, and unconditionally stamped BT.709 SDR Limited tags on both encoder input and `MediaMuxer` output across all resolutions (including `< 720p` downscales).
+  - Hardened `FfmpegEngine.probeMedia` with API 30+ `MediaMetadataRetriever` color probing and a fast single-frame FFprobe bitstream VUI/SEI fallback (`probeVideoColorFromFirstFrame`) for untagged 10/12-bit MKVs, plus a one-shot `[Renk]` / `[Color]` terminal line reporting the active color tier.
+- **Multi-Window Stratified AI Auto-Language Detection & Delete Confirmation (`AiSubtitlePlanner`, `RemoteAiSubtitleService`, `AiSubtitleStudioCard`):**
+  - Upgraded `AUTO_ALL` speech probing from the first 3 VAD clips to up to 5 timeline-stratified clips with strict per-clip English consensus (`hasStrongEnglishAutoProbeConsensus`) and Qwen3-ASR majority voting (`resolveQwen3AutoProbeWinner`), preventing brief English intros (e.g. 5-second greetings on Japanese VTuber clips) from hijacking detection away from Qwen3-ASR without altering Hy-MT3-1.8B or Stage 2/3 optimization.
+  - Added a warning confirmation `AlertDialog` before deleting downloaded offline AI subtitle models.
+- **2-Pass ABR Default `slow` Preset & Smarter Resolution/FPS Advisor (`MainViewModel`, `ModeConfigScreen`, `FfmpegMath`, `EncoderControls`):**
+  - Set `PresetOption.SLOW` as both the default and starred recommendation (`★`) for all 2-Pass ABR Target-Size modes while keeping CRF modes on `PresetOption.FAST`.
+  - Upgraded `FfmpegMath.recommendTargetSizeFpsAndResolution` to proactively pre-select `1080p` on `> 1080p` sources (4K/1440p) at tight BPP (`< 0.036`) and `720p`/`480p` below `0.022`/`0.015` BPP, while preserving high frame rates (`> 30 FPS`) via resolution scaling first and dropping to `30 FPS` only under extreme bitrate starvation (`< 500 kbps` or `< 0.014` BPP).
+
 ## v2.4.27
 - **Fine-Grained 7-Tier BPP Hardware H.264 QP Ladder & Strict `< 10 MB` VBR Calibration (`Media3TurboEngine`):**
   - Expanded `computeH264QualityPlan` from 3 coarse buckets to a smooth **7-tier BPP-calibrated QP ladder** (`≥ 0.080`, `0.045–0.080`, `0.028–0.045`, `0.018–0.028`, `0.012–0.018`, `0.0085–0.012`, `< 0.0085`):

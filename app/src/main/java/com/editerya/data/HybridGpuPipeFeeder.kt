@@ -643,6 +643,10 @@ object HybridGpuPipeFeeder {
                         createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3).also {
                             usesYuvSampler = true
                         }
+                    }.recoverCatching {
+                        createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3_ALT).also {
+                            usesYuvSampler = true
+                        }
                     }.getOrElse {
                         usesYuvSampler = false
                         createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_OES_ES3)
@@ -944,7 +948,28 @@ object HybridGpuPipeFeeder {
 
             private val FRAGMENT_SHADER_HDR_YUV_ES3 = """
                 #version 300 es
-                #extension GL_OES_EGL_image_external : require
+                #extension GL_EXT_YUV_target : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform __samplerExternal2DY2YEXT sTexture;
+                uniform mat3 uYuvToRgbMatrix;
+                uniform vec3 uYuvOffset;
+                uniform int uColorMode;
+                uniform float uPeakNits;
+                uniform float uDitherStrength;
+                out vec4 fragColor;
+                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
+                void main() {
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
+                    vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
+                    fragColor = vec4(sdr709, 1.0);
+                }
+            """.trimIndent()
+
+            private val FRAGMENT_SHADER_HDR_YUV_ES3_ALT = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external_essl3 : enable
                 #extension GL_EXT_YUV_target : require
                 precision highp float;
                 in vec2 vTextureCoord;

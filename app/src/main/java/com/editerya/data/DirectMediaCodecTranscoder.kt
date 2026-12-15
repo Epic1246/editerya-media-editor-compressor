@@ -19,6 +19,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
@@ -155,8 +156,222 @@ internal object DirectTranscodeMath {
     fun resolveIgnDitherStrength(isTargetSizeMode: Boolean, videoBitrateBps: Int): Float =
         if (!isTargetSizeMode && videoBitrateBps >= IGN_DITHER_MIN_BITRATE_BPS) 1.0f else 0.0f
 
+    /**
+     * Computes a compact 16-aligned proxy resolution (`<= 640px` long side, never upscaling)
+     * for ultra-fast hardware Pass 1 complexity profiling (~36x fewer pixels than 4K).
+     */
+    fun computePass1AnalysisDimensions(encW: Int, encH: Int): Pair<Int, Int> {
+        val safeW = encW.coerceAtLeast(64)
+        val safeH = encH.coerceAtLeast(64)
+        val longSide = maxOf(safeW, safeH)
+        val scale = if (longSide > 640) 640.0 / longSide.toDouble() else 1.0
+        val rawW = (safeW * scale).roundToInt().coerceAtLeast(64)
+        val rawH = (safeH * scale).roundToInt().coerceAtLeast(64)
+        val alignedW = ((rawW / 16) * 16).coerceIn(64, alignDimension(safeW, 2))
+        val alignedH = ((rawH / 16) * 16).coerceIn(64, alignDimension(safeH, 2))
+        return alignedW to alignedH
+    }
+
     private fun readIntOrNull(format: MediaFormat, key: String): Int? =
         if (format.containsKey(key)) runCatching { format.getInteger(key) }.getOrNull() else null
+}
+
+/**
+ * Per-second complexity & scene-cut summary gathered by the fast hardware Pass 1 proxy scan.
+ */
+internal data class Pass1ComplexityProfile(
+    val bucketComplexity: DoubleArray,
+    val sceneCutSeconds: Set<Int> = emptySet(),
+    val analyzedFrames: Int = 0
+)
+
+/**
+ * Pure-Kotlin 2-Pass ABR bitrate allocator + real-time closed-loop hardware budget controller.
+ *
+ * Combines:
+ * 1. x264/x265-style `qcomp = 0.60` complexity-weighted per-second bitrate allocation (from
+ *    Pass 1's proxy fixed-QP scan, or uniform weights when Pass 1 is skipped).
+ * 2. Exact byte-level budget tracking against `(strictTargetBytes - muxOverhead - audioBytes)`.
+ * 3. Live hardware encoder gain calibration (`emaGain = actualBytes / requestedBytes`) so VBR
+ *    encoders that run +20..35% hot (e.g. Qualcomm `c2.qti.avc.encoder`) are automatically pulled
+ *    into exact compliance via `MediaCodec.PARAMETER_KEY_VIDEO_BITRATE`, eliminating both tiny
+ *    and large target-MB overshoots while giving complex second-half scenes full bitrate.
+ */
+internal class HardwareTwoPassRateController(
+    val strictTargetBytes: Long,
+    val measuredAudioBytes: Long,
+    val effectiveDurationSec: Double,
+    bucketComplexity: DoubleArray?,
+    val sceneCutSeconds: Set<Int> = emptySet(),
+    private val minBitrateBps: Int = 64_000,
+    private val maxBitrateBps: Int = 28_000_000
+) {
+    val totalBuckets: Int = kotlin.math.ceil(effectiveDurationSec.coerceAtLeast(0.5)).toInt().coerceAtLeast(1)
+    val muxOverheadBytes: Long = maxOf((strictTargetBytes * 0.018).toLong() + 64_000L, 96_000L)
+    val maxAllowedVideoBytes: Long = (strictTargetBytes - muxOverheadBytes - measuredAudioBytes.coerceAtLeast(0L))
+        .coerceAtLeast((effectiveDurationSec.coerceAtLeast(0.5) * 8_000.0).toLong())
+    val targetVideoBytes: Long = (maxAllowedVideoBytes * 0.962).toLong()
+        .coerceAtLeast((effectiveDurationSec.coerceAtLeast(0.5) * 7_500.0).toLong())
+    val avgTargetVideoBps: Double = (targetVideoBytes.toDouble() * 8.0) / effectiveDurationSec.coerceAtLeast(0.5)
+
+    val weights: DoubleArray
+    private val remainingWeightFrom: DoubleArray
+    private val plannedCumBytesAtStart: DoubleArray
+
+    var totalEncodedVideoBytes: Long = 0L
+        private set
+    private var windowEncodedBytes: Long = 0L
+    private var lastUpdatePtsUs: Long = 0L
+    private var hasInitializedPts: Boolean = false
+    private var emaGain: Double = 1.05
+    var lastRequestedBps: Int
+        private set
+    private var lastSceneCutSyncPtsUs: Long = -5_000_000L
+
+    init {
+        val raw = DoubleArray(totalBuckets) { idx ->
+            if (bucketComplexity != null && bucketComplexity.isNotEmpty()) {
+                val srcIdx = ((idx.toDouble() / totalBuckets.toDouble()) * bucketComplexity.size)
+                    .toInt()
+                    .coerceIn(0, bucketComplexity.lastIndex)
+                bucketComplexity[srcIdx].takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+            } else {
+                1.0
+            }
+        }
+        // Smooth 1-second complexity buckets with a gentle [0.20, 0.60, 0.20] kernel
+        val smoothed = DoubleArray(totalBuckets) { i ->
+            val prev = raw[(i - 1).coerceAtLeast(0)]
+            val cur = raw[i]
+            val next = raw[(i + 1).coerceAtMost(totalBuckets - 1)]
+            0.20 * prev + 0.60 * cur + 0.20 * next
+        }
+        val meanRaw = smoothed.average().takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+        val compressed = DoubleArray(totalBuckets) { i ->
+            val ratio = (smoothed[i] / meanRaw).coerceIn(0.15, 6.0)
+            Math.pow(ratio, 0.60).coerceIn(0.65, 1.50)
+        }
+        val meanW = compressed.average().takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+        weights = DoubleArray(totalBuckets) { i -> compressed[i] / meanW }
+
+        remainingWeightFrom = DoubleArray(totalBuckets)
+        var remAcc = 0.0
+        for (i in totalBuckets - 1 downTo 0) {
+            remAcc += weights[i]
+            remainingWeightFrom[i] = remAcc
+        }
+        val totalWeight = remAcc.coerceAtLeast(1e-6)
+        plannedCumBytesAtStart = DoubleArray(totalBuckets + 1)
+        var cumW = 0.0
+        for (i in 0 until totalBuckets) {
+            plannedCumBytesAtStart[i] = targetVideoBytes.toDouble() * (cumW / totalWeight)
+            cumW += weights[i]
+        }
+        plannedCumBytesAtStart[totalBuckets] = targetVideoBytes.toDouble()
+
+        // Start calmly (0.86x of weighted opening rate) so hardware VBR never burns the reservoir
+        // in t=0..2s; closed-loop feedback quickly calibrates to the exact chip gain.
+        val openingBps = (avgTargetVideoBps * weights[0] * 0.86).roundToInt()
+        lastRequestedBps = openingBps.coerceIn(
+            minBitrateBps.coerceAtLeast(48_000),
+            maxBitrateBps.coerceAtLeast(minBitrateBps.coerceAtLeast(48_000))
+        )
+    }
+
+    fun initialBitrateBps(): Int = lastRequestedBps
+
+    fun shouldRequestSceneCutSyncFrame(ptsUs: Long): Boolean {
+        if (sceneCutSeconds.isEmpty() || ptsUs < 1_500_000L) return false
+        val sec = (ptsUs / 1_000_000L).toInt()
+        val fracUs = ptsUs % 1_000_000L
+        if (sec in sceneCutSeconds && fracUs < 120_000L && ptsUs - lastSceneCutSyncPtsUs >= 2_500_000L) {
+            lastSceneCutSyncPtsUs = ptsUs
+            return true
+        }
+        return false
+    }
+
+    private fun plannedCumBytesAt(ptsUs: Long): Double {
+        val secDouble = (ptsUs.coerceAtLeast(0L) / 1_000_000.0).coerceIn(0.0, totalBuckets.toDouble())
+        val s = secDouble.toInt().coerceIn(0, totalBuckets - 1)
+        val frac = (secDouble - s.toDouble()).coerceIn(0.0, 1.0)
+        return plannedCumBytesAtStart[s] + (plannedCumBytesAtStart[s + 1] - plannedCumBytesAtStart[s]) * frac
+    }
+
+    /**
+     * Records an encoded video frame and returns a new `PARAMETER_KEY_VIDEO_BITRATE` value
+     * whenever the closed-loop controller determines an update (>= 4% delta) is needed.
+     */
+    fun onEncodedFrame(ptsUs: Long, frameBytes: Int): Int? {
+        if (frameBytes <= 0) return null
+        val safePts = ptsUs.coerceAtLeast(0L)
+        totalEncodedVideoBytes += frameBytes.toLong()
+        windowEncodedBytes += frameBytes.toLong()
+        if (!hasInitializedPts) {
+            hasInitializedPts = true
+            lastUpdatePtsUs = safePts
+            return null
+        }
+        val windowUs = safePts - lastUpdatePtsUs
+        if (windowUs < 500_000L) return null
+
+        val windowSec = (windowUs / 1_000_000.0).coerceAtLeast(0.25)
+        val expectedWindowBytes = ((lastRequestedBps.toDouble() * windowSec) / 8.0).coerceAtLeast(1_024.0)
+        val instantGain = (windowEncodedBytes.toDouble() / expectedWindowBytes).coerceIn(0.60, 1.95)
+        emaGain = (0.62 * emaGain + 0.38 * instantGain).coerceIn(0.72, 1.75)
+
+        lastUpdatePtsUs = safePts
+        windowEncodedBytes = 0L
+
+        val secDouble = (safePts / 1_000_000.0).coerceIn(0.0, effectiveDurationSec.coerceAtLeast(0.5))
+        val s = secDouble.toInt().coerceIn(0, totalBuckets - 1)
+        val frac = (secDouble - s.toDouble()).coerceIn(0.0, 0.999)
+        val remainingBucketWeight = (remainingWeightFrom[s] - frac * weights[s]).coerceAtLeast(0.25)
+
+        val remainingBytes = (targetVideoBytes - totalEncodedVideoBytes).toDouble()
+        val lowerClamp = maxOf(minBitrateBps, (avgTargetVideoBps * 0.25).roundToInt()).coerceAtLeast(48_000)
+        val upperClamp = minOf(maxBitrateBps, (avgTargetVideoBps * 1.55).roundToInt()).coerceAtLeast(lowerClamp)
+
+        if (remainingBytes <= 0.0) {
+            val emergency = minBitrateBps.coerceAtLeast(48_000)
+            if (emergency != lastRequestedBps) {
+                lastRequestedBps = emergency
+                return emergency
+            }
+            return null
+        }
+
+        val idealActualBps = ((remainingBytes * 8.0) / remainingBucketWeight) * weights[s]
+        val cumPlanned = plannedCumBytesAt(safePts)
+        val aheadBytes = totalEncodedVideoBytes.toDouble() - cumPlanned
+        val aheadDenom = maxOf(cumPlanned, targetVideoBytes.toDouble() * 0.14).coerceAtLeast(32_000.0)
+        val aheadRatio = aheadBytes / aheadDenom
+
+        // Progressive anti-overshoot brake (tightens smoothly in the final 30% of the video)
+        val progressFrac = (secDouble / effectiveDurationSec.coerceAtLeast(0.5)).coerceIn(0.0, 1.0)
+        val endGain = if (progressFrac > 0.70) 1.35 else 1.0
+        val brakeFactor = when {
+            aheadRatio > 0.02 -> (1.0 - (aheadRatio * 1.55 * endGain).coerceAtMost(0.55)).coerceAtLeast(0.45)
+            aheadRatio < -0.06 -> (1.0 + ((-aheadRatio - 0.06) * 0.65).coerceAtMost(0.20))
+            else -> 1.0
+        }
+
+        // Hard ceiling guard if projected finish would breach maxAllowedVideoBytes
+        val hardCapBps = ((maxAllowedVideoBytes - totalEncodedVideoBytes).coerceAtLeast(0L).toDouble() * 8.0 /
+            remainingBucketWeight * weights[s] / emaGain).coerceAtLeast(minBitrateBps.toDouble())
+
+        val compensatedBps = ((idealActualBps * brakeFactor) / emaGain)
+            .coerceAtMost(hardCapBps)
+            .roundToInt()
+            .coerceIn(lowerClamp, upperClamp)
+
+        val relDelta = abs(compensatedBps - lastRequestedBps).toDouble() / lastRequestedBps.coerceAtLeast(1).toDouble()
+        if (relDelta >= 0.04) {
+            lastRequestedBps = compensatedBps
+            return compensatedBps
+        }
+        return null
+    }
 }
 
 /**
@@ -245,7 +460,11 @@ data class DirectTranscodeRequest(
     val widthAlignment: Int = 2,
     val heightAlignment: Int = 2,
     val isTargetSizeMode: Boolean = false,
-    val maxComplexity: Int? = null
+    val maxComplexity: Int? = null,
+    val targetSizeBytes: Long? = null,
+    val minEncoderBitrateBps: Int = 64_000,
+    val maxEncoderBitrateBps: Int = 28_000_000,
+    val enableTwoPassH264Abr: Boolean = false
 )
 
 /**
@@ -868,13 +1087,76 @@ internal object DirectMediaCodecTranscoder {
                 )
             }
 
+            // 2.5. Fast hardware 2-Pass ABR complexity profiling + closed-loop budget controller
+            //      for H.264 Target-Size encodes (eliminates front-loaded VBV starvation,
+            //      second-half quality collapse, and hardware VBR target-MB overshoots).
+            val enableTwoPassH264 = request.enableTwoPassH264Abr &&
+                request.isTargetSizeMode &&
+                request.targetSizeBytes != null &&
+                request.videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) &&
+                !wants10BitHevc
+            var ranPass1 = false
+            val twoPassController: HardwareTwoPassRateController? = if (enableTwoPassH264) {
+                val measuredAudioBytes = when {
+                    !request.hasAudio -> 0L
+                    request.preEncodedAudioFile != null &&
+                        request.preEncodedAudioFile.exists() &&
+                        request.preEncodedAudioFile.length() > 0L -> request.preEncodedAudioFile.length()
+                    tempAudioFile != null &&
+                        tempAudioFile.exists() &&
+                        tempAudioFile.length() > 0L -> tempAudioFile.length()
+                    else -> ((request.audioBitrateBps.coerceAtLeast(32_000).toDouble() *
+                        request.effectiveDurationSec) / 8.0).toLong()
+                }
+                val pass1Profile = if (request.effectiveDurationSec >= 4.0) {
+                    runHardwarePass1ComplexityScan(
+                        context = context,
+                        sourceUri = request.sourceUri,
+                        encW = encW,
+                        encH = encH,
+                        sourceFps = safeFps,
+                        clipStartUs = clipStartUs,
+                        clipEndUs = clipEndUs,
+                        effectiveDurationSec = request.effectiveDurationSec,
+                        startUptimeMs = startUptimeMs,
+                        cancelFlag = cancelFlag,
+                        onProgress = onProgress
+                    )
+                } else null
+                if (cancelFlag.get()) {
+                    return Media3TurboResult(
+                        success = false,
+                        cancelled = true,
+                        elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                    )
+                }
+                if (pass1Profile != null) {
+                    ranPass1 = true
+                    // Brief pause so Codec2 HAL finishes reclaiming Pass 1 decoder/encoder slots
+                    runCatching { Thread.sleep(100L) }
+                }
+                HardwareTwoPassRateController(
+                    strictTargetBytes = request.targetSizeBytes,
+                    measuredAudioBytes = measuredAudioBytes,
+                    effectiveDurationSec = request.effectiveDurationSec,
+                    bucketComplexity = pass1Profile?.bucketComplexity,
+                    sceneCutSeconds = pass1Profile?.sceneCutSeconds ?: emptySet(),
+                    minBitrateBps = request.minEncoderBitrateBps,
+                    maxBitrateBps = request.maxEncoderBitrateBps
+                )
+            } else null
+
+            val pass2InitialBitrateBps = twoPassController?.initialBitrateBps() ?: request.videoBitrateBps
+            val pass2VbrFallbackBitrateBps = twoPassController?.initialBitrateBps() ?: request.vbrFallbackBitrateBps
+            val pass2QualityPlanBitrateBps = twoPassController?.avgTargetVideoBps?.roundToInt()
+
             // 3. Configure hardware video encoder (10-bit HEVC Main10/HDR10 or explicit BT.709 8-bit SDR)
             val (encoder, used10BitSurface, usedBFrames) = createAndConfigureVideoEncoder(
                 videoMime = request.videoMime,
                 preferredCodecName = if (wants10BitHevc) (request.hdrEncoderName ?: request.preferredEncoderName) else request.preferredEncoderName,
                 width = encW,
                 height = encH,
-                bitrateBps = request.videoBitrateBps,
+                bitrateBps = pass2InitialBitrateBps,
                 fps = safeFps,
                 useCbr = request.useCbr,
                 wants10BitHevc = wants10BitHevc,
@@ -885,10 +1167,11 @@ internal object DirectMediaCodecTranscoder {
                 sourceIsWideGamutSdr = request.sourceIsWideGamutSdr,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
-                vbrFallbackBitrateBps = request.vbrFallbackBitrateBps,
+                vbrFallbackBitrateBps = pass2VbrFallbackBitrateBps,
                 iFrameIntervalSec = request.iFrameIntervalSec,
                 isTargetSizeMode = request.isTargetSizeMode,
-                maxComplexity = request.maxComplexity
+                maxComplexity = request.maxComplexity,
+                qualityPlanBitrateBps = pass2QualityPlanBitrateBps
             )
             videoEncoder = encoder
 
@@ -1040,7 +1323,33 @@ internal object DirectMediaCodecTranscoder {
                         }
                         encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
-                                muxVideoTrack = outMuxer.addTrack(encoder.outputFormat)
+                                val muxVideoFormat = encoder.outputFormat
+                                if (!wants10BitHevc) {
+                                    val forceBt709 = inputIsHdr || request.sourceIsWideGamutSdr || request.sourceIs10Bit
+                                    if (forceBt709) {
+                                        // Studio ES 3.0 shader always outputs exact BT.709 Limited SDR
+                                        // regardless of resolution (even 480p/360p downscales).
+                                        runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) }
+                                        runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO) }
+                                        runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+                                    } else {
+                                        val srcStd = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                                            runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+                                        } else null
+                                        val isExplicitBt601 = srcStd == MediaFormat.COLOR_STANDARD_BT601_NTSC ||
+                                            srcStd == MediaFormat.COLOR_STANDARD_BT601_PAL
+                                        if (!isExplicitBt601 && !muxVideoFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                                            runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) }
+                                        }
+                                        if (!muxVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                            runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO) }
+                                        }
+                                        if (!muxVideoFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                                            runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+                                        }
+                                    }
+                                }
+                                muxVideoTrack = outMuxer.addTrack(muxVideoFormat)
                                 if (audioMuxFormat != null && audioTrackIndexInExtractor >= 0) {
                                     muxAudioTrack = outMuxer.addTrack(audioMuxFormat)
                                 }
@@ -1076,14 +1385,29 @@ internal object DirectMediaCodecTranscoder {
                                     } else {
                                         safePts
                                     }
+
+                                    // Feed closed-loop 2-Pass ABR rate controller to enforce exact target
+                                    // size while allocating complexity-weighted bitrate across the whole video.
+                                    twoPassController?.onEncodedFrame(safePts, encBufferInfo.size)?.let { updatedBps ->
+                                        runCatching {
+                                            encoder.setParameters(Bundle().apply {
+                                                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, updatedBps)
+                                            })
+                                        }
+                                    }
+
                                     pumpAudioUpTo(lastMuxedVideoPtsUs)
 
                                     val nowMs = SystemClock.elapsedRealtime()
                                     if (nowMs - lastProgressPostMs >= 220L) {
                                         lastProgressPostMs = nowMs
-                                        val pct = ((lastMuxedVideoPtsUs.toDouble() / effectiveDurUs.toDouble()) * 100.0)
-                                            .roundToInt()
-                                            .coerceIn(0, 99)
+                                        val rawFrac = (lastMuxedVideoPtsUs.toDouble() / effectiveDurUs.toDouble())
+                                            .coerceIn(0.0, 1.0)
+                                        val pct = if (ranPass1) {
+                                            (18.0 + rawFrac * 81.0).roundToInt().coerceIn(18, 99)
+                                        } else {
+                                            (rawFrac * 100.0).roundToInt().coerceIn(0, 99)
+                                        }
                                         onProgress(pct, (nowMs - startUptimeMs) / 1000.0, request.effectiveDurationSec)
                                     }
                                 }
@@ -1158,6 +1482,13 @@ internal object DirectMediaCodecTranscoder {
                         if (shouldRender) {
                             outSurf.awaitNewImage()
                             outSurf.drawImage(encW, encH)
+                            if (twoPassController?.shouldRequestSceneCutSyncFrame(outPtsUs) == true) {
+                                runCatching {
+                                    encoder.setParameters(Bundle().apply {
+                                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                    })
+                                }
+                            }
                             inSurf.setPresentationTime(outPtsUs * 1_000L)
                             inSurf.swapBuffers()
                             lastEncodedPtsUs = outPtsUs
@@ -1170,17 +1501,22 @@ internal object DirectMediaCodecTranscoder {
                             drainEncoder(endOfStream = false)
                         }
                     } else if (decStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        // Sync exact bitstream color transfer (PQ vs HLG) and range (Limited vs Full)
-                        // detected by the hardware decoder into our Studio ES 3.0 GPU tone-mapping shader.
+                        // Sync exact bitstream color transfer (PQ vs HLG), standard (BT.2020 vs BT.709),
+                        // and range (Limited vs Full) detected by the hardware decoder into our Studio
+                        // ES 3.0 GPU tone-mapping shader.
                         val decFmt = decoder.outputFormat
                         val decTransfer = if (decFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                             runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+                        } else null
+                        val decStandard = if (decFmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                            runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
                         } else null
                         val decRange = if (decFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
                             runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
                         } else null
                         outSurf.updateRuntimeColorParams(
                             colorTransfer = decTransfer,
+                            colorStandard = decStandard,
                             colorRange = decRange
                         )
                         drainEncoder(endOfStream = false)
@@ -1269,6 +1605,287 @@ internal object DirectMediaCodecTranscoder {
         }
     }
 
+    /**
+     * Ultra-fast hardware Pass 1 complexity & scene-cut profiler.
+     *
+     * Decodes via hardware MediaCodec, GPU-downscales to a tiny `<= 640px` 16-aligned proxy surface
+     * (~36x fewer pixels than 4K), and runs a fixed-QP (or VBR fallback) hardware H.264 scan to
+     * measure per-second scene complexity and hard scene cuts without writing a single byte to disk.
+     * Any non-cancellation error returns `null` so Pass 2 cleanly proceeds with uniform closed-loop ABR.
+     */
+    private fun runHardwarePass1ComplexityScan(
+        context: Context,
+        sourceUri: Uri,
+        encW: Int,
+        encH: Int,
+        sourceFps: Int,
+        clipStartUs: Long,
+        clipEndUs: Long?,
+        effectiveDurationSec: Double,
+        startUptimeMs: Long,
+        cancelFlag: AtomicBoolean,
+        onProgress: (percent: Int, elapsedSec: Double, effectiveDurationSec: Double) -> Unit
+    ): Pass1ComplexityProfile? {
+        var vPfd: ParcelFileDescriptor? = null
+        var vExt: MediaExtractor? = null
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var inSurf: CodecInputSurface? = null
+        var outSurf: CodecOutputSurface? = null
+
+        return try {
+            val (ext, pfd) = openExtractor(context, sourceUri)
+            vExt = ext
+            vPfd = pfd
+            val vIdx = findTrackIndex(ext, "video/")
+            if (vIdx < 0) return null
+            val inFmt = ext.getTrackFormat(vIdx)
+            val inMime = inFmt.getString(MediaFormat.KEY_MIME) ?: return null
+
+            val (proxyW, proxyH) = DirectTranscodeMath.computePass1AnalysisDimensions(encW, encH)
+            val scanFps = sourceFps.coerceIn(15, 30)
+            val srcCodedW = if (inFmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                runCatching { inFmt.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(proxyW)
+            } else proxyW
+            val srcCodedH = if (inFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                runCatching { inFmt.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(proxyH)
+            } else proxyH
+
+            fun buildProxyEncFormat(withFixedQp: Boolean): MediaFormat =
+                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, proxyW, proxyH).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 1_500_000)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, scanFps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setInteger(MediaFormat.KEY_PRIORITY, 1)
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    if (withFixedQp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        // Constant-QP proxy reveals true spatial/motion complexity per second
+                        setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 30)
+                        setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 30)
+                        setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 32)
+                        setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 32)
+                    }
+                }
+
+            val enc = runCatching {
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+                    try {
+                        configure(buildProxyEncFormat(withFixedQp = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    } catch (_: Throwable) {
+                        reset()
+                        configure(buildProxyEncFormat(withFixedQp = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    }
+                }
+            }.getOrNull() ?: return null
+            encoder = enc
+
+            val encSurface = enc.createInputSurface()
+            val cIn = CodecInputSurface(
+                surface = encSurface,
+                use10BitEgl = false,
+                useEs3Context = false,
+                colorTransfer = null
+            )
+            inSurf = cIn
+            cIn.makeCurrent()
+            enc.start()
+
+            val cOut = CodecOutputSurface(
+                width = proxyW,
+                height = proxyH,
+                sourceCodedWidth = srcCodedW,
+                sourceCodedHeight = srcCodedH,
+                use10BitEgl = false,
+                shaderColorMode = DirectShaderColorMode.PASSTHROUGH_8BIT,
+                isFullColorRange = false,
+                hdrPeakNits = 1000f,
+                ditherStrength = 0f
+            )
+            outSurf = cOut
+
+            if (inFmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                runCatching { inFmt.setInteger(MediaFormat.KEY_ROTATION, 0) }
+            }
+            val dec = MediaCodec.createDecoderByType(inMime)
+            decoder = dec
+            dec.configure(inFmt, cOut.surface, null, 0)
+            dec.start()
+
+            ext.selectTrack(vIdx)
+            if (clipStartUs > 0L) {
+                ext.seekTo(clipStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+
+            val totalBuckets = kotlin.math.ceil(effectiveDurationSec.coerceAtLeast(1.0)).toInt().coerceAtLeast(1)
+            val bucketBytes = DoubleArray(totalBuckets)
+            val bucketFrames = IntArray(totalBuckets)
+            val frameRecords = ArrayList<Pair<Int, Int>>(totalBuckets * scanFps)
+
+            val decInfo = MediaCodec.BufferInfo()
+            val encInfo = MediaCodec.BufferInfo()
+            val dropper = if (sourceFps > 30) TargetFpsFrameDropper(targetFps = 30.0) else null
+            val minStepUs = (1_000_000L / scanFps.coerceAtLeast(15)).coerceAtLeast(8_000L)
+            val effectiveDurUs = (effectiveDurationSec * 1_000_000.0).toLong().coerceAtLeast(500_000L)
+
+            var inputDone = false
+            var decoderDone = false
+            var encoderDone = false
+            var firstKeptRawPtsUs = Long.MIN_VALUE
+            var lastEncodedPtsUs = Long.MIN_VALUE
+            var lastProgressMs = 0L
+            var analyzedFrames = 0
+
+            fun drainProxyEncoder(eos: Boolean) {
+                if (eos) enc.signalEndOfInputStream()
+                val eosDeadline = if (eos) SystemClock.elapsedRealtime() + 3_000L else 0L
+                while (!cancelFlag.get()) {
+                    val status = enc.dequeueOutputBuffer(encInfo, if (eos) TIMEOUT_US else 0L)
+                    when {
+                        status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                            if (!eos) break
+                            if (SystemClock.elapsedRealtime() >= eosDeadline) {
+                                encoderDone = true
+                                break
+                            }
+                        }
+                        status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                        status >= 0 -> {
+                            val isConfig = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (!isConfig && encInfo.size > 0) {
+                                val ptsUs = encInfo.presentationTimeUs.coerceAtLeast(0L)
+                                val secIdx = (ptsUs / 1_000_000L).toInt().coerceIn(0, totalBuckets - 1)
+                                bucketBytes[secIdx] += encInfo.size.toDouble()
+                                bucketFrames[secIdx]++
+                                analyzedFrames++
+                                val isKey = (encInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                if (!isKey) {
+                                    frameRecords.add(secIdx to encInfo.size)
+                                }
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (nowMs - lastProgressMs >= 250L) {
+                                    lastProgressMs = nowMs
+                                    val frac = (ptsUs.toDouble() / effectiveDurUs.toDouble()).coerceIn(0.0, 1.0)
+                                    val pct = (frac * 18.0).roundToInt().coerceIn(0, 18)
+                                    onProgress(pct, (nowMs - startUptimeMs) / 1000.0, effectiveDurationSec)
+                                }
+                            }
+                            enc.releaseOutputBuffer(status, false)
+                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                encoderDone = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            while (!encoderDone && !cancelFlag.get()) {
+                if (!inputDone) {
+                    val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
+                    if (inIdx >= 0) {
+                        val inBuf = dec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sz = ext.readSampleData(inBuf, 0)
+                            val pts = ext.sampleTime
+                            if (sz < 0 || (clipEndUs != null && pts > clipEndUs + 500_000L)) {
+                                dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                dec.queueInputBuffer(inIdx, 0, sz, pts.coerceAtLeast(0L), mapExtractorFlagsToCodecFlags(ext.sampleFlags))
+                                ext.advance()
+                            }
+                        }
+                    }
+                }
+                if (!decoderDone) {
+                    val decStatus = dec.dequeueOutputBuffer(decInfo, TIMEOUT_US)
+                    if (decStatus >= 0) {
+                        val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val rawPtsUs = decInfo.presentationTimeUs
+                        val inWindow = decInfo.size > 0 &&
+                            (clipStartUs <= 0L || rawPtsUs >= clipStartUs) &&
+                            (clipEndUs == null || rawPtsUs <= clipEndUs)
+                        var render = inWindow
+                        var outPts = 0L
+                        if (render) {
+                            if (firstKeptRawPtsUs == Long.MIN_VALUE) {
+                                firstKeptRawPtsUs = if (clipStartUs > 0L) minOf(rawPtsUs, clipStartUs) else rawPtsUs
+                            }
+                            val norm = (rawPtsUs - firstKeptRawPtsUs).coerceAtLeast(0L)
+                            if (dropper != null && !dropper.shouldKeepFrame(norm)) {
+                                render = false
+                            } else {
+                                outPts = DirectTranscodeMath.sanitizeMonotonicPtsUs(norm, lastEncodedPtsUs, minStepUs)
+                            }
+                        }
+                        dec.releaseOutputBuffer(decStatus, render)
+                        if (render) {
+                            cOut.awaitNewImage()
+                            cOut.drawImage(proxyW, proxyH)
+                            cIn.setPresentationTime(outPts * 1_000L)
+                            cIn.swapBuffers()
+                            lastEncodedPtsUs = outPts
+                        }
+                        if (isEos) {
+                            decoderDone = true
+                            drainProxyEncoder(eos = true)
+                        } else {
+                            drainProxyEncoder(eos = false)
+                        }
+                    } else {
+                        drainProxyEncoder(eos = false)
+                    }
+                } else {
+                    drainProxyEncoder(eos = false)
+                }
+            }
+
+            if (cancelFlag.get() || analyzedFrames < 10) return null
+
+            // Normalize per-second bytes by frame count so partial final seconds aren't penalized
+            val avgFramesPerSec = bucketFrames.filter { it > 0 }.average().takeIf { it.isFinite() && it > 0.0 } ?: scanFps.toDouble()
+            val normalizedComplexity = DoubleArray(totalBuckets) { i ->
+                val f = bucketFrames[i]
+                if (f > 0) (bucketBytes[i] / f.toDouble()) * avgFramesPerSec else 0.0
+            }
+            val positiveMean = normalizedComplexity.filter { it > 0.0 }.average().takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+            for (i in normalizedComplexity.indices) {
+                if (normalizedComplexity[i] <= 0.0) normalizedComplexity[i] = positiveMean
+            }
+
+            // Detect hard mid-GOP scene cuts where a single P-frame jumps > 2.6x above local median
+            val sceneCuts = LinkedHashSet<Int>()
+            if (frameRecords.size >= 16) {
+                val sortedSizes = frameRecords.map { it.second }.sorted()
+                val medianP = sortedSizes[sortedSizes.size / 2].coerceAtLeast(512)
+                val spikeThreshold = (medianP * 2.6).toInt()
+                for ((secIdx, sz) in frameRecords) {
+                    if (secIdx >= 2 && sz >= spikeThreshold) {
+                        sceneCuts.add(secIdx)
+                    }
+                }
+            }
+
+            Pass1ComplexityProfile(
+                bucketComplexity = normalizedComplexity,
+                sceneCutSeconds = sceneCuts,
+                analyzedFrames = analyzedFrames
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            runCatching { outSurf?.release() }
+            runCatching { inSurf?.release() }
+            runCatching { vExt?.release() }
+            runCatching { vPfd?.close() }
+        }
+    }
+
     private fun createAndConfigureVideoEncoder(
         videoMime: String,
         preferredCodecName: String?,
@@ -1288,7 +1905,8 @@ internal object DirectMediaCodecTranscoder {
         vbrFallbackBitrateBps: Int = bitrateBps,
         iFrameIntervalSec: Int = 2,
         isTargetSizeMode: Boolean = false,
-        maxComplexity: Int? = null
+        maxComplexity: Int? = null,
+        qualityPlanBitrateBps: Int? = null
     ): Triple<MediaCodec, Boolean, Boolean> {
         fun copyColorMetadata(target: MediaFormat, includeHdrStaticInfo: Boolean) {
             for (intKey in listOf(
@@ -1316,7 +1934,7 @@ internal object DirectMediaCodecTranscoder {
             width = width,
             height = height,
             fps = fps,
-            videoBitrateBps = if (useCbr) bitrateBps else vbrFallbackBitrateBps,
+            videoBitrateBps = qualityPlanBitrateBps ?: (if (useCbr) bitrateBps else vbrFallbackBitrateBps),
             isTargetSizeMode = isTargetSizeMode,
             maxComplexity = maxComplexity
         )
@@ -1353,25 +1971,28 @@ internal object DirectMediaCodecTranscoder {
                 }
                 if (wants10BitHevc) {
                     copyColorMetadata(this, includeHdrStaticInfo = true)
-                } else if (inputIsHdr || sourceIsWideGamutSdr) {
-                    // Studio OpenGL ES 3.0 BT.2390 HDR->SDR / BT.2020->BT.709 outputs exact BT.709 SDR!
+                } else if (inputIsHdr || sourceIsWideGamutSdr || sourceIs10Bit) {
+                    // Studio OpenGL ES 3.0 BT.2390 HDR->SDR / BT.2020->BT.709 / 10-bit->8-bit
+                    // ALWAYS outputs exact BT.709 Limited SDR regardless of target resolution
+                    // (including 720p/480p/360p downscales) so players never apply BT.601 matrices.
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 } else {
                     copyColorMetadata(this, includeHdrStaticInfo = false)
-                    // Ensure 10-bit SDR -> 8-bit SDR and HD SDR outputs always carry explicit
-                    // BT.709 SDR tags so players never fall back to dull BT.601 color decoding.
-                    if (sourceIs10Bit || width >= 1280 || height >= 720) {
-                        if (!containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
-                            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                        }
-                        if (!containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                        }
-                        if (!containsKey(MediaFormat.KEY_COLOR_RANGE)) {
-                            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                        }
+                    val srcStd = if (sourceFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                        runCatching { sourceFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+                    } else null
+                    val isExplicitBt601 = srcStd == MediaFormat.COLOR_STANDARD_BT601_NTSC ||
+                        srcStd == MediaFormat.COLOR_STANDARD_BT601_PAL
+                    if (!isExplicitBt601 && !containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    }
+                    if (!containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
+                    if (!containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                     }
                 }
                 if (bitrateMode != null) {
@@ -2156,17 +2777,22 @@ internal object DirectMediaCodecTranscoder {
             var createdSt: SurfaceTexture? = null
             var createdSurface: Surface? = null
             try {
-                val wantsStudioHdrShader = shaderColorMode == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709 ||
+                val wantsStudioColorShader = shaderColorMode == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709 ||
                     shaderColorMode == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709 ||
-                    shaderColorMode == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
+                    shaderColorMode == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709 ||
+                    shaderColorMode == DirectShaderColorMode.TENBIT_SDR_DITHER
 
                 createdProgram = when {
-                    wantsStudioHdrShader -> {
+                    wantsStudioColorShader -> {
                         val glExts = runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
                         val hasYuvTarget = glExts.contains("GL_EXT_YUV_target")
                         if (hasYuvTarget) {
                             runCatching {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3).also {
+                                    usesYuvSampler = true
+                                }
+                            }.recoverCatching {
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT).also {
                                     usesYuvSampler = true
                                 }
                             }.getOrElse {
@@ -2177,10 +2803,6 @@ internal object DirectMediaCodecTranscoder {
                             usesYuvSampler = false
                             createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
                         }
-                    }
-                    shaderColorMode == DirectShaderColorMode.TENBIT_SDR_DITHER -> {
-                        runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_SDR_DITHER_ES3) }
-                            .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
                     }
                     use10BitEgl -> {
                         runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
@@ -2232,14 +2854,29 @@ internal object DirectMediaCodecTranscoder {
             }
         }
 
-        fun updateRuntimeColorParams(colorTransfer: Int?, colorRange: Int?) {
-            if (activeColorModeInt == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt ||
-                activeColorModeInt == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt
-            ) {
-                if (colorTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
-                    activeColorModeInt = DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt
-                } else if (colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
-                    activeColorModeInt = DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
+        fun updateRuntimeColorParams(
+            colorTransfer: Int?,
+            colorStandard: Int? = null,
+            colorRange: Int? = null
+        ) {
+            // Upgrade dynamically whenever the hardware decoder's SPS/VUI parser reveals true HDR
+            // (PQ / HLG) or wide-gamut BT.2020 on a 10-bit stream whose container omitted color tags.
+            if (activeColorModeInt != DirectShaderColorMode.PASSTHROUGH_8BIT.glModeInt) {
+                when {
+                    colorTransfer == MediaFormat.COLOR_TRANSFER_HLG -> {
+                        activeColorModeInt = DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt
+                    }
+                    colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 -> {
+                        activeColorModeInt = DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
+                    }
+                    colorStandard == MediaFormat.COLOR_STANDARD_BT2020 &&
+                        activeColorModeInt == DirectShaderColorMode.TENBIT_SDR_DITHER.glModeInt -> {
+                        activeColorModeInt = if (colorTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                            DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
+                        } else {
+                            DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
+                        }
+                    }
                 }
             }
             if (colorRange == MediaFormat.COLOR_RANGE_FULL) {
@@ -2274,6 +2911,8 @@ internal object DirectMediaCodecTranscoder {
         fun drawImage(outWidth: Int, outHeight: Int) {
             surfaceTexture.getTransformMatrix(stMatrix)
             GLES20.glViewport(0, 0, outWidth, outHeight)
+            GLES20.glDisable(GLES20.GL_DITHER)
+            GLES20.glDisable(GLES20.GL_BLEND)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
@@ -2285,10 +2924,14 @@ internal object DirectMediaCodecTranscoder {
             }
 
             if (usesYuvSampler && yuvMatrixHandle >= 0) {
-                val matrix = if (activeFullRange) {
-                    HdrSdrColorScience.BT2020_FULL_RANGE_YUV_TO_RGB
-                } else {
-                    HdrSdrColorScience.BT2020_LIMITED_RANGE_YUV_TO_RGB
+                val isBt2020Mode = activeColorModeInt == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt ||
+                    activeColorModeInt == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt ||
+                    activeColorModeInt == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
+                val matrix = when {
+                    isBt2020Mode && activeFullRange -> HdrSdrColorScience.BT2020_FULL_RANGE_YUV_TO_RGB
+                    isBt2020Mode -> HdrSdrColorScience.BT2020_LIMITED_RANGE_YUV_TO_RGB
+                    activeFullRange -> HdrSdrColorScience.BT709_FULL_RANGE_YUV_TO_RGB
+                    else -> HdrSdrColorScience.BT709_LIMITED_RANGE_YUV_TO_RGB
                 }
                 GLES20.glUniformMatrix3fv(yuvMatrixHandle, 1, false, matrix, 0)
                 if (yuvOffsetHandle >= 0) {
@@ -2377,34 +3020,8 @@ internal object DirectMediaCodecTranscoder {
                 }
             """.trimIndent()
 
-            private val FRAGMENT_SHADER_SDR_DITHER_ES3 = """
-                #version 300 es
-                #extension GL_OES_EGL_image_external_essl3 : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform samplerExternalOES sTexture;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                float ign(vec2 p) {
-                    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-                    return fract(magic.z * fract(dot(p, magic.xy)));
-                }
-                void main() {
-                    vec4 c = texture(sTexture, vTextureCoord);
-                    if (uDitherStrength > 0.01) {
-                        float n1 = ign(gl_FragCoord.xy);
-                        float n2 = ign(gl_FragCoord.xy + vec2(5.588238, 11.176476));
-                        float d = ((n1 + n2 - 1.0) / 255.0) * uDitherStrength;
-                        fragColor = vec4(clamp(c.rgb + vec3(d), 0.0, 1.0), 1.0);
-                    } else {
-                        fragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);
-                    }
-                }
-            """.trimIndent()
-
             private val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3 = """
                 #version 300 es
-                #extension GL_OES_EGL_image_external : require
                 #extension GL_EXT_YUV_target : require
                 precision highp float;
                 in vec2 vTextureCoord;
@@ -2418,8 +3035,30 @@ internal object DirectMediaCodecTranscoder {
                 ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
                 void main() {
                     vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
-                    vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
-                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
+                    vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
+                    fragColor = vec4(sdr709, 1.0);
+                }
+            """.trimIndent()
+
+            private val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external_essl3 : enable
+                #extension GL_EXT_YUV_target : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform __samplerExternal2DY2YEXT sTexture;
+                uniform mat3 uYuvToRgbMatrix;
+                uniform vec3 uYuvOffset;
+                uniform int uColorMode;
+                uniform float uPeakNits;
+                uniform float uDitherStrength;
+                out vec4 fragColor;
+                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
+                void main() {
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
+                    vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
                     fragColor = vec4(sdr709, 1.0);
                 }
             """.trimIndent()
@@ -2436,8 +3075,8 @@ internal object DirectMediaCodecTranscoder {
                 out vec4 fragColor;
                 ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
                 void main() {
-                    vec3 elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
-                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
+                    vec3 elecRgb = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
+                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
                     fragColor = vec4(sdr709, 1.0);
                 }
             """.trimIndent()

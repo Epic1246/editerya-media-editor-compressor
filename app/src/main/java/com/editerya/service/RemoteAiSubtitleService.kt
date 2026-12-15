@@ -1733,20 +1733,23 @@ class RemoteAiSubtitleService : Service() {
                         ?: loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
                 }
 
-                // Probe 1: Parakeet Ultra (fast English & European probe)
+                // Probe 1: Parakeet Ultra (fast English & European probe across stratified clips)
                 val pkSession = loadParakeetUltraSession(workDir, asrThreads, "en", resolveLocation, ownedHandles)
+                val parakeetClipTexts = ArrayList<String>(probeClips.size)
                 var parakeetSample = ""
                 if (pkSession != null) {
                     val sb = StringBuilder()
                     for (clip in probeClips) {
                         val decoded = pkSession.decodeClip(clip)
-                        AiSubtitlePlanner.cleanAsrTranscript(decoded.text)?.let {
+                        val cleaned = AiSubtitlePlanner.cleanAsrTranscript(decoded.text).orEmpty()
+                        parakeetClipTexts.add(cleaned)
+                        if (cleaned.isNotEmpty()) {
                             if (sb.isNotEmpty()) sb.append(' ')
-                            sb.append(it)
+                            sb.append(cleaned)
                         }
                     }
                     parakeetSample = sb.toString()
-                    if (AiSubtitlePlanner.looksLikeEnglishText(parakeetSample)) {
+                    if (AiSubtitlePlanner.hasStrongEnglishAutoProbeConsensus(parakeetClipTexts)) {
                         return pkSession
                     }
                     runCatching { pkSession.close() }
@@ -1774,20 +1777,21 @@ class RemoteAiSubtitleService : Service() {
                     runCatching { balbalSession.close() }
                 }
 
-                // Probe 3: Qwen3-ASR 0.6B (Asian & MENA auto-ID probe)
+                // Probe 3: Qwen3-ASR 0.6B (Asian & MENA auto-ID probe across stratified clips)
                 val qwenSession = loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
                 if (qwenSession != null) {
-                    val qwenVotes = ArrayList<String>(probeClips.size)
+                    val qwenClipCodes = ArrayList<String?>(probeClips.size)
                     for (clip in probeClips) {
                         val decoded = qwenSession.decodeClip(clip)
-                        val code = AiSubtitlePlanner.extractQwen3DetectedLangCode(decoded.lang, decoded.text)
-                        if (AiSubtitlePlanner.isQwen3SpecialistLang(code) && code != null) {
-                            qwenVotes.add(code)
-                        }
+                        qwenClipCodes.add(
+                            AiSubtitlePlanner.extractQwen3DetectedLangCode(decoded.lang, decoded.text)
+                        )
                     }
-                    if (qwenVotes.size * 2 >= probeClips.size && qwenVotes.isNotEmpty()) {
-                        val winnerLang = qwenVotes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
-                            ?: qwenVotes.first()
+                    val winnerLang = AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                        clipDetectedCodes = qwenClipCodes,
+                        totalClips = probeClips.size
+                    )
+                    if (winnerLang != null) {
                         val langOpt = AiSubtitlePlanner.resolveQwen3AsrLanguageOption(winnerLang)
                         if (qwenSession is SherpaAsrSession) {
                             qwenSession.detectedLangCode = winnerLang
@@ -1798,8 +1802,9 @@ class RemoteAiSubtitleService : Service() {
                     runCatching { qwenSession.close() }
                 }
 
-                // Non-English European fallback -> Parakeet Ultra
-                loadParakeetUltraSession(workDir, asrThreads, "eu", resolveLocation, ownedHandles)
+                // Non-English European (or mild English fallback) -> Parakeet Ultra
+                val fallbackLang = if (AiSubtitlePlanner.looksLikeEnglishText(parakeetSample)) "en" else "eu"
+                loadParakeetUltraSession(workDir, asrThreads, fallbackLang, resolveLocation, ownedHandles)
                     ?: loadBalbalManasSession(workDir, asrThreads, resolveLocation, ownedHandles)
                     ?: loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
             }
@@ -1811,8 +1816,7 @@ class RemoteAiSubtitleService : Service() {
         wavInfo: WavDataRegion,
         vadSegments: List<AiSubtitlePlanner.VadSpeechSegment>
     ): List<FloatArray> {
-        val candidates = vadSegments.filter { it.durationMs >= 1_200L }.ifEmpty { vadSegments }
-        val chosen = candidates.take(3)
+        val chosen = AiSubtitlePlanner.selectStratifiedAutoProbeSegments(vadSegments, maxClips = 5)
         val clips = ArrayList<FloatArray>(chosen.size)
         for (seg in chosen) {
             val probeStartMs = (seg.startMs - 160L).coerceAtLeast(0L)

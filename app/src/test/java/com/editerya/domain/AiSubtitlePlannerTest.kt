@@ -863,6 +863,65 @@ class AiSubtitlePlannerTest {
         val cutPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(sceneCutAndPipe)
         assertTrue(cutPlan.all { it.contextAnchorIndex == null })
     }
+
+    @Test
+    fun stratifiedAutoProbePreventsEnglishIntroFromHijackingJapaneseVideo() {
+        // 12 VAD segments across a 60s VTuber clip: segment 0 (0..5s) is English intro, 1..11 are Japanese
+        val segments = (0 until 12).map { i ->
+            AiSubtitlePlanner.VadSpeechSegment(startMs = i * 5_000L, endMs = i * 5_000L + 3_500L)
+        }
+        val picked = AiSubtitlePlanner.selectStratifiedAutoProbeSegments(segments, maxClips = 5)
+        assertEquals(5, picked.size)
+        // Must skip segment 0 (brief opening greeting) and spread across the body of the video
+        assertTrue("Stratified probe must avoid anchoring on index 0 intro", picked.first().startMs > 0L)
+        assertTrue("Stratified probe must reach second half of video", picked.last().startMs >= 40_000L)
+
+        // Short video (4 clips: 1 English intro + 3 Japanese clips where Parakeet hallucinates "no to so")
+        val parakeetMixedClips = listOf(
+            "Hey hello everyone welcome back to the stream",
+            "no to so in a",
+            "ne yo to ka no",
+            "a so desu no to"
+        )
+        assertFalse(
+            "1/4 English intro + Japanese hallucinations must NOT short-circuit to Parakeet Ultra",
+            AiSubtitlePlanner.hasStrongEnglishAutoProbeConsensus(parakeetMixedClips)
+        )
+
+        // Genuine English video passes fast consensus with 0 extra model loads
+        val parakeetEnglishClips = listOf(
+            "Hey hello everyone welcome back to the stream",
+            "Today we are going to build something really cool",
+            "Let me show you how this works in practice",
+            "Thank you so much for watching the video"
+        )
+        assertTrue(
+            "Genuine English video must fast-keep Parakeet Ultra",
+            AiSubtitlePlanner.hasStrongEnglishAutoProbeConsensus(parakeetEnglishClips)
+        )
+
+        // Qwen3-ASR wins Japanese cleanly even when clip 0 was English
+        assertEquals(
+            "ja",
+            AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                clipDetectedCodes = listOf("en", "ja", "ja", "ja"),
+                totalClips = 4
+            )
+        )
+        assertEquals(
+            "ja",
+            AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                clipDetectedCodes = listOf("en", "en", "ja", "ja", "ja"),
+                totalClips = 5
+            )
+        )
+        assertNull(
+            AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                clipDetectedCodes = listOf("en", "en", "en", "en", "en"),
+                totalClips = 5
+            )
+        )
+    }
 }
 
 

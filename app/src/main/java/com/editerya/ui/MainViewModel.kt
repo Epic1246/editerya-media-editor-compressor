@@ -363,6 +363,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    internal fun setMediaInfoForTests(media: MediaInfo) {
+        _uiState.update { it.copy(mediaInfo = media) }
+    }
+
     fun selectMode(mode: ProcessingMode) {
         val s = AppLanguageController.currentStrings()
         val media = _uiState.value.mediaInfo
@@ -386,11 +390,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ProcessingMode.CUSTOM_SIZE -> "10"
             else -> "20"
         }
-        val defaultPreset = PresetOption.FAST
         val isTwoPassMode = mode == ProcessingMode.DISCORD_20MB ||
             mode == ProcessingMode.WHATSAPP_100MB ||
             mode == ProcessingMode.GMAIL_25MB ||
             mode == ProcessingMode.CUSTOM_SIZE
+        val defaultPreset = if (isTwoPassMode) PresetOption.SLOW else PresetOption.FAST
         val baseAudioKbps = when (mode) {
             ProcessingMode.DISCORD_20MB,
             ProcessingMode.WHATSAPP_100MB,
