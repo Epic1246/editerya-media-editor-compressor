@@ -78,3 +78,9 @@ Aşağıdaki kurallar görev alanından bağımsız olarak her turda zorunludur:
 14. **Kalıcı Release İmzalama & APK-Only GitHub Release Hattı:**
     - [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml) Release imzalama için **kesinlikle** kalıcı GitHub Repository Secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) gerektirir; Actions önbellekli/geçici keystore geri dönüşü **ASLA** eklenmez (her `com.editerya` Release APK'sının önceki sürüm üzerine sorunsuz güncellenebilmesi için).
     - İş akışı GitHub Actions artifact'i yüklemez ve `.sha256` yan dosyası oluşturmaz; yalnızca doğrulanmış R8 Release APK'sını (**`Editerya.apk`**) Sigstore SLSA build provenance doğrulamasıyla birlikte `make_latest: "true"` olarak GitHub Releases'a yayınlar.
+15. **Gradle Önbelleği & Temiz Derleme Kuralı:**
+    - Android derlemelerinde hız için Gradle önbelleği (cache) aktif kullanılır; ancak final release paketlerinde veya önbellek kaynaklı tutarsızlık şüphesinde `./gradlew clean` ile temiz derleme alınır.
+16. **Revyl Otomatik APK Yükleme Kuralı:**
+    - Editerya Revyl Android App ID `70a914d5-e4fe-4441-85bb-44857ec7287d` olup [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml) içindeki Revyl CLI kurulumu ve APK yükleme adımları kesinlikle silinmemelidir.
+
+

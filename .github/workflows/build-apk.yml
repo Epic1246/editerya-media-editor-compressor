@@ -149,6 +149,7 @@ jobs:
         with:
           gradle-version: ${{ steps.gradle-ver.outputs.version }}
           validate-wrappers: false
+          cache-provider: basic
 
       - name: Robolectric SDK 36 Onbellegi
         id: robolectric-cache
@@ -280,6 +281,27 @@ jobs:
           mkdir -p dist
           APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           cp "$APK_SRC" "dist/${{ env.APK_ADI }}"
+
+      - name: Revyl CLI Kur
+        env:
+          REVYL_API_KEY: ${{ secrets.REVYL_API_KEY }}
+        run: |
+          if [ -z "${REVYL_API_KEY}" ]; then
+            echo "REVYL_API_KEY secret mevcut degil, Revyl CLI kurulumu atlandi."
+            exit 0
+          fi
+          curl -fsSL https://revyl.com/install.sh | sh
+          echo "$HOME/.revyl/bin" >> "$GITHUB_PATH"
+
+      - name: APK Dosyasini Revyl'e Yukle
+        env:
+          REVYL_API_KEY: ${{ secrets.REVYL_API_KEY }}
+        run: |
+          if [ -z "${REVYL_API_KEY}" ]; then
+            echo "REVYL_API_KEY secret mevcut degil, Revyl yuklemesi atlandi."
+            exit 0
+          fi
+          revyl build upload --file "dist/${{ env.APK_ADI }}" --platform android --app 70a914d5-e4fe-4441-85bb-44857ec7287d --yes
 
       - name: Release APK Motor ve SIMD Dogrulamasi
         if: github.event_name != 'pull_request'
