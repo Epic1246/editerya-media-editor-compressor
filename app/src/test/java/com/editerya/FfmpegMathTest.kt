@@ -131,7 +131,9 @@ class FfmpegMathTest {
             passLogPrefix = "/tmp/ff2pass"
         )
         assertEquals(2, steps.size)
-        assertTrue(steps[0].args.contains("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/ff2pass.log"))
+        val pass1X265 = steps[0].args[steps[0].args.indexOf("-x265-params") + 1]
+        assertTrue(pass1X265.startsWith("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/ff2pass.log"))
+        assertTrue(pass1X265.contains("range=limited"))
         assertTrue(steps[0].args.contains("-profile:v") && steps[0].args.contains("main10"))
         assertTrue(steps[1].args.contains("-tag:v"))
         assertTrue(steps[1].args.contains("hvc1"))
@@ -1577,8 +1579,10 @@ class FfmpegMathTest {
             outputPath = "/tmp/out.mp4",
             passLogPrefix = "/tmp/p"
         )
-        assertTrue(vfrSteps[0].args.contains("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/p.log:fps=40.375"))
-        assertTrue(vfrSteps[1].args.contains("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=2:stats=/tmp/p.log:fps=40.375"))
+        val vfrP1X265 = vfrSteps[0].args[vfrSteps[0].args.indexOf("-x265-params") + 1]
+        val vfrP2X265 = vfrSteps[1].args[vfrSteps[1].args.indexOf("-x265-params") + 1]
+        assertTrue(vfrP1X265.startsWith("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/p.log:fps=40.375"))
+        assertTrue(vfrP2X265.startsWith("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=2:stats=/tmp/p.log:fps=40.375"))
 
         // 1000-tbr MKV/WebM VFR (avg=30.0, r_frame_rate=1000/1) -> clean integer :fps=30
         val vfrMkv = cfrMedia.copy(fps = 30.0, rFrameRate = 1000.0)
@@ -1590,8 +1594,10 @@ class FfmpegMathTest {
             outputPath = "/tmp/out.mp4",
             passLogPrefix = "/tmp/p"
         )
-        assertTrue(mkvSteps[0].args.contains("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/p.log:fps=30"))
-        assertTrue(mkvSteps[1].args.contains("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=2:stats=/tmp/p.log:fps=30"))
+        val mkvP1X265 = mkvSteps[0].args[mkvSteps[0].args.indexOf("-x265-params") + 1]
+        val mkvP2X265 = mkvSteps[1].args[mkvSteps[1].args.indexOf("-x265-params") + 1]
+        assertTrue(mkvP1X265.startsWith("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=1:stats=/tmp/p.log:fps=30"))
+        assertTrue(mkvP2X265.startsWith("log-level=warning:pools=+:open-gop=0:repeat-headers=1:pass=2:stats=/tmp/p.log:fps=30"))
 
         // Forced 30 FPS (-r 30) already normalizes CFR framerate -> omit :fps=
         val forced30Steps = FfmpegMath.buildFfmpegSteps(
