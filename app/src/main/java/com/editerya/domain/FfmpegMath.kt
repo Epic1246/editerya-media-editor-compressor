@@ -2528,10 +2528,10 @@ object FfmpegMath {
         // and prevents Android MediaCodec / MX Player HW decoders from rejecting re-encoded HEVC.
         fun composeX265Params(vararg extraParams: String): String {
             val parts = mutableListOf(x265BaseParams, "open-gop=0", "repeat-headers=1")
-            parts.addAll(colorPlan.x265ColorParams)
             for (extra in extraParams) {
                 if (extra.isNotBlank()) parts.add(extra)
             }
+            parts.addAll(colorPlan.x265ColorParams)
             return parts.joinToString(":")
         }
 
