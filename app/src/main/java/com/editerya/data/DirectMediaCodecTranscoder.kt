@@ -244,7 +244,8 @@ data class DirectTranscodeRequest(
     val iFrameIntervalSec: Int = 2,
     val widthAlignment: Int = 2,
     val heightAlignment: Int = 2,
-    val isTargetSizeMode: Boolean = false
+    val isTargetSizeMode: Boolean = false,
+    val maxComplexity: Int? = null
 )
 
 /**
@@ -868,7 +869,7 @@ internal object DirectMediaCodecTranscoder {
             }
 
             // 3. Configure hardware video encoder (10-bit HEVC Main10/HDR10 or explicit BT.709 8-bit SDR)
-            val (encoder, used10BitSurface) = createAndConfigureVideoEncoder(
+            val (encoder, used10BitSurface, usedBFrames) = createAndConfigureVideoEncoder(
                 videoMime = request.videoMime,
                 preferredCodecName = if (wants10BitHevc) (request.hdrEncoderName ?: request.preferredEncoderName) else request.preferredEncoderName,
                 width = encW,
@@ -885,7 +886,9 @@ internal object DirectMediaCodecTranscoder {
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
                 vbrFallbackBitrateBps = request.vbrFallbackBitrateBps,
-                iFrameIntervalSec = request.iFrameIntervalSec
+                iFrameIntervalSec = request.iFrameIntervalSec,
+                isTargetSizeMode = request.isTargetSizeMode,
+                maxComplexity = request.maxComplexity
             )
             videoEncoder = encoder
 
@@ -1054,20 +1057,31 @@ internal object DirectMediaCodecTranscoder {
                                 if (encBufferInfo.size > 0 && muxerStarted) {
                                     encodedData.position(encBufferInfo.offset)
                                     encodedData.limit(encBufferInfo.offset + encBufferInfo.size)
-                                    val safePts = DirectTranscodeMath.sanitizeMonotonicPtsUs(
-                                        candidatePtsUs = encBufferInfo.presentationTimeUs,
-                                        lastPtsUs = lastMuxedVideoPtsUs,
-                                        minStepUs = 1_000L
-                                    )
+                                    // When B-frames are active on API 29+, MediaCodec emits samples in decode
+                                    // order with non-monotonic display PTS; Android 10+ MediaMuxer writes ctts
+                                    // natively from those exact timestamps (clamping monotonically would break B-frames).
+                                    val safePts = if (usedBFrames) {
+                                        encBufferInfo.presentationTimeUs.coerceAtLeast(0L)
+                                    } else {
+                                        DirectTranscodeMath.sanitizeMonotonicPtsUs(
+                                            candidatePtsUs = encBufferInfo.presentationTimeUs,
+                                            lastPtsUs = lastMuxedVideoPtsUs,
+                                            minStepUs = 1_000L
+                                        )
+                                    }
                                     encBufferInfo.presentationTimeUs = safePts
                                     outMuxer.writeSampleData(muxVideoTrack, encodedData, encBufferInfo)
-                                    lastMuxedVideoPtsUs = safePts
-                                    pumpAudioUpTo(safePts)
+                                    lastMuxedVideoPtsUs = if (usedBFrames) {
+                                        maxOf(lastMuxedVideoPtsUs, safePts)
+                                    } else {
+                                        safePts
+                                    }
+                                    pumpAudioUpTo(lastMuxedVideoPtsUs)
 
                                     val nowMs = SystemClock.elapsedRealtime()
                                     if (nowMs - lastProgressPostMs >= 220L) {
                                         lastProgressPostMs = nowMs
-                                        val pct = ((safePts.toDouble() / effectiveDurUs.toDouble()) * 100.0)
+                                        val pct = ((lastMuxedVideoPtsUs.toDouble() / effectiveDurUs.toDouble()) * 100.0)
                                             .roundToInt()
                                             .coerceIn(0, 99)
                                         onProgress(pct, (nowMs - startUptimeMs) / 1000.0, request.effectiveDurationSec)
@@ -1272,8 +1286,10 @@ internal object DirectMediaCodecTranscoder {
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps,
-        iFrameIntervalSec: Int = 2
-    ): Pair<MediaCodec, Boolean> {
+        iFrameIntervalSec: Int = 2,
+        isTargetSizeMode: Boolean = false,
+        maxComplexity: Int? = null
+    ): Triple<MediaCodec, Boolean, Boolean> {
         fun copyColorMetadata(target: MediaFormat, includeHdrStaticInfo: Boolean) {
             for (intKey in listOf(
                 MediaFormat.KEY_COLOR_STANDARD,
@@ -1295,11 +1311,24 @@ internal object DirectMediaCodecTranscoder {
             }
         }
 
+        val h264QualityPlan = Media3TurboEngine.computeH264QualityPlan(
+            videoMime = videoMime,
+            width = width,
+            height = height,
+            fps = fps,
+            videoBitrateBps = if (useCbr) bitrateBps else vbrFallbackBitrateBps,
+            isTargetSizeMode = isTargetSizeMode,
+            maxComplexity = maxComplexity
+        )
+
         fun buildFormat(
             bitrateMode: Int?,
             profile: Int?,
             level: Int?,
-            use10BitSurface: Boolean
+            use10BitSurface: Boolean,
+            bFrames: Int = 0,
+            includeQualityExtras: Boolean = false,
+            supportedVendorParams: Set<String> = emptySet()
         ): MediaFormat =
             MediaFormat.createVideoFormat(videoMime, width, height).apply {
                 val isCbrMode = bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
@@ -1348,6 +1377,15 @@ internal object DirectMediaCodecTranscoder {
                 if (bitrateMode != null) {
                     setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
                 }
+                if (!wants10BitHevc && h264QualityPlan != null) {
+                    Media3TurboEngine.applyH264QualityToMediaFormat(
+                        format = this,
+                        plan = h264QualityPlan,
+                        requestedBFrames = if (profile != null) bFrames else 0,
+                        includeComplexityAndQp = includeQualityExtras,
+                        supportedVendorParams = supportedVendorParams
+                    )
+                }
             }
 
         fun openCodec(): MediaCodec = if (!preferredCodecName.isNullOrBlank()) {
@@ -1388,7 +1426,7 @@ internal object DirectMediaCodecTranscoder {
                 val codec = openCodec()
                 try {
                     codec.configure(buildFormat(bm, prof, null, surf10), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    return codec to surf10
+                    return Triple(codec, surf10, false)
                 } catch (t: Throwable) {
                     lastErr = t
                     runCatching { codec.release() }
@@ -1408,32 +1446,72 @@ internal object DirectMediaCodecTranscoder {
             highestHevcMainLevel = highestHevcMainLevel
         )
 
-        val sdrAttempts = buildList<Triple<Int?, Int?, Int?>> {
+        data class SdrAttempt(
+            val bitrateMode: Int?,
+            val profile: Int?,
+            val level: Int?,
+            val bFrames: Int,
+            val includeQualityExtras: Boolean,
+            val includeVendorExtras: Boolean = false
+        )
+
+        val sdrAttempts = buildList {
             if (useCbr) {
                 if (preferredProfileLevel != null) {
-                    add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, preferredProfileLevel.first, preferredProfileLevel.second))
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
                 }
-                add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, null))
+                add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, null, 0, false))
             }
             if (preferredProfileLevel != null) {
-                add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second))
-                add(Triple(null, preferredProfileLevel.first, preferredProfileLevel.second))
+                if (h264QualityPlan != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.preferredMaxBFrames, true, true))
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.preferredMaxBFrames, true, false))
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.fallbackMaxBFrames, true, false))
+                }
+                if (h264QualityPlan != null) {
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, true))
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, false))
+                }
+                add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
+                add(SdrAttempt(null, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
             }
-            add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, null, null))
-            add(Triple(null, null, null))
+            add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, null, null, 0, false))
+            add(SdrAttempt(null, null, null, 0, false))
         }
 
         var lastSdrErr: Throwable? = null
-        for ((bm, prof, lvl) in sdrAttempts) {
+        for (attempt in sdrAttempts) {
             val codec = openCodec()
             try {
+                val vendorParams: Set<String> = if (
+                    attempt.includeVendorExtras &&
+                    attempt.includeQualityExtras &&
+                    h264QualityPlan != null &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    runCatching { codec.name.startsWith("c2.qti.", ignoreCase = true) }.getOrDefault(false)
+                ) {
+                    runCatching { codec.supportedVendorParameters.toSet() }.getOrDefault(emptySet())
+                } else {
+                    emptySet()
+                }
                 codec.configure(
-                    buildFormat(bitrateMode = bm, profile = prof, level = lvl, use10BitSurface = false),
+                    buildFormat(
+                        bitrateMode = attempt.bitrateMode,
+                        profile = attempt.profile,
+                        level = attempt.level,
+                        use10BitSurface = false,
+                        bFrames = attempt.bFrames,
+                        includeQualityExtras = attempt.includeQualityExtras,
+                        supportedVendorParams = vendorParams
+                    ),
                     null,
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE
                 )
-                return codec to false
+                val usedBFrames = attempt.bFrames > 0 &&
+                    attempt.profile != null &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                return Triple(codec, false, usedBFrames)
             } catch (t: Throwable) {
                 lastSdrErr = t
                 runCatching { codec.release() }

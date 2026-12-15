@@ -114,7 +114,8 @@ internal data class HardwareVideoEncoderCaps(
     val highestHevc10Level: Int = -1,
     val isMediaTekEncoder: Boolean = false,
     val highestAvcHighLevel: Int = -1,
-    val highestHevcMainLevel: Int = -1
+    val highestHevcMainLevel: Int = -1,
+    val maxComplexity: Int? = null
 ) {
     fun maxFpsForSize(width: Int, height: Int): Double? {
         val vc = videoCapabilities ?: return null
@@ -135,6 +136,21 @@ internal data class HardwareVideoEncoderCaps(
         }.getOrDefault(true)
     }
 }
+
+internal data class HardwareH264QualityPlan(
+    val preferredMaxBFrames: Int,
+    val fallbackMaxBFrames: Int,
+    val complexity: Int?,
+    val qpIMin: Int?,
+    val qpIMax: Int?,
+    val qpPMin: Int?,
+    val qpPMax: Int?,
+    val qpBMin: Int?,
+    val qpBMax: Int?,
+    val initialQpI: Int?,
+    val initialQpP: Int?,
+    val initialQpB: Int?
+)
 
 internal data class HardwareAudioEncoderCaps(
     val minBitrateBps: Int,
@@ -339,14 +355,164 @@ object Media3TurboEngine {
 
     /**
      * Resolves the hardware encoder keyframe interval (`KEY_I_FRAME_INTERVAL`):
-     * - H.264 Target-Size uses a 4-second GOP so periodic forced IDRs do not consume 25–30% of
-     *   tight 4K/1080p budgets (reclaiming ~350–400 kbps for sharper IDRs and cleaner P-frames).
+     * - H.264 Target-Size uses a 5-second GOP so periodic forced IDRs do not consume 25–30% of
+     *   tight 4K/1080p budgets (reclaiming bitrate for sharper IDRs and cleaner P/B frames).
      * - H.265 and all CRF/Trim modes retain a 2-second GOP.
      */
     internal fun resolveTargetGopSeconds(
         codec: VideoCodecOption,
         isTargetSizeMode: Boolean
-    ): Int = if (codec == VideoCodecOption.H264 && isTargetSizeMode) 4 else 2
+    ): Int = if (codec == VideoCodecOption.H264 && isTargetSizeMode) 5 else 2
+
+    /**
+     * Computes hardware H.264 quality tuning parameters (B-frames, offline complexity, and
+     * BPP-aware QP bounds / initial QP) to prevent the classic mobile H.264 "first 4–5 seconds
+     * clean, then permanent QP=51 macroblock collapse" failure mode:
+     * 1. Enables `KEY_MAX_B_FRAMES = 2` (fallback `1`, then `0` on API 29+ with `AVCProfileHigh`)
+     *    so hardware encoders switch from 0-B-frame `I-P-P-P` (`maxRef=1`) to `I-B-B-P`
+     *    bidirectional prediction (~25–40% bitrate efficiency gain).
+     * 2. Requests maximum hardware complexity (`KEY_COMPLEXITY = complexityRange.upper`).
+     * 3. On Target-Size H.264 encodes (API 31+), sets BPP-calibrated `qpIMin`/`qpPMin` (preventing
+     *    a `t=0..2s` bit-reservoir blowout from starting at low `initQp=20` and starving the rest
+     *    of the clip), `qpIMax` (preventing periodic IDRs from collapsing into 21 KB `QP=50-51`
+     *    mosaics that poison the entire next GOP), and safe `qpPMax`/`qpBMax` ceilings that keep
+     *    macroblocks coherent without causing target-MB overshoot.
+     * Returns `null` for non-H.264 codecs (leaving H.265 completely untouched).
+     */
+    internal fun computeH264QualityPlan(
+        videoMime: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        videoBitrateBps: Int,
+        isTargetSizeMode: Boolean,
+        maxComplexity: Int?
+    ): HardwareH264QualityPlan? {
+        if (!videoMime.equals(MimeTypes.VIDEO_H264, ignoreCase = true)) return null
+        if (!isTargetSizeMode) {
+            return HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = null,
+                qpIMax = null,
+                qpPMin = null,
+                qpPMax = null,
+                qpBMin = null,
+                qpBMax = null,
+                initialQpI = null,
+                initialQpP = null,
+                initialQpB = null
+            )
+        }
+        val pixelsPerSec = width.toDouble().coerceAtLeast(16.0) *
+            height.toDouble().coerceAtLeast(16.0) *
+            fps.toDouble().coerceIn(15.0, 120.0)
+        val bpp = videoBitrateBps.toDouble().coerceAtLeast(64_000.0) / pixelsPerSec
+        return when {
+            bpp < 0.018 -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 28,
+                qpIMax = 41,
+                qpPMin = 30,
+                qpPMax = 47,
+                qpBMin = 32,
+                qpBMax = 49,
+                initialQpI = 34,
+                initialQpP = 36,
+                initialQpB = 38
+            )
+            bpp < 0.035 -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 24,
+                qpIMax = 39,
+                qpPMin = 26,
+                qpPMax = 44,
+                qpBMin = 28,
+                qpBMax = 46,
+                initialQpI = 31,
+                initialQpP = 33,
+                initialQpB = 35
+            )
+            else -> HardwareH264QualityPlan(
+                preferredMaxBFrames = 2,
+                fallbackMaxBFrames = 1,
+                complexity = maxComplexity,
+                qpIMin = 20,
+                qpIMax = 36,
+                qpPMin = 22,
+                qpPMax = 42,
+                qpBMin = 24,
+                qpBMax = 44,
+                initialQpI = 27,
+                initialQpP = 29,
+                initialQpB = 31
+            )
+        }
+    }
+
+    /**
+     * Applies [HardwareH264QualityPlan] safely to a hardware H.264 [MediaFormat], gating API 29+
+     * (`KEY_MAX_B_FRAMES`), API 31+ (`KEY_VIDEO_QP_*`), and Qualcomm vendor extensions strictly by
+     * OS level and runtime `supportedVendorParameters`.
+     */
+    internal fun applyH264QualityToMediaFormat(
+        format: MediaFormat,
+        plan: HardwareH264QualityPlan?,
+        requestedBFrames: Int,
+        includeComplexityAndQp: Boolean,
+        supportedVendorParams: Set<String> = emptySet()
+    ) {
+        if (plan == null) return
+        if (requestedBFrames > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, requestedBFrames)
+        }
+        if (!includeComplexityAndQp) return
+        plan.complexity?.let { comp ->
+            format.setInteger(MediaFormat.KEY_COMPLEXITY, comp)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            plan.qpIMin?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, it) }
+            plan.qpIMax?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, it) }
+            plan.qpPMin?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, it) }
+            plan.qpPMax?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, it) }
+            if (requestedBFrames > 0) {
+                plan.qpBMin?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_B_MIN, it) }
+                plan.qpBMax?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_B_MAX, it) }
+            }
+
+            val supportsQtiQpRange = supportedVendorParams.any {
+                it.startsWith("vendor.qti-ext-enc-qp-range", ignoreCase = true)
+            }
+            if (supportsQtiQpRange) {
+                plan.qpIMin?.let { format.setInteger("vendor.qti-ext-enc-qp-range.qp-i-min", it) }
+                plan.qpIMax?.let { format.setInteger("vendor.qti-ext-enc-qp-range.qp-i-max", it) }
+                plan.qpPMin?.let { format.setInteger("vendor.qti-ext-enc-qp-range.qp-p-min", it) }
+                plan.qpPMax?.let { format.setInteger("vendor.qti-ext-enc-qp-range.qp-p-max", it) }
+                if (requestedBFrames > 0) {
+                    plan.qpBMin?.let { format.setInteger("vendor.qti-ext-enc-qp-range.qp-b-min", it) }
+                    plan.qpBMax?.let { format.setInteger("vendor.qti-ext-enc-qp-range.qp-b-max", it) }
+                }
+            }
+            val supportsQtiInitQp = supportedVendorParams.any {
+                it.startsWith("vendor.qti-ext-enc-initial-qp", ignoreCase = true)
+            }
+            if (supportsQtiInitQp && plan.initialQpI != null && plan.initialQpP != null) {
+                format.setInteger("vendor.qti-ext-enc-initial-qp.qp-i-enable", 1)
+                format.setInteger("vendor.qti-ext-enc-initial-qp.qp-p-enable", 1)
+                format.setInteger("vendor.qti-ext-enc-initial-qp.qp-i", plan.initialQpI)
+                format.setInteger("vendor.qti-ext-enc-initial-qp.qp-p", plan.initialQpP)
+                if (requestedBFrames > 0 && plan.initialQpB != null) {
+                    format.setInteger("vendor.qti-ext-enc-initial-qp.qp-b-enable", 1)
+                    format.setInteger("vendor.qti-ext-enc-initial-qp.qp-b", plan.initialQpB)
+                }
+            }
+        }
+    }
 
     internal fun computeVbrFallbackBitrateBps(plan: TurboBitratePlan): Int {
         if (!plan.isTargetSizeMode || !plan.useCbr) return plan.videoBitrateBps
@@ -588,13 +754,19 @@ object Media3TurboEngine {
             }
 
             // Hardware rate-control selection:
-            // - H.264 uses single-pass hardware VBR (when supported) so Qualcomm c2.qti.avc.encoder
-            //   never enters its 4–5 s CBR leaky-bucket QP=51 lockup & starved-IDR death spiral,
-            //   while retaining Android 12+ VBR quality floors and strict anti-overshoot headroom.
-            // - Non-MediaTek H.265 keeps CBR-first (`0.900` base margin) with in-place VBR fallback;
-            //   MediaTek always uses VBR (`0.855` base margin).
+            // - H.264 uses single-pass hardware VBR (when supported) with B-frames, max complexity,
+            //   5s GOP, and BPP-aware QP bounds so hardware rate control never collapses after 4–5s.
+            //   Non-MediaTek H.264 VBR retains a tight `0.885` base margin (`0.55x` stress drop)
+            //   so we don't starve 4K/1080p H.264 by throwing away >20% of the user's MB budget,
+            //   while MediaTek VBR keeps `0.855` + full stress drop.
+            // - Non-MediaTek H.265 keeps CBR-first (`0.900` base margin) with in-place VBR fallback.
             val useCbr = resolveShouldUseCbr(config.codec, hwCaps)
-            val baseMargin = if (useCbr) 0.900 else 0.855
+            val isNonMtkH264Vbr = !useCbr && !hwCaps.isMediaTekEncoder && config.codec == VideoCodecOption.H264
+            val baseMargin = when {
+                useCbr -> 0.900
+                isNonMtkH264Vbr -> 0.885
+                else -> 0.855
+            }
             val smallTargetNotch = when {
                 targetMb <= 1.0 + 1e-6 -> 0.055
                 targetMb <= 2.0 + 1e-6 -> 0.040
@@ -603,10 +775,10 @@ object Media3TurboEngine {
                 targetMb <= 25.0 + 1e-6 -> 0.015
                 else -> 0.0
             }
-            val effectiveStressDrop = if (useCbr) {
-                (stress.turboExtraMarginDrop * 0.5).coerceAtMost(0.06)
-            } else {
-                stress.turboExtraMarginDrop
+            val effectiveStressDrop = when {
+                useCbr -> (stress.turboExtraMarginDrop * 0.5).coerceAtMost(0.06)
+                isNonMtkH264Vbr -> (stress.turboExtraMarginDrop * 0.55).coerceAtMost(0.065)
+                else -> stress.turboExtraMarginDrop
             }
             val hwRateControlMargin = (baseMargin - smallTargetNotch - effectiveStressDrop)
                 .coerceAtLeast(if (useCbr) 0.78 else 0.68)
@@ -1452,7 +1624,8 @@ object Media3TurboEngine {
                 iFrameIntervalSec = resolveTargetGopSeconds(config.codec, plan.isTargetSizeMode),
                 widthAlignment = hwCaps.videoCapabilities?.widthAlignment ?: 2,
                 heightAlignment = hwCaps.videoCapabilities?.heightAlignment ?: 2,
-                isTargetSizeMode = plan.isTargetSizeMode
+                isTargetSizeMode = plan.isTargetSizeMode,
+                maxComplexity = hwCaps.maxComplexity
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -1803,14 +1976,23 @@ object Media3TurboEngine {
                                     highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                                     highestHevcMainLevel = hwCaps.highestHevcMainLevel,
                                     wants10BitHevc = false,
-                                    iFrameIntervalSec = targetGopSec
+                                    iFrameIntervalSec = targetGopSec,
+                                    maxComplexity = hwCaps.maxComplexity,
+                                    isTargetSizeMode = plan.isTargetSizeMode
                                 )
                             } else null
 
+                            // For 8-bit SDR H.264 Target-Size, prefer CleanHardwareEncoderFactory first
+                            // so MediaFormat receives B-frames (KEY_MAX_B_FRAMES), KEY_COMPLEXITY, and
+                            // API 31+ BPP-aware QP bounds (which Media3 DefaultEncoderFactory omits),
+                            // falling back transparently to DefaultEncoderFactory if rejected.
+                            val preferCleanH264Primary = cleanFallback != null &&
+                                config.codec == VideoCodecOption.H264 &&
+                                plan.isTargetSizeMode
                             TurboEncoderFactory(
-                                primaryDelegate = primary8BitFactory,
-                                vbrFallbackDelegate = vbr8BitFallback,
-                                cleanFallbackDelegate = cleanFallback,
+                                primaryDelegate = if (preferCleanH264Primary) cleanFallback!! else primary8BitFactory,
+                                vbrFallbackDelegate = if (preferCleanH264Primary) primary8BitFactory else vbr8BitFallback,
+                                cleanFallbackDelegate = if (preferCleanH264Primary) null else cleanFallback,
                                 targetFrameRate = targetFrameRate,
                                 targetVideoBitrateBps = plan.videoBitrateBps,
                                 vbrFallbackBitrateBps = vbrFallbackBps,
@@ -1875,7 +2057,9 @@ object Media3TurboEngine {
                                 highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
                                 wants10BitHevc = false,
-                                iFrameIntervalSec = targetGopSec
+                                iFrameIntervalSec = targetGopSec,
+                                maxComplexity = hwCaps.maxComplexity,
+                                isTargetSizeMode = plan.isTargetSizeMode
                             )
                             TurboEncoderFactory(
                                 primaryDelegate = audioAndFallbackDelegate,
@@ -2347,6 +2531,11 @@ object Media3TurboEngine {
                     .filter { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain }
                     .maxOfOrNull { it.level } ?: -1
             } else -1
+            val maxComplexity = runCatching {
+                encoderCaps?.complexityRange?.let { range ->
+                    if (range.upper > range.lower) range.upper else null
+                }
+            }.getOrNull()
             val isMediaTek = isMediaTekHardware(
                 hardware = Build.HARDWARE.orEmpty(),
                 board = Build.BOARD.orEmpty(),
@@ -2370,7 +2559,8 @@ object Media3TurboEngine {
                 highestHevc10Level = highestHevc10Level,
                 isMediaTekEncoder = isMediaTek,
                 highestAvcHighLevel = highestAvcHighLevel,
-                highestHevcMainLevel = highestHevcMainLevel
+                highestHevcMainLevel = highestHevcMainLevel,
+                maxComplexity = maxComplexity
             )
         }.getOrElse {
             HardwareVideoEncoderCaps(null, 100_000, 32_000_000, false, false, false, false, null)
@@ -2577,7 +2767,9 @@ object Media3TurboEngine {
         private val highestAvcHighLevel: Int = -1,
         private val highestHevcMainLevel: Int = -1,
         private val wants10BitHevc: Boolean = false,
-        private val iFrameIntervalSec: Int = 2
+        private val iFrameIntervalSec: Int = 2,
+        private val maxComplexity: Int? = null,
+        private val isTargetSizeMode: Boolean = false
     ) : Codec.EncoderFactory {
 
         override fun createForAudioEncoding(format: Format, logSessionId: LogSessionId?): Codec {
@@ -2645,8 +2837,22 @@ object Media3TurboEngine {
                 highestAvcHighLevel = highestAvcHighLevel,
                 highestHevcMainLevel = highestHevcMainLevel
             )
+            val h264QualityPlan = computeH264QualityPlan(
+                videoMime = mime,
+                width = width,
+                height = height,
+                fps = safeFps,
+                videoBitrateBps = if (useCbrIfSupported) targetVideoBitrateBps else vbrFallbackBitrateBps,
+                isTargetSizeMode = isTargetSizeMode,
+                maxComplexity = maxComplexity
+            )
 
-            fun buildMediaFormat(bitrateMode: Int?, profileLevel: Pair<Int, Int>?): MediaFormat {
+            fun buildMediaFormat(
+                bitrateMode: Int?,
+                profileLevel: Pair<Int, Int>?,
+                bFrames: Int,
+                includeQualityExtras: Boolean
+            ): MediaFormat {
                 val bps = if (bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) {
                     targetVideoBitrateBps
                 } else {
@@ -2683,21 +2889,45 @@ object Media3TurboEngine {
                     if (bitrateMode != null) {
                         setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
                     }
+                    if (h264QualityPlan != null) {
+                        applyH264QualityToMediaFormat(
+                            format = this,
+                            plan = h264QualityPlan,
+                            requestedBFrames = if (profileLevel != null) bFrames else 0,
+                            includeComplexityAndQp = includeQualityExtras
+                        )
+                    }
                 }
             }
 
-            val attempts = buildList<Pair<Int?, Pair<Int, Int>?>> {
+            data class CleanAttempt(
+                val bitrateMode: Int?,
+                val profileLevel: Pair<Int, Int>?,
+                val bFrames: Int,
+                val includeQualityExtras: Boolean
+            )
+
+            val attempts = buildList {
                 if (useCbrIfSupported) {
-                    if (preferredProfileLevel != null) add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR to preferredProfileLevel)
-                    add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR to null)
+                    if (preferredProfileLevel != null) add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, preferredProfileLevel, 0, false))
+                    add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, 0, false))
                 }
-                if (preferredProfileLevel != null) add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR to preferredProfileLevel)
-                add(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR to null)
-                if (preferredProfileLevel != null) add(null to preferredProfileLevel)
-                add(null to null)
+                if (preferredProfileLevel != null) {
+                    if (h264QualityPlan != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel, h264QualityPlan.preferredMaxBFrames, true))
+                        add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel, h264QualityPlan.fallbackMaxBFrames, true))
+                    }
+                    if (h264QualityPlan != null) {
+                        add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel, 0, true))
+                    }
+                    add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel, 0, false))
+                }
+                add(CleanAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, null, 0, false))
+                if (preferredProfileLevel != null) add(CleanAttempt(null, preferredProfileLevel, 0, false))
+                add(CleanAttempt(null, null, 0, false))
             }
-            for ((bitrateMode, profileLevel) in attempts) {
-                val isCbr = bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            for (attempt in attempts) {
+                val isCbr = attempt.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                 val attemptFormat = if (isCbr) {
                     configFormat
                 } else {
@@ -2707,7 +2937,12 @@ object Media3TurboEngine {
                     DefaultCodec(
                         context,
                         attemptFormat,
-                        buildMediaFormat(bitrateMode, profileLevel),
+                        buildMediaFormat(
+                            bitrateMode = attempt.bitrateMode,
+                            profileLevel = attempt.profileLevel,
+                            bFrames = attempt.bFrames,
+                            includeQualityExtras = attempt.includeQualityExtras
+                        ),
                         codecName,
                         /* isDecoder= */ false,
                         /* outputSurface= */ null

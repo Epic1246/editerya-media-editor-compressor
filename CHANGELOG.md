@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.4.26
+- **Fixed MediaCodec Hardware H.264 Post-5s Macroblock / `QP=51` Collapse (`Media3TurboEngine`, `DirectMediaCodecTranscoder`):**
+  - Enabled **H.264 B-frames** (`KEY_MAX_B_FRAMES = 2` → fallback `1` → `0` on API 29+ with `AVCProfileHigh`) in both `DirectMediaCodecTranscoder` (with B-frame-safe non-monotonic `MediaMuxer` PTS pass-through so `ctts` timestamps stay exact) and `CleanHardwareEncoderFactory` (promoted to primary for 8-bit SDR H.264 Target-Size with `DefaultEncoderFactory` fallback), upgrading hardware H.264 from 0-B-frame `I-P-P-P` (`maxRef=1`) to bidirectional `I-B-B-P` prediction.
+  - Added maximum offline hardware **`KEY_COMPLEXITY`** (`complexityRange.upper`), **5-second H.264 Target-Size GOP**, and **API 31+ BPP-aware QP bounds** (`KEY_VIDEO_QP_I/P/B_MIN/MAX`, plus runtime-checked Qualcomm `vendor.qti-ext-enc-qp-range.*` and `vendor.qti-ext-enc-initial-qp.*`) to stop initial `t=0..2s` bit-reservoir blowouts (`initQp=20`), prevent periodic IDR keyframes from collapsing into `21 KB / QP=50–51` mosaics, and keep P-frames below the destructive `QP=51` cliff.
+  - Tuned non-MediaTek H.264 VBR margin (`0.885` base, `0.55×` stress drop) to reclaim ~150–200 kbps of needlessly discarded budget while preserving strict `< 10 MB` / `< 20 MB` single-pass target-size compliance and leaving H.265 completely unchanged.
+
 ## v2.4.25
 - **Complete 10-Bit HDR10/HLG Passthrough & 3-Tier 8-Bit FFmpeg Color Pipeline (`FfmpegMath`, `HdrSdrColorScience`, `HdrKeyframePeakAnalyzer`, `HybridGpuPipeFeeder`, `RemoteFfmpegWorkerService`, `EncodingForegroundService`):**
   - **10-Bit HEVC Output Preservation (`yuv420p10le`):** Restored full source VUI colorimetry (`-color_primaries`, `-color_trc`, `-colorspace`, `-color_range`) plus `libx265` HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) and HLG (`atc-sei=18`) alongside closed-GOP `open-gop=0:repeat-headers=1` with zero tone-mapping overhead.

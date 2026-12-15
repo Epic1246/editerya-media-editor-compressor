@@ -111,8 +111,8 @@ class Media3TurboEngineTest {
         )
         assertTrue("Non-MediaTek H.265 target-size MediaCodec should keep single-pass CBR when supported", hevcPlan.useCbr)
 
-        // H.264 Target-Size uses 4s GOP while H.265 and CRF/Trim retain 2s GOP
-        assertEquals(4, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = true))
+        // H.264 Target-Size uses 5s GOP while H.265 and CRF/Trim retain 2s GOP
+        assertEquals(5, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = true))
         assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = false))
         assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H265, isTargetSizeMode = true))
         assertEquals(2, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H265, isTargetSizeMode = false))
@@ -736,12 +736,78 @@ class Media3TurboEngineTest {
             aacCaps = defaultAudioCaps()
         )
         assertFalse("4K 10MB H.264 must use VBR (not CBR) to prevent Qualcomm QP=51 collapse after 4-5s", h264Plan.useCbr)
-        assertEquals(4, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = true))
+        assertEquals(5, Media3TurboEngine.resolveTargetGopSeconds(VideoCodecOption.H264, isTargetSizeMode = true))
         val h264ProjectedWith18PctVbrDrift =
             ((h264Plan.videoBitrateBps * 1.18 + h264Plan.audioBitrateBps) / 8.0) * 24.155 + 220_000.0
         assertTrue(
             "4K 10MB H.264 VBR with +18% drift ($h264ProjectedWith18PctVbrDrift) must stay < 10,000,000 bytes",
             h264ProjectedWith18PctVbrDrift < 10_000_000.0
+        )
+
+        // Verify H.264 quality plan enables B-frames, max complexity, anti-burst min-QP, and crisp IDR max-QP
+        val qPlan4k = Media3TurboEngine.computeH264QualityPlan(
+            videoMime = android.media.MediaFormat.MIMETYPE_VIDEO_AVC,
+            width = 3840,
+            height = 2160,
+            fps = 30,
+            videoBitrateBps = h264Plan.videoBitrateBps,
+            isTargetSizeMode = true,
+            maxComplexity = 2
+        )
+        assertTrue(qPlan4k != null)
+        assertEquals(2, qPlan4k!!.preferredMaxBFrames)
+        assertEquals(1, qPlan4k.fallbackMaxBFrames)
+        assertEquals(2, qPlan4k.complexity)
+        assertEquals(28, qPlan4k.qpIMin)
+        assertEquals(41, qPlan4k.qpIMax)
+        assertEquals(30, qPlan4k.qpPMin)
+        assertEquals(47, qPlan4k.qpPMax)
+        assertEquals(34, qPlan4k.initialQpI)
+
+        // Apply to MediaFormat on SDK 36 with Qualcomm vendor extensions
+        val fmtWithB = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
+        Media3TurboEngine.applyH264QualityToMediaFormat(
+            format = fmtWithB,
+            plan = qPlan4k,
+            requestedBFrames = 2,
+            includeComplexityAndQp = true,
+            supportedVendorParams = setOf(
+                "vendor.qti-ext-enc-qp-range.qp-i-max",
+                "vendor.qti-ext-enc-initial-qp.qp-i-enable"
+            )
+        )
+        assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_MAX_B_FRAMES))
+        assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_COMPLEXITY))
+        assertEquals(41, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(47, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
+        assertEquals(49, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
+        assertEquals(41, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
+        assertEquals(34, fmtWithB.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
+
+        // When B-frames fall back to 0, B-frame QP keys are omitted while I/P QP bounds stay active
+        val fmtNoB = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
+        Media3TurboEngine.applyH264QualityToMediaFormat(
+            format = fmtNoB,
+            plan = qPlan4k,
+            requestedBFrames = 0,
+            includeComplexityAndQp = true
+        )
+        assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
+        assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
+        assertEquals(41, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+
+        // H.265 returns null (left completely untouched)
+        assertEquals(
+            null,
+            Media3TurboEngine.computeH264QualityPlan(
+                videoMime = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC,
+                width = 3840,
+                height = 2160,
+                fps = 30,
+                videoBitrateBps = 2_500_000,
+                isTargetSizeMode = true,
+                maxComplexity = 2
+            )
         )
 
         // Rare CBR-only H.264 hardware encoder (supportsVbr = false) still falls back cleanly to CBR
