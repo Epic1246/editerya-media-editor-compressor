@@ -705,7 +705,7 @@ class SubtitleStudioRobolectricTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
-        composeRule.onNodeWithText("GPU belleğine yüklenip", substring = true).assertExists()
+        composeRule.onNodeWithText("GPU belleğine yükleniyor", substring = true).assertExists()
         composeRule.onNodeWithTag("ai_active_perf_stamp_box").assertExists()
         composeRule.onNodeWithText("Algılanan konuşma parçaları").assertDoesNotExist()
     }
