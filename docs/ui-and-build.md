@@ -23,8 +23,10 @@
   - Renders crisp monospace per-second timestamps (`0:00`, `0:01`, `1:05`, `1:01:01`) directly inside the top `26.dp` Canvas ruler (`subtitle_ribbon_ruler`) via a `remember`-cached `android.graphics.Paint` and reusable `CharArray(16)` (`writeRibbonRulerSecond`), achieving zero per-frame String/Paint allocations and zero Compose recompositions during 120Hz scrolling and momentum flings without altering the `132.dp` box height or cue pill geometry.
 - **Live Target-Size Bitrate & Sharpness Header (`TwoPassTargetSummaryCard` in `ModeConfigScreen.kt`):**
   - Dynamically recomputes and displays the live planned video bitrate, audio bitrate, resolution, FPS, and BPP sharpness status as soon as the user adjusts target MB, codec, audio bitrate, resolution, or FPS — matching the exact budget used by both FFmpeg 2-Pass and MediaCodec Turbo.
-- **1:1 `108dp`-Framed Editorial Pencil Launcher Icon:**
+- **1:1 `108dp`-Framed `#06` Editorial Pencil Launcher Icon:**
+  - Approved `#06` artwork features the `15px` pure `#000000` original-S-contour play triangle, warm copper-cinnamon 3D beveled yellow pencil barrel borders, and untouched terracotta background, wood-grain, and glossy graphite highlight artwork.
   - Adaptive foreground (`768×768` `drawable-nodpi/ic_launcher_editorial_pencil.png` with `0dp` inset and matching terracotta-orange gradient `ic_launcher_background.xml`) embeds the exact `512×512` `#06` artwork centered inside `128px` seamless terracotta + continuous 3D pencil-barrel bleed margins (`512/768 = 72/108`) so Android's `72dp` launcher mask matches the legacy `mipmap-mdpi` through `mipmap-xxxhdpi` icons 1:1 without `1.5×` zoom cropping.
+- **Open-Source Credits Dialog (`MainActivity.kt`):** Displays a subtle bottom fade and tappable downward arrow indicator whenever additional credit cards remain below the viewport.
 
 ## Critical Platform & Reliability Invariants
 

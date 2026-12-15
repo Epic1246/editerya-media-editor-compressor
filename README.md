@@ -58,7 +58,7 @@
 - **Engine:** `FFmpeg 9.0.x` (`ffmpeg-kit-next`) · `NDK r30 Clang 21` · `-O3` · `LTO-O3` · `Zero-PLT` · `16 KB ELF`
 - **ARM64 SIMD:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `libzimg`
 - **Isolation:** Headless `:encoder` & `:turbo` processes · Full-core affinity · `256 KB` buffered `ffkitsaf:` · `Scudo` tuning
-- **Hardware:** `Media3 Transformer` · `DirectMediaCodec` EGL Surface · `OpenGL BT.2390-9` & fast `YUV eq` `10-bit→8-bit` color preservation
+- **Hardware:** `Media3 Transformer` · `DirectMediaCodec` EGL Surface · `OpenGL BT.2390-9` `10-bit→8-bit` GPU tone-mapping
 - **Offline AI:** `Silero VAD` · `Smart-Turn v3.2` · `Parakeet Ultra 0.6B` · `Qwen3-ASR 0.6B` · `Balbal-v2-Manas` · `Hy-MT3-1.8B INT8` (`LiteRT-LM`)
 - **Background:** `mediaProcessing` & `dataSync` foreground services · Parallel `HTTP Range` resume · Sliding `PARTIAL_WAKE_LOCK`
 - **UI & Packaging:** `Jetpack Compose` · `120Hz` draw-phase animations · Bilingual (`EN` / `TR`) · R8 `arm64-v8a` · Permanent signed `com.editerya`

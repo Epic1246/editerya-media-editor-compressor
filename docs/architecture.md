@@ -2,7 +2,7 @@
 
 ## Layered Package Structure
 
-The application (`applicationId = "com.editerya"`, `namespace = "com.editerya"`, `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36.1`) is organized into five layers under `app/src/main/java/com/editerya/`:
+The application (`applicationId = "com.editerya"`, `namespace = "com.editerya"`, `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36.1`) is organized into six packages under `app/src/main/java/com/editerya/`:
 
 - **`domain/`** — Pure Kotlin models, media calculations, and parsers with full JVM unit-test coverage:
   - `MediaModels.kt`: `MediaInfo` (including `needsHdrToSdrTonemap` and `isWideGamutSdr`), `ModeConfigState`, `ProcessingMode` (12 modes), `EncoderCapabilities`, `LiveCpuStatus`, `EncodingState`, and `supportsMedia3HardwareTurbo`.
@@ -29,7 +29,8 @@ The application (`applicationId = "com.editerya"`, `namespace = "com.editerya"`,
   - `RemoteTurboWorkerService.kt` (`android:process=":turbo"`): Headless hardware MediaCodec worker.
   - `CpuPerformanceBooster.kt` & `NativeCpuAffinity.kt` (`app/src/main/cpp/cpu_affinity.c`, JNI `Java_com_editerya_service_NativeCpuAffinity_*`): Neutral non-ADPF `nice=0` scheduling normalization, full-core affinity unlock (for both `:encoder` and `:turbo`), and Scudo allocator decay control.
   - `BackgroundExecutionGuard.kt`: Sliding partial wake-lock renewal and background liveness protection.
-- **`ui/`** — Jetpack Compose screens (`ModeConfigScreen`, `ProcessingScreen`, `TurboProcessingScreen`, etc.), reusable components, theme, and `MainViewModel.kt`.
+- **`ui/`** — Jetpack Compose screens (`ModeConfigScreen`, `ProcessingScreen`, `TurboProcessingScreen`, `AiSubtitleProcessingScreen`, `HistorySheet`), reusable components (`AiSubtitleStudioCard`, `SubtitleStudioSection`, `EncoderControls`, etc.), Cream & Cello theme, and `MainViewModel.kt` (including process-scoped `GeneratedSubtitleSessionCache`).
+- **`util/`** — Crash diagnostics persistence (`CrashDiagnostics.kt`, stored inside private `filesDir`).
 
 ## Multi-Process Isolation (`:encoder` and `:turbo`)
 
