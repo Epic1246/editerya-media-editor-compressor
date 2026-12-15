@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.4.22
+- **High-Contrast 15px Pitch-Black Play-Triangle & 3D Copper-Cinnamon Barrel App Icon (Adaptive + Legacy Densities):**
+  - Applied the approved `15px` pure `#000000` original-S-contour play-triangle launcher icon with warm copper-cinnamon 3D beveled barrel borders (`drawable-nodpi/ic_launcher_editorial_pencil.png` + all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets), preserving flush outer barrel alignment and untouched terracotta background, wood-grain, and glossy graphite highlight artwork for crisp small-icon legibility.
+
 ## v2.4.21
 - **Cleaner 10-Bit & HDR Target-Size Hardware Output Without Spatial Dither Shimmer (`DirectMediaCodecTranscoder`, `Media3TurboEngine`):**
   - Disabled 1-LSB spatial IGN dithering (`DirectTranscodeMath.resolveIgnDitherStrength` → `0.0f`) on all Target-Size encodes and on any encode below `8 Mbps` so 1-pass hardware encoders never spend bitrate coding random high-frequency dither noise as shimmering macroblocks, while retaining anti-banding dithering strictly on high-bitrate (`≥ 8 Mbps`) CRF encodes.
