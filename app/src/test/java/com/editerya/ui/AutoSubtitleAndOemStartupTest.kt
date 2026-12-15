@@ -55,6 +55,7 @@ class AutoSubtitleAndOemStartupTest {
 
     @Before
     fun resetSharedPrefsAndDataStore() = runBlocking {
+        GeneratedSubtitleSessionCache.resetForTests()
         val app = ApplicationProvider.getApplicationContext<Application>()
         val repo = PreferencesRepository(app)
         repo.clearAiPinnedSecondaryLang()
@@ -312,5 +313,134 @@ class AutoSubtitleAndOemStartupTest {
         )
         assertEquals(AiModelSpec.entries.size, AiModelManager.missingModelsForFullSuite(app).size)
         assertTrue(AiModelManager.totalFullSuiteBytes() > 2_000_000_000L)
+    }
+
+    @Test
+    fun generatedSubtitleSessionCacheAppendsWithoutOverwritingAndResetsOnlyOnVideoChange() {
+        val videoA = "content://example/video_a.mp4"
+        val videoB = "content://example/video_b.mp4"
+        val cue1 = listOf(com.editerya.domain.SubtitleCue(1L, 0.0, 2.0, "Merhaba"))
+        val cue2 = listOf(com.editerya.domain.SubtitleCue(1L, 0.0, 2.0, "Hello"))
+        val cue3 = listOf(com.editerya.domain.SubtitleCue(1L, 0.0, 2.0, "Hallo"))
+
+        val (list1, e1) = GeneratedSubtitleSessionCache.append(
+            uri = videoA,
+            baseDisplayName = "AI_EN_to_TR.srt",
+            cues = cue1,
+            sourceLanguage = "EN",
+            targetLanguage = "TR",
+            isDirectTranslation = false
+        )
+        assertEquals(1, list1.size)
+        assertEquals("AI_EN_to_TR.srt", e1.displayName)
+
+        // Repeated run with same name must append cleanly without overwriting entry #1
+        val (list2, e2) = GeneratedSubtitleSessionCache.append(
+            uri = videoA,
+            baseDisplayName = "AI_EN_to_TR.srt",
+            cues = cue2,
+            sourceLanguage = null,
+            targetLanguage = "TR",
+            isDirectTranslation = true
+        )
+        assertEquals(2, list2.size)
+        assertEquals("AI_EN_to_TR (2).srt", e2.displayName)
+        assertEquals(cue1, list2[0].cues)
+
+        val (list3, e3) = GeneratedSubtitleSessionCache.append(
+            uri = videoA,
+            baseDisplayName = "AI_EN_to_DE.srt",
+            cues = cue3,
+            sourceLanguage = null,
+            targetLanguage = "DE",
+            isDirectTranslation = true
+        )
+        assertEquals(3, list3.size)
+        assertEquals(e3.id, GeneratedSubtitleSessionCache.syncForVideo(videoA).second)
+
+        // Switching selection back to #1 works and survives syncForVideo on the same video
+        val picked = GeneratedSubtitleSessionCache.select(videoA, e1.id)
+        assertNotNull(picked)
+        assertEquals(e1.id, GeneratedSubtitleSessionCache.syncForVideo(videoA).second)
+        assertEquals(3, GeneratedSubtitleSessionCache.syncForVideo(videoA).first.size)
+
+        // Switching to a different video clears the session cache
+        val (afterSwitch, activeAfterSwitch) = GeneratedSubtitleSessionCache.syncForVideo(videoB)
+        assertTrue(afterSwitch.isEmpty())
+        assertNull(activeAfterSwitch)
+    }
+
+    @Test
+    fun codecBadgesAndStage3WaitingCopyMatchUpdatedRequirements() {
+        assertEquals("Uyumluluk", TurkishStrings.codecH264Badge)
+        assertEquals("Kalite", TurkishStrings.codecH265Badge)
+        assertEquals("Compatibility", EnglishStrings.codecH264Badge)
+        assertEquals("Quality", EnglishStrings.codecH265Badge)
+        assertEquals(
+            "%1 ve %2'de takılırsa endişelenmeyin; çeviri modeli GPU belleğine yükleniyor, birazdan hızlanacaktır. Tamamlanan çeviriler burada kaydırılabilir kartlar halinde görünmeye başlayacak.",
+            TurkishStrings.aiSubFeedWaitingPlaceholder
+        )
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    com.editerya.ui.components.CodecAndBitDepthSection(
+                        media = sampleMedia(),
+                        capabilities = com.editerya.domain.EncoderCapabilities(probed = true),
+                        selectedCodec = com.editerya.domain.VideoCodecOption.H265,
+                        selectedBitDepth = com.editerya.domain.BitDepthOption.BIT_8,
+                        showCrfBadge = true,
+                        onSelectCodec = {},
+                        onSelectBitDepth = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Uyumluluk").assertExists()
+        composeRule.onNodeWithText("Kalite").assertExists()
+    }
+
+    @Test
+    fun pinnedSubtitleActionsHideWhenAccordionClosesAndShowSeparateTranslateButtonWhenSubtitlesLoaded() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = MainViewModel(app)
+        val media = sampleMedia()
+        val configWithSubs = com.editerya.domain.ModeConfigState(
+            mode = com.editerya.domain.ProcessingMode.EMBED_SUBTITLES,
+            subtitleEmbedMode = com.editerya.domain.SubtitleEmbedMode.HARDSUB,
+            subtitleSourceName = "AI_EN_to_TR.srt",
+            subtitleCues = listOf(com.editerya.domain.SubtitleCue(1L, 0.0, 3.0, "Deneme altyazı"))
+        )
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    com.editerya.ui.screens.ModeConfigScreen(
+                        media = media,
+                        config = configWithSubs,
+                        capabilities = com.editerya.domain.EncoderCapabilities(probed = true, libassSupportsHardsub = true),
+                        validationError = null,
+                        viewModel = vm,
+                        isActiveStage = true,
+                        onStartClick = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Accordion is expanded by default -> pinned bar shows Translate Loaded above Download/Generate, both above Start Encode
+        composeRule.onNodeWithTag("ai_pinned_bottom_actions").assertExists()
+        composeRule.onNodeWithTag("ai_translate_loaded_subtitle_button").assertExists()
+        val translateTop = composeRule.onNodeWithTag("ai_translate_loaded_subtitle_button").fetchSemanticsNode().boundsInRoot.top
+        val startTop = composeRule.onNodeWithTag("start_encoding_button").fetchSemanticsNode().boundsInRoot.top
+        assertTrue("Expected Translate Loaded ($translateTop) above Start Encode ($startTop)", translateTop < startTop)
+
+        // Collapsing Auto-Subtitle menu hides the pinned buttons while keeping Start Encode visible
+        composeRule.onNodeWithTag("ai_subtitle_studio_header").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_pinned_bottom_actions").assertDoesNotExist()
+        composeRule.onNodeWithTag("start_encoding_button").assertExists()
     }
 }

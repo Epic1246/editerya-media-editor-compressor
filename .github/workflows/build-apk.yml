@@ -3,8 +3,8 @@ name: Android APK Build & Release
 # Sadece aşağıdaki 3 satırı istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.22"
-  SURUM_BASLIGI: "Editerya v2.4.22"
+  SURUM_ETIKETI: "v2.4.23"
+  SURUM_BASLIGI: "Editerya v2.4.23"
 
 on:
   push:
@@ -362,16 +362,11 @@ jobs:
           strings /tmp/verify-release-apk/lib/arm64-v8a/*.so | grep -iE 'DotProd|I8MM|Neon_DotProd|Neon_I8MM|using cpu capabilities' | sort -u | head -n 30 || true
           rm -rf /tmp/verify-release-apk
 
-      - name: SHA-256 Ozeti ve Imza Sertifikasi Olustur
+      - name: APK Boyutu ve Imza Sertifikasi Olustur
         id: checksums
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          (
-            cd dist
-            sha256sum "${{ env.APK_ADI }}" > "${{ env.APK_ADI }}.sha256"
-          )
-          APK_SHA256="$(awk '{print $1}' "dist/${{ env.APK_ADI }}.sha256")"
           APK_SIZE_BYTES="$(wc -c < "dist/${{ env.APK_ADI }}")"
           APK_SIZE_MB="$(awk "BEGIN { printf \"%.2f\", ${APK_SIZE_BYTES} / 1048576 }")"
 
@@ -392,11 +387,8 @@ jobs:
             exit 1
           fi
 
-          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
           echo "apk_size_mb=${APK_SIZE_MB}" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
-          echo "=== ${{ env.APK_ADI }}.sha256 ==="
-          cat "dist/${{ env.APK_ADI }}.sha256"
           echo "APK Boyutu: ${APK_SIZE_MB} MB (${APK_SIZE_BYTES} bytes)"
           echo "Imza Sertifikasi SHA-256: ${CERT_SHA256}"
 
@@ -421,18 +413,11 @@ jobs:
             **Build Type:** R8-Optimized Release APK (`arm64-v8a` · 16 KB ELF aligned · `${{ steps.checksums.outputs.apk_size_mb }} MB`)
             **Source Commit:** `${{ github.sha }}` ([View GitHub Actions Build Log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}))
 
-            ### Verification & Build Provenance
-            - **APK SHA-256:** `${{ steps.checksums.outputs.apk_sha256 }}`
+            ### Signing Verification
             - **Signing Certificate SHA-256:** `${{ steps.checksums.outputs.cert_sha256 }}`
             - **Sigstore SLSA Provenance:** ${{ steps.provenance.outputs.attestation-url && format('[View Attestation]({0})', steps.provenance.outputs.attestation-url) || 'Skipped on private repository' }}
-
-            ```bash
-            sha256sum -c ${{ env.APK_ADI }}.sha256
-            gh attestation verify ${{ env.APK_ADI }} -R ${{ github.repository }}
-            apksigner verify --print-certs ${{ env.APK_ADI }}
-            ```
           make_latest: "true"
           fail_on_unmatched_files: true
           files: |
             dist/${{ env.APK_ADI }}
-            dist/${{ env.APK_ADI }}.sha256
+

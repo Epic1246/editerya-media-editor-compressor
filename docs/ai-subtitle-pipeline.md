@@ -30,11 +30,15 @@ After ASR completes, the ONNX recognizer is explicitly released before loading t
 - All models download directly into **zero-permission private app storage** (`filesDir/ai_models/`, excluded from Android Auto Backup), giving `:encoder` direct POSIX read access and ensuring Android removes them automatically if the user uninstalls the app.
 - **`AiModelDownloadService`** (`foregroundServiceType="dataSync"`, `stopWithTask="false"`) downloads all missing models of the full 16-file offline suite **simultaneously in parallel** (up to 6 concurrent HTTP streams with per-file `HTTP Range` resume, 3-attempt transient retry, sliding `PARTIAL_WAKE_LOCK`, and live notification progress + cancel action).
 
-## Auto Subtitles Studio UX (`AiSubtitleStudioCard.kt` & `SubtitleStudioSection.kt`)
+## Auto Subtitles Studio UX (`AiSubtitleStudioCard.kt`, `ModeConfigScreen.kt` & `SubtitleStudioSection.kt`)
 
 - **Default Target:** Both Turkish and English app locales default output translation to **English** (`TO_ENGLISH`).
-- **Loaded-Subtitle Mode & Save Controls:**
-  - When a subtitle is already loaded (either picked manually or generated via Auto Subtitles), the **Input Language** row gently dims via draw-phase `graphicsLayer` with an explicit loaded-subtitle banner, while the **Output Language** row remains active so users can translate the loaded subtitle directly with Hy-MT3.
+- **Pinned Bottom Action Buttons & Separate Loaded-Subtitle Translation:**
+  - Whenever the Auto-Subtitle studio accordion is expanded inside `ModeConfigScreen`, `"Otomatik Altyazı Oluştur"` / `"Generate Auto Subtitles"` (or `"Modelleri İndir"` when models are missing) pins directly above `"İşlemi Başlat"` in the bottom bar and disappears automatically when the accordion collapses.
+  - Once any subtitle is loaded (auto-generated, manually picked, or embedded), `"Yüklü Altyazıyı Çevir"` / `"Translate Loaded Subtitle"` appears as a **separate** button directly above `"Otomatik Altyazı Oluştur"` (rather than morphing the button or dimming the Input Language row), so users can always run either classic audio ASR+translation or direct Hy-MT3 loaded-subtitle translation on demand.
+- **Session-Persisted Non-Overwriting Generated Subtitle Cards (`GeneratedSubtitleSessionCache`):**
+  - Every generated or translated subtitle appends as a selectable card directly underneath `"Dosya Seç"` / `"Select File"` inside `"Altyazı Kaynağı"` (`"Subtitle Source"`) without overwriting earlier runs (disambiguating repeated filenames as `(2)`, `(3)`, etc.).
+  - Entries stay cached in process memory across Back navigation and re-entry into Subtitle Studio until the selected video source URI changes or the app process is terminated.
   - The `"Auto-Added"` / `"Otomatik Eklendi"` status pill sits cleanly to the right of the `"Subtitle Source"` / `"Altyazı Kaynağı"` header, while the `"Save Subtitle"` / `"Altyazıyı Kaydet"` button sits directly beside `"Select File"` / `"Dosya Seç"`.
 - **Unified No-Translation & Pinned 2nd Language Chips:**
   - **Input row (TR & EN):** `Auto` | `English` | `<Pinned 2nd Lang + inline edit icon>` | `Other ▾`.

@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.4.23
+- **1:1 `108dp`-Framed Adaptive Launcher Icon (`drawable-nodpi/ic_launcher_editorial_pencil.png`):**
+  - Framed the exact `#06` (`512×512`) editorial pencil artwork inside a `768×768` adaptive foreground canvas (`128px` seamless terracotta gradient + continuous 3D yellow barrel bleed on all four sides, exact `72/108` ratio) so Android's `72dp` launcher mask renders the installed icon identically to the preview without `1.5×` zoom cropping.
+- **APK-Only GitHub Releases (`.github/workflows/build-apk.yml`):**
+  - Removed `Editerya.apk.sha256` generation and release upload so GitHub Releases publish strictly `Editerya.apk` alongside Sigstore SLSA build provenance attestation.
+- **Taller H.264 / H.265 Codec Cards with Editorial Top Labels (`EncoderControls`, `AppLocalization`):**
+  - Increased H.264 and H.265 codec tile height (`minHeight = 88.dp`) and added `PlayfairDisplay` editorial top labels: `"Uyumluluk"` (`"Compatibility"`) on H.264 and `"Kalite"` (`"Quality"`) on H.265.
+- **Refined Stage 3 GPU Loading Copy (`AppLocalization`):**
+  - Updated the Stage 3 `%1`/`%2` waiting card copy (`aiSubFeedWaitingPlaceholder`) in Turkish and English with clearer punctuation explaining GPU memory loading and upcoming scrollable translation cards.
+- **Pinned Auto-Subtitle CTAs & Session-Persisted Subtitle History (`ModeConfigScreen`, `AiSubtitleStudioCard`, `SubtitleStudioSection`, `MainViewModel`, `MainActivity`):**
+  - Pinned `"Otomatik Altyazı Oluştur"` (or `"Modelleri İndir"` when missing) directly above `"İşlemi Başlat"` whenever the Auto-Subtitle accordion is open (hiding automatically when collapsed).
+  - When a subtitle is already loaded (auto-generated, uploaded, or embedded), `"Yüklü Altyazıyı Çevir"` appears as a separate button directly above `"Otomatik Altyazı Oluştur"` instead of morphing the main button, keeping classic audio ASR+translation and direct Hy-MT3 loaded-subtitle translation distinct without altering Hy-MT3 engine internals.
+  - Listed every auto-generated/translated subtitle as a selectable card directly below `"Dosya Seç"` inside `"Altyazı Kaynağı"` backed by process-scoped `GeneratedSubtitleSessionCache`: repeated runs append cleanly without overwriting prior outputs and survive Back navigation until the selected video URI changes or the app process is terminated.
+
 ## v2.4.22
 - **High-Contrast 15px Pitch-Black Play-Triangle & 3D Copper-Cinnamon Barrel App Icon (Adaptive + Legacy Densities):**
   - Applied the approved `15px` pure `#000000` original-S-contour play-triangle launcher icon with warm copper-cinnamon 3D beveled barrel borders (`drawable-nodpi/ic_launcher_editorial_pencil.png` + all 10 `mipmap-mdpi` through `mipmap-xxxhdpi` square and circular assets), preserving flush outer barrel alignment and untouched terracotta background, wood-grain, and glossy graphite highlight artwork for crisp small-icon legibility.

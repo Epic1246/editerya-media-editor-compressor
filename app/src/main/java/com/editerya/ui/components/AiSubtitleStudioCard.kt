@@ -105,6 +105,7 @@ import com.editerya.domain.AppLanguage
 import com.editerya.domain.LocalAppStrings
 import com.editerya.domain.MediaInfo
 import com.editerya.ui.MainViewModel
+import com.editerya.ui.WorkbenchUiState
 import com.editerya.ui.theme.LocalExtendedColors
 import com.editerya.ui.theme.MonoLabelStyle
 import com.editerya.ui.theme.PlayfairDisplayFontFamily
@@ -126,8 +127,10 @@ fun AiSubtitleStudioCard(
     media: MediaInfo,
     hasSubtitles: Boolean,
     viewModel: MainViewModel,
-    onStartGenerateClick: () -> Unit = { viewModel.startAiSubtitleGeneration() },
+    onStartGenerateClick: () -> Unit = { viewModel.startAiSubtitleGeneration(translateLoadedSubtitle = false) },
+    onStartTranslateLoadedClick: () -> Unit = { viewModel.startAiSubtitleGeneration(translateLoadedSubtitle = true) },
     onDownloadModelsClick: () -> Unit = { viewModel.downloadRequiredAiModels() },
+    showInlineActionButtons: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -170,16 +173,9 @@ fun AiSubtitleStudioCard(
     val loadedSubtitleCues = remember(activeConfig?.subtitleCues) {
         activeConfig?.subtitleCues?.filter { it.text.isNotBlank() }.orEmpty()
     }
-    val hasLoadedSubtitles = loadedSubtitleCues.isNotEmpty()
-    val loadedSubtitleName = activeConfig?.subtitleSourceName.orEmpty().ifBlank { "subtitles.srt" }
-    val isDirectSubtitleTranslation = hasLoadedSubtitles && uiState.aiUseLoadedSubtitleForTranslation
-    val isNoTranslation = !isDirectSubtitleTranslation && translationTarget == AiTranslationTarget.ORIGINAL_ONLY
-    val needsTranslation = isDirectSubtitleTranslation || translationTarget.requiresTranslation
-    val inputSectionAlphaState = animateFloatAsState(
-        targetValue = if (isDirectSubtitleTranslation) 0.40f else 1f,
-        animationSpec = tween(200),
-        label = "ai_input_lang_alpha"
-    )
+    val hasLoadedSubtitles = hasSubtitles || loadedSubtitleCues.isNotEmpty()
+    val isNoTranslation = translationTarget == AiTranslationTarget.ORIGINAL_ONLY
+    val needsTranslation = translationTarget.requiresTranslation
     val translationTargetsAlphaState = animateFloatAsState(
         targetValue = if (isNoTranslation) 0.42f else 1f,
         animationSpec = tween(200),
@@ -224,7 +220,7 @@ fun AiSubtitleStudioCard(
     val missingBytes = remember(missingModels) { missingModels.sumOf { it.expectedBytes } }
     val totalStackBytes = remember { AiModelManager.totalFullSuiteBytes() }
     val translatorReady = AiSubtitleStack.translatorModel.id in installedIds
-    val allRequiredReady = if (isDirectSubtitleTranslation) translatorReady else missingModels.isEmpty()
+    val allRequiredReady = missingModels.isEmpty()
     val hasAnyModelInstalled = installedIds.isNotEmpty()
     val controlsLocked = downloadState.isDownloading || jobState.isRunning
 
@@ -386,7 +382,7 @@ fun AiSubtitleStudioCard(
                         isTurkish = isTurkish
                     )
 
-                    if (!media.hasAudio && !isDirectSubtitleTranslation) {
+                    if (!media.hasAudio && !hasLoadedSubtitles) {
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = extColors.keyframeContainer,
@@ -415,121 +411,38 @@ fun AiSubtitleStudioCard(
                     }
 
                     // 1. Input language row (both TR & EN):
-                    //    Dimmed & clearly labeled when a loaded subtitle is selected for direct Hy-MT3 translation.
+                    //    Auto | English | <Pinned 2nd Lang + edit icon> | Other ▾
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = strings.aiSubSourceLangLabel,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isDirectSubtitleTranslation) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                            if (hasLoadedSubtitles && !isDirectSubtitleTranslation) {
-                                Surface(
-                                    shape = RoundedCornerShape(7.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .clickable(enabled = !controlsLocked) {
-                                            viewModel.setAiUseLoadedSubtitleMode(true)
-                                        }
-                                        .testTag("ai_switch_to_loaded_subtitle_button")
-                                ) {
-                                    Text(
-                                        text = strings.aiSubUseLoadedSubtitleButton,
-                                        style = MonoLabelStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isDirectSubtitleTranslation) {
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("ai_loaded_subtitle_selected_banner"),
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Subtitles,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = strings.aiSubLoadedSubtitleBanner(loadedSubtitleName, loadedSubtitleCues.size),
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (media.hasAudio) {
-                                        Surface(
-                                            shape = RoundedCornerShape(7.dp),
-                                            color = MaterialTheme.colorScheme.surface,
-                                            border = BorderStroke(1.dp, extColors.subtleBorder),
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(7.dp))
-                                                .clickable(enabled = !controlsLocked) {
-                                                    viewModel.setAiUseLoadedSubtitleMode(false)
-                                                }
-                                                .testTag("ai_switch_to_audio_asr_button")
-                                        ) {
-                                            Text(
-                                                text = strings.aiSubUseAudioInsteadButton,
-                                                style = MonoLabelStyle.copy(fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        Text(
+                            text = strings.aiSubSourceLangLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .graphicsLayer { alpha = inputSectionAlphaState.value }
                                 .testTag("ai_input_language_chips_row"),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            val inputChipsEnabled = !controlsLocked && !isDirectSubtitleTranslation
+                            val inputChipsEnabled = !controlsLocked
                             AiCompactChoiceChip(
                                 label = strings.aiSubLangAuto,
-                                selected = !isDirectSubtitleTranslation && sourceLang == AiSourceLanguage.AUTO,
+                                selected = sourceLang == AiSourceLanguage.AUTO,
                                 enabled = inputChipsEnabled,
                                 onClick = { viewModel.selectAiSourceLanguage(AiSourceLanguage.AUTO) },
                                 modifier = Modifier.weight(1f)
                             )
                             AiCompactChoiceChip(
                                 label = strings.aiSubLangEn,
-                                selected = !isDirectSubtitleTranslation && sourceLang == AiSourceLanguage.ENGLISH,
+                                selected = sourceLang == AiSourceLanguage.ENGLISH,
                                 enabled = inputChipsEnabled,
                                 onClick = { viewModel.selectAiSourceLanguage(AiSourceLanguage.ENGLISH) },
                                 modifier = Modifier.weight(1f)
                             )
                             AiCustomizableSecondLangChip(
                                 label = pinnedSecondaryLang.localizedName(isTurkish),
-                                selected = !isDirectSubtitleTranslation && isPinnedSourceSelected,
+                                selected = isPinnedSourceSelected,
                                 enabled = inputChipsEnabled,
                                 editContentDescription = strings.aiSubEditSecondaryLangCd,
                                 editTestTag = "ai_pinned_secondary_lang_edit_source",
@@ -541,7 +454,7 @@ fun AiSubtitleStudioCard(
                             )
                             AiCompactChoiceChip(
                                 label = customSourceLabel,
-                                selected = !isDirectSubtitleTranslation && !activeSourceOtherCode.isNullOrBlank(),
+                                selected = !activeSourceOtherCode.isNullOrBlank(),
                                 enabled = inputChipsEnabled,
                                 onClick = { activeLangPicker = AiLangPickerMode.SOURCE },
                                 modifier = Modifier
@@ -577,11 +490,10 @@ fun AiSubtitleStudioCard(
                             AiCompactChoiceChip(
                                 label = strings.aiSubTargetOriginal,
                                 selected = isNoTranslation,
-                                enabled = !controlsLocked && !isDirectSubtitleTranslation,
+                                enabled = !controlsLocked,
                                 onClick = { viewModel.selectAiTranslationTarget(AiTranslationTarget.ORIGINAL_ONLY) },
                                 modifier = Modifier
                                     .weight(1.06f)
-                                    .graphicsLayer { alpha = if (isDirectSubtitleTranslation) 0.35f else 1f }
                                     .testTag("ai_target_no_translation_chip")
                             )
                             Row(
@@ -936,63 +848,16 @@ fun AiSubtitleStudioCard(
                         }
                     }
 
-                    // 6. Primary CTA: Download All Missing Models OR Launch Dedicated AI Processing Screen
-                    if (!allRequiredReady) {
-                        Button(
-                            onClick = onDownloadModelsClick,
-                            enabled = !downloadState.isDownloading && !jobState.isRunning,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .testTag("ai_download_models_button"),
-                            shape = MaterialTheme.shapes.medium,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = strings.aiSubActionDownloadModels(AiSubtitlePlanner.formatModelSize(missingBytes)),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    } else {
-                        val canStartDirect = isDirectSubtitleTranslation &&
-                            translationTarget != AiTranslationTarget.ORIGINAL_ONLY &&
-                            !controlsLocked
-                        val canStartAudio = !isDirectSubtitleTranslation && media.hasAudio && !controlsLocked
-                        Button(
-                            onClick = onStartGenerateClick,
-                            enabled = canStartDirect || canStartAudio,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .testTag("ai_generate_subtitles_button"),
-                            shape = MaterialTheme.shapes.medium,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            )
-                        ) {
-                            Icon(
-                                imageVector = if (isDirectSubtitleTranslation) Icons.Rounded.Translate else Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = if (isDirectSubtitleTranslation) {
-                                    strings.aiSubActionTranslateLoaded
-                                } else {
-                                    strings.aiSubActionGenerate
-                                },
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                    // 6. Primary CTAs (rendered inline only when standalone; pinned above Start Encode in ModeConfigScreen)
+                    if (showInlineActionButtons) {
+                        AiSubtitlePinnedActionButtons(
+                            media = media,
+                            hasLoadedSubtitles = hasLoadedSubtitles,
+                            uiState = uiState,
+                            onStartGenerateClick = onStartGenerateClick,
+                            onStartTranslateLoadedClick = onStartTranslateLoadedClick,
+                            onDownloadModelsClick = onDownloadModelsClick
+                        )
                     }
 
                     // 7. Direct .SRT and .ASS export actions whenever subtitles exist in studio
@@ -1090,6 +955,148 @@ fun AiSubtitleStudioCard(
             },
             onDismiss = { activeLangPicker = AiLangPickerMode.NONE }
         )
+    }
+}
+
+/**
+ * Stacked AI subtitle action buttons pinned directly above `İşlemi Başlat` whenever the
+ * Auto-Subtitle studio accordion is expanded:
+ * 1. Top (only when a subtitle is loaded — auto-generated, manual, or embedded):
+ *    `Yüklü Altyazıyı Çevir` — launches the direct Hy-MT3 loaded-subtitle translation path.
+ * 2. Bottom (immediately above `İşlemi Başlat`):
+ *    `Otomatik Altyazı Oluştur` (or `Modelleri İndir` if suite models are missing) — always runs
+ *    the classic audio ASR + optional Hy-MT3 translation pipeline.
+ */
+@Composable
+fun AiSubtitlePinnedActionButtons(
+    media: MediaInfo,
+    hasLoadedSubtitles: Boolean,
+    uiState: WorkbenchUiState,
+    onStartGenerateClick: () -> Unit,
+    onStartTranslateLoadedClick: () -> Unit,
+    onDownloadModelsClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val strings = LocalAppStrings.current
+    val installedIds = uiState.aiInstalledModelIds
+    val downloadState = uiState.aiDownloadState
+    val jobState = uiState.aiJobState
+    val translationTarget = uiState.aiTranslationTarget
+    val controlsLocked = downloadState.isDownloading || jobState.isRunning
+
+    val missingModels = remember(installedIds) {
+        AiModelSpec.entries.filterNot { it.id in installedIds }
+    }
+    val missingBytes = remember(missingModels) { missingModels.sumOf { it.expectedBytes } }
+    val translatorReady = AiSubtitleStack.translatorModel.id in installedIds
+    val allRequiredReady = missingModels.isEmpty()
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (hasLoadedSubtitles) {
+            val canTranslateLoaded = translatorReady &&
+                translationTarget != AiTranslationTarget.ORIGINAL_ONLY &&
+                !controlsLocked
+            FilledTonalButton(
+                onClick = onStartTranslateLoadedClick,
+                enabled = canTranslateLoaded,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .testTag("ai_translate_loaded_subtitle_button"),
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (canTranslateLoaded) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                    }
+                ),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Translate,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = strings.aiSubActionTranslateLoaded,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (!allRequiredReady) {
+            FilledTonalButton(
+                onClick = onDownloadModelsClick,
+                enabled = !downloadState.isDownloading && !jobState.isRunning,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .testTag("ai_download_models_button"),
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudDownload,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = strings.aiSubActionDownloadModels(AiSubtitlePlanner.formatModelSize(missingBytes)),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        } else {
+            val canGenerateFromAudio = media.hasAudio && !controlsLocked
+            FilledTonalButton(
+                onClick = onStartGenerateClick,
+                enabled = canGenerateFromAudio,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .testTag("ai_generate_subtitles_button"),
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (canGenerateFromAudio) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                    }
+                ),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = strings.aiSubActionGenerate,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
 

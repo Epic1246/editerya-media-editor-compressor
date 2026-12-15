@@ -57,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,7 +87,9 @@ import com.editerya.domain.SubtitleParser
 import com.editerya.domain.TrimSubMode
 import com.editerya.domain.localizedLabel
 import com.editerya.domain.localizedTitle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.editerya.ui.MainViewModel
+import com.editerya.ui.components.AiSubtitlePinnedActionButtons
 import com.editerya.ui.components.AudioBitrateSection
 import com.editerya.ui.components.AutoFitSingleLineText
 import com.editerya.ui.components.CodecAndBitDepthSection
@@ -122,12 +125,14 @@ fun ModeConfigScreen(
     aiExportBanner: String? = null,
     onPlaySourceMedia: () -> Unit = {},
     onPickSubtitleFile: () -> Unit = {},
-    onStartAiSubtitleClick: () -> Unit = { viewModel.startAiSubtitleGeneration() },
+    onStartAiSubtitleClick: () -> Unit = { viewModel.startAiSubtitleGeneration(translateLoadedSubtitle = false) },
+    onStartTranslateLoadedSubtitleClick: () -> Unit = { viewModel.startAiSubtitleGeneration(translateLoadedSubtitle = true) },
     onDownloadAiModelsClick: () -> Unit = { viewModel.downloadRequiredAiModels() },
     onStartClick: () -> Unit
 ) {
     BackHandler(enabled = isActiveStage) { viewModel.closeConfig() }
 
+    val vmUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
     val trimScrubState = remember(media.uri) { TrimScrubState() }
@@ -243,6 +248,24 @@ fun ModeConfigScreen(
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
+                    }
+
+                    AnimatedVisibility(
+                        visible = config.mode == ProcessingMode.EMBED_SUBTITLES && vmUiState.isAiStudioExpanded,
+                        enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+                    ) {
+                        AiSubtitlePinnedActionButtons(
+                            media = media,
+                            hasLoadedSubtitles = config.subtitleCues.any { it.text.isNotBlank() },
+                            uiState = vmUiState,
+                            onStartGenerateClick = onStartAiSubtitleClick,
+                            onStartTranslateLoadedClick = onStartTranslateLoadedSubtitleClick,
+                            onDownloadModelsClick = onDownloadAiModelsClick,
+                            modifier = Modifier
+                                .padding(bottom = 8.dp)
+                                .testTag("ai_pinned_bottom_actions")
+                        )
                     }
 
                     Button(
@@ -761,7 +784,9 @@ fun ModeConfigScreen(
                             hasSubtitles = config.subtitleCues.any { it.text.isNotBlank() },
                             viewModel = viewModel,
                             onStartGenerateClick = onStartAiSubtitleClick,
-                            onDownloadModelsClick = onDownloadAiModelsClick
+                            onStartTranslateLoadedClick = onStartTranslateLoadedSubtitleClick,
+                            onDownloadModelsClick = onDownloadAiModelsClick,
+                            showInlineActionButtons = false
                         )
                     }
                     item(key = "embed_sub_studio") {
@@ -777,7 +802,10 @@ fun ModeConfigScreen(
                             onDeleteCue = viewModel::deleteSubtitleCue,
                             onSaveSubtitleClick = { viewModel.exportSubtitlesAsFile(asAss = false) },
                             exportBanner = aiExportBanner,
-                            isAiAutoAdded = isAiAutoAdded
+                            isAiAutoAdded = isAiAutoAdded,
+                            generatedSubtitles = vmUiState.generatedSubtitles,
+                            activeGeneratedSubtitleId = vmUiState.activeGeneratedSubtitleId,
+                            onSelectGeneratedSubtitle = viewModel::selectGeneratedSubtitle
                         )
                     }
                     item(key = "embed_sub_mode") {

@@ -63,6 +63,7 @@ import com.editerya.domain.localizedLabel
 import com.editerya.ui.theme.LocalExtendedColors
 import com.editerya.ui.theme.MonoCodeStyle
 import com.editerya.ui.theme.MonoLabelStyle
+import com.editerya.ui.theme.PlayfairDisplayFontFamily
 
 @Composable
 fun ConfigSectionCard(
@@ -133,9 +134,14 @@ fun CodecAndBitDepthSection(
             VideoCodecOption.entries.forEach { codec ->
                 val isSelected = codec == selectedCodec
                 val detail = if (showCrfBadge) "CRF ${codec.crf}" else codec.encoder
+                val topBadge = when (codec) {
+                    VideoCodecOption.H264 -> strings.codecH264Badge
+                    VideoCodecOption.H265 -> strings.codecH265Badge
+                }
                 SelectableOptionTile(
                     title = codec.label,
                     subtitle = detail,
+                    topBadge = topBadge,
                     selected = isSelected,
                     onClick = { onSelectCodec(codec) },
                     modifier = Modifier
@@ -775,11 +781,14 @@ fun SelectableOptionTile(
     subtitle: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    topBadge: String? = null
 ) {
     val primary = MaterialTheme.colorScheme.primary
+    val hasTopBadge = !topBadge.isNullOrBlank()
     Surface(
         modifier = modifier
+            .then(if (hasTopBadge) Modifier.heightIn(min = 88.dp) else Modifier)
             .clip(MaterialTheme.shapes.small)
             .clickable(onClick = onClick),
         shape = MaterialTheme.shapes.small,
@@ -792,8 +801,24 @@ fun SelectableOptionTile(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 12.dp, vertical = if (hasTopBadge) 13.dp else 10.dp),
+            verticalArrangement = Arrangement.Center
         ) {
+            if (hasTopBadge) {
+                Text(
+                    text = topBadge.orEmpty(),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = PlayfairDisplayFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.5.sp,
+                        letterSpacing = 0.35.sp
+                    ),
+                    color = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,

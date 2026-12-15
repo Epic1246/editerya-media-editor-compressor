@@ -72,6 +72,112 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
+data class GeneratedSubtitleEntry(
+    val id: Long,
+    val displayName: String,
+    val cues: List<SubtitleCue>,
+    val sourceLanguage: String? = null,
+    val targetLanguage: String? = null,
+    val isDirectTranslation: Boolean = false
+)
+
+/**
+ * Process-scoped in-memory cache of AI-generated / translated subtitles for the active video source.
+ * Survives Back navigation and Activity recreation while the Android app process remains alive,
+ * and resets automatically whenever the selected video URI changes or the process is killed.
+ */
+object GeneratedSubtitleSessionCache {
+    private val lock = Any()
+    private var videoUri: String? = null
+    private var entries: List<GeneratedSubtitleEntry> = emptyList()
+    private var activeEntryId: Long? = null
+    private var nextId: Long = 1L
+
+    fun syncForVideo(uri: String): Pair<List<GeneratedSubtitleEntry>, Long?> = synchronized(lock) {
+        if (videoUri != uri) {
+            videoUri = uri
+            entries = emptyList()
+            activeEntryId = null
+        }
+        entries to activeEntryId
+    }
+
+    fun append(
+        uri: String,
+        baseDisplayName: String,
+        cues: List<SubtitleCue>,
+        sourceLanguage: String?,
+        targetLanguage: String?,
+        isDirectTranslation: Boolean
+    ): Pair<List<GeneratedSubtitleEntry>, GeneratedSubtitleEntry> = synchronized(lock) {
+        if (videoUri != uri) {
+            videoUri = uri
+            entries = emptyList()
+            activeEntryId = null
+        }
+        val uniqueName = resolveUniqueDisplayName(baseDisplayName, entries)
+        val entry = GeneratedSubtitleEntry(
+            id = nextId++,
+            displayName = uniqueName,
+            cues = cues,
+            sourceLanguage = sourceLanguage,
+            targetLanguage = targetLanguage,
+            isDirectTranslation = isDirectTranslation
+        )
+        entries = entries + entry
+        activeEntryId = entry.id
+        entries to entry
+    }
+
+    fun select(uri: String, entryId: Long): GeneratedSubtitleEntry? = synchronized(lock) {
+        if (videoUri != uri) return null
+        val match = entries.firstOrNull { it.id == entryId } ?: return null
+        activeEntryId = match.id
+        match
+    }
+
+    fun updateActiveCues(uri: String, entryId: Long, cues: List<SubtitleCue>): List<GeneratedSubtitleEntry> = synchronized(lock) {
+        if (videoUri != uri) return entries
+        entries = entries.map { entry ->
+            if (entry.id == entryId) entry.copy(cues = cues) else entry
+        }
+        entries
+    }
+
+    fun clearActiveSelection(uri: String) = synchronized(lock) {
+        if (videoUri == uri) {
+            activeEntryId = null
+        }
+    }
+
+    internal fun resetForTests() = synchronized(lock) {
+        videoUri = null
+        entries = emptyList()
+        activeEntryId = null
+        nextId = 1L
+    }
+
+    private fun resolveUniqueDisplayName(
+        baseDisplayName: String,
+        existing: List<GeneratedSubtitleEntry>
+    ): String {
+        val existingNames = existing.map { it.displayName }.toSet()
+        if (baseDisplayName !in existingNames) return baseDisplayName
+        val stem = baseDisplayName.substringBeforeLast('.', baseDisplayName)
+        val ext = baseDisplayName.substringAfterLast('.', "")
+        var suffix = 2
+        while (true) {
+            val candidate = if (ext.isNotEmpty() && stem != baseDisplayName) {
+                "$stem ($suffix).$ext"
+            } else {
+                "$baseDisplayName ($suffix)"
+            }
+            if (candidate !in existingNames) return candidate
+            suffix++
+        }
+    }
+}
+
 data class WorkbenchUiState(
     val mediaInfo: MediaInfo? = null,
     val lastMediaPickSource: MediaPickSource = MediaPickSource.FILE_PICKER,
@@ -99,6 +205,8 @@ data class WorkbenchUiState(
     val isAiStudioExpanded: Boolean = true,
     val aiSubtitlesAutoAdded: Boolean = false,
     val aiUseLoadedSubtitleForTranslation: Boolean = true,
+    val generatedSubtitles: List<GeneratedSubtitleEntry> = emptyList(),
+    val activeGeneratedSubtitleId: Long? = null,
     val aiInstalledModelIds: Set<String> = emptySet(),
     val aiDownloadState: AiModelDownloadState = AiModelDownloadState(),
     val aiJobState: AiSubtitleJobState = AiSubtitleJobState(),
@@ -216,6 +324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keyframeScanJob = null
         mediaProbeJob?.cancel()
         mediaProbeJob = viewModelScope.launch {
+            val (cachedSubs, cachedActiveId) = GeneratedSubtitleSessionCache.syncForVideo(uri.toString())
             _uiState.update {
                 it.copy(
                     lastMediaPickSource = source ?: it.lastMediaPickSource,
@@ -226,17 +335,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     validationError = null,
                     aiSubtitlesAutoAdded = false,
                     isAiStudioExpanded = true,
+                    generatedSubtitles = cachedSubs,
+                    activeGeneratedSubtitleId = cachedActiveId,
                     aiJobState = if (it.aiJobState.isRunning) it.aiJobState else AiSubtitleJobState(),
                     aiExportBanner = null
                 )
             }
             try {
                 val info = FfmpegEngine.probeMedia(appContext, uri)
+                val (syncedSubs, syncedActiveId) = GeneratedSubtitleSessionCache.syncForVideo(info.uri.toString())
                 _uiState.update {
                     it.copy(
                         mediaInfo = info,
                         isProbing = false,
-                        probeError = null
+                        probeError = null,
+                        generatedSubtitles = syncedSubs,
+                        activeGeneratedSubtitleId = syncedActiveId
                     )
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -318,6 +432,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SubtitleEmbedMode.SOFTSUB
         }
 
+        val (sessionSubs, sessionActiveId) = if (mode == ProcessingMode.EMBED_SUBTITLES) {
+            GeneratedSubtitleSessionCache.syncForVideo(media.uri.toString())
+        } else {
+            _uiState.value.generatedSubtitles to _uiState.value.activeGeneratedSubtitleId
+        }
+        val restoredSubEntry = if (mode == ProcessingMode.EMBED_SUBTITLES && sessionSubs.isNotEmpty()) {
+            sessionSubs.firstOrNull { it.id == sessionActiveId } ?: sessionSubs.last()
+        } else null
+
         val initialConfig = ModeConfigState(
             mode = mode,
             targetMbInput = defaultTargetMb,
@@ -332,6 +455,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preserveSubtitles = false,
             remuxFormat = RemuxOutputFormat.MP4,
             subtitleEmbedMode = defaultSubEmbedMode,
+            subtitleSourceName = restoredSubEntry?.displayName ?: "",
+            subtitleCues = restoredSubEntry?.cues ?: emptyList(),
             customCommandInput = ""
         )
 
@@ -349,8 +474,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 resolutionTouched = false,
                 isLoadingSubtitle = false,
                 probeError = null,
-                aiSubtitlesAutoAdded = false,
-                isAiStudioExpanded = true,
+                aiSubtitlesAutoAdded = restoredSubEntry != null,
+                isAiStudioExpanded = restoredSubEntry == null,
+                generatedSubtitles = sessionSubs,
+                activeGeneratedSubtitleId = restoredSubEntry?.id ?: sessionActiveId,
                 aiJobState = if (it.aiJobState.isRunning) it.aiJobState else AiSubtitleJobState(),
                 aiExportBanner = null
             )
@@ -833,10 +960,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         state.aiCustomTargetLanguageCode
                     }
+                    state.mediaInfo?.uri?.toString()?.let { GeneratedSubtitleSessionCache.clearActiveSelection(it) }
                     state.copy(
                         isLoadingSubtitle = false,
                         aiSubtitlesAutoAdded = false,
                         aiUseLoadedSubtitleForTranslation = hasCues,
+                        activeGeneratedSubtitleId = null,
                         aiTranslationTarget = restoredTarget,
                         aiCustomTargetLanguageCode = restoredCustomTarget,
                         aiExportBanner = null,
@@ -861,6 +990,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+        }
+    }
+
+    fun selectGeneratedSubtitle(entryId: Long) {
+        val mediaUri = _uiState.value.mediaInfo?.uri?.toString()
+        val match = (if (mediaUri != null) GeneratedSubtitleSessionCache.select(mediaUri, entryId) else null)
+            ?: _uiState.value.generatedSubtitles.firstOrNull { it.id == entryId }
+            ?: return
+        _uiState.update { state ->
+            val cfg = state.activeConfig ?: return@update state
+            state.copy(
+                activeConfig = cfg.copy(
+                    subtitleSourceName = match.displayName,
+                    subtitleCues = match.cues,
+                    subtitleSourceEmbeddedIndex = null
+                ),
+                aiSubtitlesAutoAdded = true,
+                activeGeneratedSubtitleId = match.id,
+                aiExportBanner = null,
+                validationError = null
+            )
         }
     }
 
@@ -916,10 +1066,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         state.aiCustomTargetLanguageCode
                     }
+                    GeneratedSubtitleSessionCache.clearActiveSelection(media.uri.toString())
                     state.copy(
                         isLoadingSubtitle = false,
                         aiSubtitlesAutoAdded = false,
                         aiUseLoadedSubtitleForTranslation = hasCues,
+                        activeGeneratedSubtitleId = null,
                         aiTranslationTarget = restoredTarget,
                         aiCustomTargetLanguageCode = restoredCustomTarget,
                         aiExportBanner = null,
@@ -947,6 +1099,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun syncActiveGeneratedSubtitleCues() {
+        val cur = _uiState.value
+        val activeId = cur.activeGeneratedSubtitleId ?: return
+        val mediaUri = cur.mediaInfo?.uri?.toString() ?: return
+        val updatedCues = cur.activeConfig?.subtitleCues ?: return
+        val updatedEntries = GeneratedSubtitleSessionCache.updateActiveCues(mediaUri, activeId, updatedCues)
+        _uiState.update { it.copy(generatedSubtitles = updatedEntries) }
+    }
+
     fun updateSubtitleCue(
         cueId: Long,
         newText: String,
@@ -970,6 +1131,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             cfg.copy(subtitleCues = finalList)
         }
+        syncActiveGeneratedSubtitleCues()
     }
 
     fun addSubtitleCueAt(timeSec: Double): Long {
@@ -997,6 +1159,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 subtitleCues = nextList
             )
         }
+        syncActiveGeneratedSubtitleCues()
         return nextId
     }
 
@@ -1004,6 +1167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateConfig { cfg ->
             cfg.copy(subtitleCues = cfg.subtitleCues.filterNot { it.id == cueId })
         }
+        syncActiveGeneratedSubtitleCues()
     }
 
     fun toggleAiStudioExpanded() {
@@ -1208,12 +1372,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAiSubtitleGeneration() {
+    fun startAiSubtitleGeneration(translateLoadedSubtitle: Boolean = false) {
         val state = _uiState.value
         val media = state.mediaInfo ?: return
         val curS = AppLanguageController.currentStrings()
         val loadedCues = state.activeConfig?.subtitleCues?.filter { it.text.isNotBlank() }.orEmpty()
-        val isDirectSubtitleTranslation = state.aiUseLoadedSubtitleForTranslation && loadedCues.isNotEmpty()
+        val isDirectSubtitleTranslation = translateLoadedSubtitle && loadedCues.isNotEmpty()
         if (!isDirectSubtitleTranslation && !media.hasAudio) {
             _uiState.update {
                 it.copy(
@@ -1505,17 +1669,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     if (tgtTag != null) "AI_${srcTag}_to_${tgtTag}.srt" else "AI_${srcTag}.srt"
                 }
+                val (updatedEntries, savedEntry) = GeneratedSubtitleSessionCache.append(
+                    uri = media.uri.toString(),
+                    baseDisplayName = sourceLabel,
+                    cues = cues,
+                    sourceLanguage = srcTag.takeUnless { isDirectSubtitleTranslation },
+                    targetLanguage = tgtTag,
+                    isDirectTranslation = isDirectSubtitleTranslation
+                )
 
                 _uiState.update { cur ->
                     val cfg = cur.activeConfig
                     cur.copy(
                         activeConfig = cfg?.copy(
-                            subtitleSourceName = sourceLabel,
+                            subtitleSourceName = savedEntry.displayName,
                             subtitleCues = cues,
                             subtitleSourceEmbeddedIndex = null
                         ),
                         aiSubtitlesAutoAdded = true,
                         isAiStudioExpanded = false,
+                        generatedSubtitles = updatedEntries,
+                        activeGeneratedSubtitleId = savedEntry.id,
                         aiJobState = cur.aiJobState.copy(
                             stage = AiSubtitleStage.COMPLETED,
                             isScreenOpen = true,

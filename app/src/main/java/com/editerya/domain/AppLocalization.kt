@@ -224,6 +224,8 @@ interface AppStrings {
     // Encoder controls
     val codecSectionTitle: String
     val codecSectionSub: (codec: String, bitDepth: String) -> String
+    val codecH264Badge: String
+    val codecH265Badge: String
     val colorBitDepthLabel: String
     val bit8Compatible: String
     val bit8Default: String
@@ -558,6 +560,7 @@ interface AppStrings {
 
     val subSourceCardTitle: String
     val subPickExternalButton: String
+    val subGeneratedListTitle: String
     val subLoadEmbeddedButton: (label: String) -> String
     val subAddManualCueButton: String
     val subStartLineButton: String
@@ -849,6 +852,8 @@ object TurkishStrings : AppStrings {
 
     override val codecSectionTitle = "Video Kodeği & Renk Derinliği"
     override val codecSectionSub: (String, String) -> String = { codec, bitDepth -> "Girdi: $codec · $bitDepth · H.265 çıktılar otomatik -tag:v hvc1 alır" }
+    override val codecH264Badge = "Uyumluluk"
+    override val codecH265Badge = "Kalite"
     override val colorBitDepthLabel = "Renk Bit Derinliği"
     override val bit8Compatible = "8-bit (Uyumlu)"
     override val bit8Default = "8-bit (Varsayılan)"
@@ -1248,6 +1253,7 @@ object TurkishStrings : AppStrings {
 
     override val subSourceCardTitle = "Altyazı Kaynağı"
     override val subPickExternalButton = "Dosya Seç (.srt / .ass / .vtt)"
+    override val subGeneratedListTitle = "Oluşturulan Altyazılar"
     override val subLoadEmbeddedButton: (String) -> String = { label -> "Videodan Al ($label)" }
     override val subAddManualCueButton = "Satır Ekle"
     override val subStartLineButton = "Satır Başlat"
@@ -1397,7 +1403,7 @@ object TurkishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Algılanan Konuşma Parçaları"
     override val aiSubFeedTitleTranslate = "Tamamlanan Çeviriler"
     override val aiSubFeedSubtitle = "Her tamamlanan grupta güncellenir · performansa yük bindirmez"
-    override val aiSubFeedWaitingPlaceholder = "%1 ve %2'de kısa süre beklerse sorun etmeyin: çeviri modeli GPU belleğine yüklenip ilk grubu hazırlıyor, birazdan hızlanacaktır. Tamamlanan çeviriler burada kartlar hâlinde görünecek."
+    override val aiSubFeedWaitingPlaceholder = "%1 ve %2'de takılırsa endişelenmeyin; çeviri modeli GPU belleğine yükleniyor, birazdan hızlanacaktır. Tamamlanan çeviriler burada kaydırılabilir kartlar halinde görünmeye başlayacak."
     override val aiSubFeedLatestBadge = "SON GRUP"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "ALGILANAN · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "ÇEVİRİ · $lang" }
@@ -1540,6 +1546,8 @@ object EnglishStrings : AppStrings {
 
     override val codecSectionTitle = "Video Codec & Bit Depth"
     override val codecSectionSub: (String, String) -> String = { codec, bitDepth -> "Source: $codec · $bitDepth · H.265 outputs automatically include -tag:v hvc1" }
+    override val codecH264Badge = "Compatibility"
+    override val codecH265Badge = "Quality"
     override val colorBitDepthLabel = "Color Bit Depth"
     override val bit8Compatible = "8-bit (Compatible)"
     override val bit8Default = "8-bit (Default)"
@@ -1941,6 +1949,7 @@ object EnglishStrings : AppStrings {
 
     override val subSourceCardTitle = "Subtitle Source"
     override val subPickExternalButton = "Pick File (.srt / .ass / .vtt)"
+    override val subGeneratedListTitle = "Generated Subtitles"
     override val subLoadEmbeddedButton: (String) -> String = { label -> "Import Track ($label)" }
     override val subAddManualCueButton = "Add Line"
     override val subStartLineButton = "Start Line"
@@ -2090,7 +2099,7 @@ object EnglishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Detected Speech Groups"
     override val aiSubFeedTitleTranslate = "Completed Translations"
     override val aiSubFeedSubtitle = "Updates per completed group · zero overhead on inference speed"
-    override val aiSubFeedWaitingPlaceholder = "Don't worry if it pauses briefly at 1% or 2%: the translation model is loading onto the GPU and preparing the first group, and it will speed up shortly. Completed translations will appear here as cards."
+    override val aiSubFeedWaitingPlaceholder = "Don't worry if it pauses at 1% or 2%; the translation model is loading into GPU memory and will speed up shortly. Completed translations will start appearing here as scrollable cards."
     override val aiSubFeedLatestBadge = "LATEST"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "DETECTED · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "TRANSLATION · $lang" }

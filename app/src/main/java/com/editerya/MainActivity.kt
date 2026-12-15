@@ -504,10 +504,11 @@ private fun FFLabAppRoot(
     }
 
     // Optional notification permission for API 33+ AI auto-subtitle progress / live updates
+    var pendingAiDirectTranslate by remember { mutableStateOf(false) }
     val aiNotifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
-        viewModel.startAiSubtitleGeneration()
+        viewModel.startAiSubtitleGeneration(translateLoadedSubtitle = pendingAiDirectTranslate)
     }
 
     // Optional notification permission for API 33+ background AI model downloads
@@ -542,13 +543,14 @@ private fun FFLabAppRoot(
         }
     }
 
-    fun launchAiSubtitleWithNotifCheck() {
+    fun launchAiSubtitleWithNotifCheck(translateLoadedSubtitle: Boolean = false) {
+        pendingAiDirectTranslate = translateLoadedSubtitle
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             aiNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            viewModel.startAiSubtitleGeneration()
+            viewModel.startAiSubtitleGeneration(translateLoadedSubtitle = translateLoadedSubtitle)
         }
     }
 
@@ -743,7 +745,8 @@ private fun FFLabAppRoot(
                                         arrayOf("*/*")
                                     )
                                 },
-                                onStartAiSubtitleClick = { launchAiSubtitleWithNotifCheck() },
+                                onStartAiSubtitleClick = { launchAiSubtitleWithNotifCheck(translateLoadedSubtitle = false) },
+                                onStartTranslateLoadedSubtitleClick = { launchAiSubtitleWithNotifCheck(translateLoadedSubtitle = true) },
                                 onDownloadAiModelsClick = { launchAiDownloadWithNotifCheck() },
                                 onStartClick = { launchEncodingWithNotifCheck() }
                             )

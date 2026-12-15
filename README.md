@@ -20,7 +20,7 @@
 <br/>
 <br/>
 
-<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/latest">Latest Release (Signed APK, SHA-256 &amp; Source Code)</a></sub>
+<sub><a href="https://github.com/Cres246/editerya-media-editor-compressor/releases/latest">Latest Release (Signed APK &amp; Source Code)</a></sub>
 
 </div>
 
