@@ -155,6 +155,7 @@ class SubtitleStudioRobolectricTest {
         composeRule.onNodeWithTag("subtitle_font_ibm_plex_mono").assertExists()
         composeRule.onNodeWithTag("subtitle_size_medium").assertExists()
         composeRule.onNodeWithTag("start_encoding_button").assertExists()
+        composeRule.onNodeWithTag("start_encoding_button").assertIsNotEnabled()
     }
 
     @Test
@@ -187,6 +188,7 @@ class SubtitleStudioRobolectricTest {
             }
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("start_encoding_button").assertIsEnabled()
         // AI style presets, collapsible workflow guide & empty-by-default system prompt box are visible
         composeRule.onNodeWithTag("ai_subtitle_studio_header").assertExists()
         composeRule.onNodeWithTag("ai_subtitle_studio_body").assertExists()

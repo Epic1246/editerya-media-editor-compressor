@@ -782,6 +782,15 @@ object AiSubtitlePlanner {
                 l == "th" || l.contains("thai") -> "th"
                 l == "tr" || l.contains("turkish") -> "tr"
                 l == "en" || l.contains("english") -> "en"
+                l == "de" || l.contains("german") -> "de"
+                l == "fr" || l.contains("french") -> "fr"
+                l == "es" || l.contains("spanish") -> "es"
+                l == "it" || l.contains("italian") -> "it"
+                l == "pt" || l.contains("portuguese") -> "pt"
+                l == "ru" || l.contains("russian") -> "ru"
+                l == "nl" || l.contains("dutch") -> "nl"
+                l == "pl" || l.contains("polish") -> "pl"
+                l == "uk" || l.contains("ukrainian") -> "uk"
                 else -> null
             }
         }
@@ -1033,8 +1042,9 @@ object AiSubtitlePlanner {
 
     /**
      * Resolves the winning Asian/MENA specialist language from Qwen3-ASR's per-clip probe results.
-     * Wins when specialist clips cover at least half of all probed clips (or >= 2 clips and >= half
-     * of non-empty clips on bilingual intro videos), choosing the most frequent specialist language.
+     * Any clip containing verified Asian/MENA specialist words wins even when other clips in the
+     * video contain English speech (since Qwen3-ASR natively understands both English and Asian/MENA
+     * languages, whereas Parakeet Ultra cannot transcribe Asian/MENA scripts at all).
      */
     fun resolveQwen3AutoProbeWinner(
         clipDetectedCodes: List<String?>,
@@ -1043,12 +1053,155 @@ object AiSubtitlePlanner {
         if (totalClips <= 0 || clipDetectedCodes.isEmpty()) return null
         val specialistVotes = clipDetectedCodes.filterNotNull().filter { isQwen3SpecialistLang(it) }
         if (specialistVotes.isEmpty()) return null
-        val nonNullVotes = clipDetectedCodes.count { it != null }.coerceAtLeast(1)
-        val hasMajority = specialistVotes.size * 2 >= totalClips ||
-            (specialistVotes.size >= 2 && specialistVotes.size * 2 >= nonNullVotes)
-        if (!hasMajority) return null
         return specialistVotes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
             ?: specialistVotes.first()
+    }
+
+    data class QwenAutoProbeDecision(
+        val targetEngine: AiAsrEngine?,
+        val detectedLangCode: String?,
+        val hasMixedEnglish: Boolean = false,
+        val needsBalbalVerification: Boolean = false
+    )
+
+    private val QWEN_EUROPEAN_LANG_CODES = setOf(
+        "de", "fr", "es", "it", "pt", "ru", "nl", "pl", "uk", "sv", "da", "fi", "cs", "el", "hu", "ro"
+    )
+
+    private fun detectNonLatinSpecialistScriptCode(text: String): String? {
+        var jpCount = 0
+        var koCount = 0
+        var hanCount = 0
+        var arCount = 0
+        var hiCount = 0
+        var thCount = 0
+        for (ch in text) {
+            when (ch.code) {
+                in 0x3040..0x30FF -> jpCount++
+                in 0xAC00..0xD7AF -> koCount++
+                in 0x4E00..0x9FFF -> hanCount++
+                in 0x0600..0x06FF -> arCount++
+                in 0x0900..0x097F -> hiCount++
+                in 0x0E00..0x0E7F -> thCount++
+            }
+        }
+        return when {
+            jpCount >= 2 || (jpCount >= 1 && hanCount >= 1) -> "ja"
+            koCount >= 2 -> "ko"
+            hanCount >= 2 -> "zh"
+            arCount >= 2 -> "ar"
+            hiCount >= 2 -> "hi"
+            thCount >= 2 -> "th"
+            else -> null
+        }
+    }
+
+    /**
+     * Specialist-priority `AUTO_ALL` decision from Qwen3-ASR probe clips `(detectedLangCode, cleanedText)`:
+     * 1. **Any** clip containing Asian/MENA specialist words or explicit Qwen3 specialist language tag
+     *    (`ja/ko/zh/yue/ar/fa/hi/id/ms/vi/th`) immediately selects [AiAsrEngine.QWEN3_ASR], even if
+     *    other clips contain English words (marks [QwenAutoProbeDecision.hasMixedEnglish] so bilingual
+     *    videos keep per-utterance auto language instead of forcing a single language option).
+     * 2. **Any** clip containing Turkish (`tr` tag or clear Turkish words/diacritics) immediately
+     *    selects [AiAsrEngine.BALBAL_MANAS_TR], even if English words are also present.
+     * 3. Only when ZERO specialist Asian/MENA or Turkish words exist across all probed clips does
+     *    routing proceed to [AiAsrEngine.PARAKEET_ULTRA] (with Balbal verification if Qwen3 returned
+     *    ambiguous/untagged Latin speech).
+     */
+    fun resolveSpecialistAutoRouteFromQwenProbe(
+        clipResults: List<Pair<String?, String>>
+    ): QwenAutoProbeDecision {
+        if (clipResults.isEmpty()) {
+            return QwenAutoProbeDecision(
+                targetEngine = null,
+                detectedLangCode = null,
+                needsBalbalVerification = true
+            )
+        }
+
+        val specialistVotes = mutableListOf<String>()
+        var turkishClipHits = 0
+        var englishClipHits = 0
+        var europeanClipHits = 0
+        val combinedTextBuilder = StringBuilder()
+
+        for ((rawCode, rawText) in clipResults) {
+            val clean = rawText.trim()
+            if (clean.isNotEmpty()) {
+                if (combinedTextBuilder.isNotEmpty()) combinedTextBuilder.append(' ')
+                combinedTextBuilder.append(clean)
+            }
+            val normCode = rawCode?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val scriptCode = detectNonLatinSpecialistScriptCode(clean)
+
+            when {
+                scriptCode != null -> specialistVotes.add(scriptCode)
+                normCode != null && isQwen3SpecialistLang(normCode) && clean.length >= 2 -> {
+                    specialistVotes.add(normCode)
+                }
+            }
+
+            val trScore = scoreTurkishText(clean)
+            val uniqueTrDiacritics = clean.count { it in "ğĞşŞıİ" }
+            val isTurkishClip = (normCode == "tr" && clean.length >= 2) ||
+                trScore >= 0.45 ||
+                (uniqueTrDiacritics >= 2 && trScore >= 0.25)
+            if (isTurkishClip) {
+                turkishClipHits++
+            }
+
+            if (normCode == "en" || isStrongEnglishAutoProbeClip(clean)) {
+                englishClipHits++
+            } else if (normCode != null && normCode in QWEN_EUROPEAN_LANG_CODES) {
+                europeanClipHits++
+            }
+        }
+
+        // Priority 1: ANY Asian/MENA specialist speech -> Qwen3-ASR (even if English is also spoken)
+        if (specialistVotes.isNotEmpty()) {
+            val winnerLang = specialistVotes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+                ?: specialistVotes.first()
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.QWEN3_ASR,
+                detectedLangCode = winnerLang,
+                hasMixedEnglish = englishClipHits > 0
+            )
+        }
+
+        // Priority 2: ANY Turkish speech -> Balbal-v2-Manas (even if English is also spoken)
+        if (turkishClipHits > 0) {
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.BALBAL_MANAS_TR,
+                detectedLangCode = "tr",
+                hasMixedEnglish = englishClipHits > 0
+            )
+        }
+
+        // Priority 3: Pure English or confirmed European -> Parakeet Ultra
+        val combined = combinedTextBuilder.toString()
+        val confirmedPureEnglish = englishClipHits >= 2 ||
+            (englishClipHits >= 1 && europeanClipHits == 0 && looksLikeEnglishText(combined))
+        if (confirmedPureEnglish) {
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.PARAKEET_ULTRA,
+                detectedLangCode = "en",
+                needsBalbalVerification = false
+            )
+        }
+        if (europeanClipHits > 0) {
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.PARAKEET_ULTRA,
+                detectedLangCode = "eu",
+                needsBalbalVerification = false
+            )
+        }
+
+        // Ambiguous/untagged Latin speech: verify with Balbal before falling back to Parakeet
+        return QwenAutoProbeDecision(
+            targetEngine = AiAsrEngine.PARAKEET_ULTRA,
+            detectedLangCode = if (looksLikeEnglishText(combined)) "en" else "eu",
+            needsBalbalVerification = true
+        )
     }
 
     /**

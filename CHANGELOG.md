@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.4.29
+- **Specialist-Priority Qwen3-First `AUTO` ASR Routing (`AiSubtitlePlanner`, `RemoteAiSubtitleService`):**
+  - Reordered `AUTO_ALL` probing to run **Qwen3-ASR 0.6B first** across 5 timeline-stratified clips (`resolveSpecialistAutoRouteFromQwenProbe`), ensuring that if **any** probed clip contains Asian/MENA specialist speech (`ja/ko/zh/yue/ar/fa/hi/id/ms/vi/th`) or Turkish (`tr` tag or Turkish words/diacritics), routing immediately picks **`Qwen3-ASR`** or **`Balbal-v2-Manas`** even when the video also includes English words or intros (leaving per-utterance auto language active on bilingual clips so both English and Japanese/Asian utterances transcribe accurately). Parakeet Ultra is selected only when zero Asian/MENA or Turkish speech is detected.
+- **Subtitle Studio Start Guard & Auto-Scroll to Model Download Bar (`ModeConfigScreen`, `AiSubtitleStudioCard`):**
+  - Disabled and visually dimmed `"İşlemi Başlat"` (`start_encoding_button`) in `EMBED_SUBTITLES` whenever `subtitleCues` is empty, automatically enabling it as soon as subtitles are loaded or the first manual cue box is added.
+  - Added smooth automatic scrolling (`LazyListState` + `BringIntoViewRequester`) straight to the model download progress bar when tapping `"Modelleri İndir"`.
+
 ## v2.4.28
 - **Hardware 2-Pass ABR H.264 Rate Control & Zero-Overshoot Budget Lock (`DirectMediaCodecTranscoder`, `Media3TurboEngine`):**
   - Added an ultra-fast GPU-downscaled (`<= 640px` 16-aligned, zero disk I/O) hardware Pass 1 complexity & scene-cut profiler (`runHardwarePass1ComplexityScan`) paired with `HardwareTwoPassRateController` (`qcomp = 0.60` per-second allocation, real-time 0.5 s `PARAMETER_KEY_VIDEO_BITRATE` closed-loop feedback, live hardware `emaGain` calibration, and scene-cut `PARAMETER_KEY_REQUEST_SYNC_FRAME` triggers) routed as Tier 1 for non-Hardsub 8-bit H.264 Target-Size encodes with Tier 2 Media3 fallback.

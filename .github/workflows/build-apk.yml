@@ -3,8 +3,8 @@ name: Android APK Build & Release
 # Sadece aşağıdaki 3 satırı istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.28"
-  SURUM_BASLIGI: "Editerya v2.4.28"
+  SURUM_ETIKETI: "v2.4.29"
+  SURUM_BASLIGI: "Editerya v2.4.29"
 
 on:
   push:
@@ -443,11 +443,11 @@ jobs:
           files: |
             dist/${{ env.APK_ADI }}
 
-      - name: Eski Surumu Sil (v2.4.27)
+      - name: Eski Surumu Sil (v2.4.28)
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          ESKI_ETIKET: "v2.4.27"
+          ESKI_ETIKET: "v2.4.28"
         run: |
           if [ -n "${ESKI_ETIKET}" ] && [ "${ESKI_ETIKET}" != "${{ env.SURUM_ETIKETI }}" ]; then
             if gh release view "${ESKI_ETIKET}" --repo "${{ github.repository }}" >/dev/null 2>&1; then

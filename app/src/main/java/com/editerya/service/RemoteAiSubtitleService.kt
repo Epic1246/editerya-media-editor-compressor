@@ -1728,83 +1728,93 @@ class RemoteAiSubtitleService : Service() {
             AiAsrEngine.AUTO_ALL -> {
                 val probeClips = selectAutoProbeClips(wavFile, wavInfo, vadSegments)
                 if (probeClips.isEmpty()) {
-                    return loadParakeetUltraSession(workDir, asrThreads, "en", resolveLocation, ownedHandles)
+                    return loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
                         ?: loadBalbalManasSession(workDir, asrThreads, resolveLocation, ownedHandles)
-                        ?: loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
+                        ?: loadParakeetUltraSession(workDir, asrThreads, "en", resolveLocation, ownedHandles)
                 }
 
-                // Probe 1: Parakeet Ultra (fast English & European probe across stratified clips)
-                val pkSession = loadParakeetUltraSession(workDir, asrThreads, "en", resolveLocation, ownedHandles)
-                val parakeetClipTexts = ArrayList<String>(probeClips.size)
-                var parakeetSample = ""
-                if (pkSession != null) {
-                    val sb = StringBuilder()
-                    for (clip in probeClips) {
-                        val decoded = pkSession.decodeClip(clip)
-                        val cleaned = AiSubtitlePlanner.cleanAsrTranscript(decoded.text).orEmpty()
-                        parakeetClipTexts.add(cleaned)
-                        if (cleaned.isNotEmpty()) {
-                            if (sb.isNotEmpty()) sb.append(' ')
-                            sb.append(cleaned)
-                        }
-                    }
-                    parakeetSample = sb.toString()
-                    if (AiSubtitlePlanner.hasStrongEnglishAutoProbeConsensus(parakeetClipTexts)) {
-                        return pkSession
-                    }
-                    runCatching { pkSession.close() }
-                }
-
-                // Probe 2: Balbal-v2-Manas (dedicated Turkish probe vs Parakeet sample)
-                val balbalSession = loadBalbalManasSession(workDir, asrThreads, resolveLocation, ownedHandles)
-                if (balbalSession != null) {
-                    val sb = StringBuilder()
-                    for (clip in probeClips) {
-                        val decoded = balbalSession.decodeClip(clip)
-                        AiSubtitlePlanner.cleanAsrTranscript(decoded.text)?.let {
-                            if (sb.isNotEmpty()) sb.append(' ')
-                            sb.append(it)
-                        }
-                    }
-                    val balbalSample = sb.toString()
-                    val (winnerEngine, _) = AiSubtitlePlanner.chooseAutoAsrBetweenBalbalAndParakeet(
-                        balbalSample = balbalSample,
-                        parakeetSample = parakeetSample
-                    )
-                    if (winnerEngine == AiAsrEngine.BALBAL_MANAS_TR) {
-                        return balbalSession
-                    }
-                    runCatching { balbalSession.close() }
-                }
-
-                // Probe 3: Qwen3-ASR 0.6B (Asian & MENA auto-ID probe across stratified clips)
+                // Probe 1 (Specialist-Priority): Run Qwen3-ASR 0.6B FIRST across stratified clips.
+                // Because Qwen3-ASR natively understands Asian/MENA, Turkish, AND English, any clip
+                // containing Asian/MENA or Turkish speech immediately routes to Qwen3-ASR or
+                // Balbal-v2-Manas even when the video also contains English words/intros (preventing
+                // Parakeet Ultra from ever hijacking bilingual Japanese/Korean/Chinese/Turkish videos).
+                var qwenDecision: AiSubtitlePlanner.QwenAutoProbeDecision? = null
+                var qwenFallbackSample = ""
                 val qwenSession = loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
                 if (qwenSession != null) {
-                    val qwenClipCodes = ArrayList<String?>(probeClips.size)
+                    val clipResults = ArrayList<Pair<String?, String>>(probeClips.size)
+                    val sampleSb = StringBuilder()
                     for (clip in probeClips) {
                         val decoded = qwenSession.decodeClip(clip)
-                        qwenClipCodes.add(
-                            AiSubtitlePlanner.extractQwen3DetectedLangCode(decoded.lang, decoded.text)
-                        )
+                        val code = AiSubtitlePlanner.extractQwen3DetectedLangCode(decoded.lang, decoded.text)
+                        val cleaned = AiSubtitlePlanner.cleanAsrTranscript(decoded.text).orEmpty()
+                        clipResults.add(code to cleaned)
+                        if (cleaned.isNotEmpty()) {
+                            if (sampleSb.isNotEmpty()) sampleSb.append(' ')
+                            sampleSb.append(cleaned)
+                        }
                     }
-                    val winnerLang = AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
-                        clipDetectedCodes = qwenClipCodes,
-                        totalClips = probeClips.size
-                    )
-                    if (winnerLang != null) {
-                        val langOpt = AiSubtitlePlanner.resolveQwen3AsrLanguageOption(winnerLang)
+                    qwenFallbackSample = sampleSb.toString()
+                    val decision = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(clipResults)
+                    qwenDecision = decision
+                    if (decision.targetEngine == AiAsrEngine.QWEN3_ASR && decision.detectedLangCode != null) {
                         if (qwenSession is SherpaAsrSession) {
-                            qwenSession.detectedLangCode = winnerLang
-                            qwenSession.streamLanguageOption = langOpt
+                            qwenSession.detectedLangCode = decision.detectedLangCode
+                            // Keep per-utterance auto language on bilingual (e.g. JP+EN) videos so
+                            // English phrases transcribe cleanly alongside Japanese; lock language
+                            // when all probed clips are monolingual specialist speech.
+                            qwenSession.streamLanguageOption = if (decision.hasMixedEnglish) {
+                                null
+                            } else {
+                                AiSubtitlePlanner.resolveQwen3AsrLanguageOption(decision.detectedLangCode)
+                            }
                         }
                         return qwenSession
                     }
                     runCatching { qwenSession.close() }
                 }
 
-                // Non-English European (or mild English fallback) -> Parakeet Ultra
-                val fallbackLang = if (AiSubtitlePlanner.looksLikeEnglishText(parakeetSample)) "en" else "eu"
-                loadParakeetUltraSession(workDir, asrThreads, fallbackLang, resolveLocation, ownedHandles)
+                // Priority 2: Direct Turkish route to Balbal-v2-Manas (even when mixed with English)
+                if (qwenDecision?.targetEngine == AiAsrEngine.BALBAL_MANAS_TR) {
+                    loadBalbalManasSession(workDir, asrThreads, resolveLocation, ownedHandles)?.let {
+                        return it
+                    }
+                }
+
+                // Optional Balbal verification when Qwen3 wasn't available or returned ambiguous Latin
+                if (qwenDecision == null || qwenDecision.needsBalbalVerification) {
+                    val balbalSession = loadBalbalManasSession(workDir, asrThreads, resolveLocation, ownedHandles)
+                    if (balbalSession != null) {
+                        val sb = StringBuilder()
+                        var anyTurkishClip = false
+                        for (clip in probeClips) {
+                            val decoded = balbalSession.decodeClip(clip)
+                            AiSubtitlePlanner.cleanAsrTranscript(decoded.text)?.let { cleaned ->
+                                if (sb.isNotEmpty()) sb.append(' ')
+                                sb.append(cleaned)
+                                val trScore = AiSubtitlePlanner.scoreTurkishText(cleaned)
+                                val uniqueTrChars = cleaned.count { it in "ğĞşŞıİ" }
+                                if (trScore >= 0.50 && uniqueTrChars >= 2) {
+                                    anyTurkishClip = true
+                                }
+                            }
+                        }
+                        val balbalSample = sb.toString()
+                        val (winnerEngine, _) = AiSubtitlePlanner.chooseAutoAsrBetweenBalbalAndParakeet(
+                            balbalSample = balbalSample,
+                            parakeetSample = qwenFallbackSample
+                        )
+                        if (anyTurkishClip || winnerEngine == AiAsrEngine.BALBAL_MANAS_TR) {
+                            return balbalSession
+                        }
+                        runCatching { balbalSession.close() }
+                    }
+                }
+
+                // Priority 3: Pure English / European (zero Asian/MENA or Turkish speech) -> Parakeet Ultra
+                val finalParakeetLang = qwenDecision?.detectedLangCode
+                    ?: if (AiSubtitlePlanner.looksLikeEnglishText(qwenFallbackSample)) "en" else "eu"
+                loadParakeetUltraSession(workDir, asrThreads, finalParakeetLang, resolveLocation, ownedHandles)
                     ?: loadBalbalManasSession(workDir, asrThreads, resolveLocation, ownedHandles)
                     ?: loadQwen3AsrSession(workDir, asrThreads, null, null, resolveLocation, ownedHandles)
             }

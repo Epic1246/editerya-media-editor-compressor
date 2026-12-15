@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +30,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -59,6 +62,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -110,7 +116,7 @@ import com.editerya.ui.theme.MonoCodeStyle
 import com.editerya.ui.theme.MonoLabelStyle
 import com.editerya.ui.theme.SpaceGroteskFontFamily
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun ModeConfigScreen(
     media: MediaInfo,
@@ -135,6 +141,20 @@ fun ModeConfigScreen(
     val vmUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
+    val listState = rememberLazyListState()
+    val scrollScope = rememberCoroutineScope()
+    val downloadBarRequester = remember { BringIntoViewRequester() }
+    val handleDownloadAiModelsClick: () -> Unit = {
+        onDownloadAiModelsClick()
+        scrollScope.launch {
+            if (listState.firstVisibleItemIndex > 0) {
+                listState.animateScrollToItem(0)
+            }
+            delay(80L)
+            runCatching { downloadBarRequester.bringIntoView() }
+        }
+    }
+    val canStartEncoding = config.mode != ProcessingMode.EMBED_SUBTITLES || config.subtitleCues.isNotEmpty()
     val trimScrubState = remember(media.uri) { TrimScrubState() }
     val customCommandPreviewPlan = remember(media, config.mode, config.customCommandInput, strings) {
         if (config.mode == ProcessingMode.CUSTOM_COMMAND) {
@@ -261,7 +281,7 @@ fun ModeConfigScreen(
                             uiState = vmUiState,
                             onStartGenerateClick = onStartAiSubtitleClick,
                             onStartTranslateLoadedClick = onStartTranslateLoadedSubtitleClick,
-                            onDownloadModelsClick = onDownloadAiModelsClick,
+                            onDownloadModelsClick = handleDownloadAiModelsClick,
                             modifier = Modifier
                                 .padding(bottom = 8.dp)
                                 .testTag("ai_pinned_bottom_actions")
@@ -270,6 +290,7 @@ fun ModeConfigScreen(
 
                     Button(
                         onClick = onStartClick,
+                        enabled = canStartEncoding,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp)
@@ -277,7 +298,9 @@ fun ModeConfigScreen(
                         shape = MaterialTheme.shapes.small,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                            disabledContentColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.55f)
                         )
                     ) {
                         Icon(
@@ -296,6 +319,7 @@ fun ModeConfigScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
@@ -798,8 +822,9 @@ fun ModeConfigScreen(
                             viewModel = viewModel,
                             onStartGenerateClick = onStartAiSubtitleClick,
                             onStartTranslateLoadedClick = onStartTranslateLoadedSubtitleClick,
-                            onDownloadModelsClick = onDownloadAiModelsClick,
-                            showInlineActionButtons = false
+                            onDownloadModelsClick = handleDownloadAiModelsClick,
+                            showInlineActionButtons = false,
+                            downloadProgressBringIntoViewRequester = downloadBarRequester
                         )
                     }
                     item(key = "embed_sub_studio") {

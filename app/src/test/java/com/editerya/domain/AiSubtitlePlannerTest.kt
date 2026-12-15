@@ -921,6 +921,67 @@ class AiSubtitlePlannerTest {
                 totalClips = 5
             )
         )
+
+        // Specialist-priority Qwen3-first routing:
+        // 1) Even 1 Japanese clip among 4 English clips MUST pick Qwen3-ASR (with hasMixedEnglish = true)
+        val mixedJpEn = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "en" to "Hey hello everyone welcome back to the stream",
+                "en" to "Today we are playing this new game together",
+                "en" to "Wait a second let me check the audio",
+                "ja" to "こんにちはみんな、今日もよろしくね",
+                "en" to "Okay let's go right now"
+            )
+        )
+        assertEquals(AiAsrEngine.QWEN3_ASR, mixedJpEn.targetEngine)
+        assertEquals("ja", mixedJpEn.detectedLangCode)
+        assertTrue("Bilingual JP+EN clip must set hasMixedEnglish=true", mixedJpEn.hasMixedEnglish)
+
+        // 2) Pure Japanese video picks Qwen3-ASR with hasMixedEnglish = false
+        val pureJp = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "ja" to "今日はすごい動画を作りました",
+                "ja" to "ぜひ最後まで見てくださいね"
+            )
+        )
+        assertEquals(AiAsrEngine.QWEN3_ASR, pureJp.targetEngine)
+        assertEquals("ja", pureJp.detectedLangCode)
+        assertFalse(pureJp.hasMixedEnglish)
+
+        // 3) Even 1 Turkish clip among English clips MUST pick Balbal-v2-Manas
+        val mixedTrEn = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "en" to "Welcome back to the benchmark test",
+                "en" to "Here is the GPU frame rate result",
+                "tr" to "Arkadaşlar bugün performans testini yapıyoruz ve sonuçlar çok güzel",
+                "en" to "Thank you for watching"
+            )
+        )
+        assertEquals(AiAsrEngine.BALBAL_MANAS_TR, mixedTrEn.targetEngine)
+        assertEquals("tr", mixedTrEn.detectedLangCode)
+
+        // 4) Pure English (0 Asian/MENA/Turkish words) routes directly to Parakeet Ultra without Balbal check
+        val pureEn = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "en" to "Welcome back everyone to another tutorial video",
+                "en" to "Today we will test the encoding speed and quality",
+                "en" to "Let's compare the results side by side"
+            )
+        )
+        assertEquals(AiAsrEngine.PARAKEET_ULTRA, pureEn.targetEngine)
+        assertEquals("en", pureEn.detectedLangCode)
+        assertFalse(pureEn.needsBalbalVerification)
+
+        // 5) Pure German routes directly to Parakeet Ultra ("eu") without Balbal check
+        val pureDe = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "de" to "Hallo zusammen und willkommen zu diesem neuen Video",
+                "de" to "Heute testen wir die neue Version der Anwendung"
+            )
+        )
+        assertEquals(AiAsrEngine.PARAKEET_ULTRA, pureDe.targetEngine)
+        assertEquals("eu", pureDe.detectedLangCode)
+        assertFalse(pureDe.needsBalbalVerification)
     }
 }
 
