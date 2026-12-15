@@ -2208,9 +2208,9 @@ internal object DirectMediaCodecTranscoder {
 
             if (usesYuvSampler && yuvMatrixHandle >= 0) {
                 val matrix = if (activeFullRange) {
-                    BT2020_FULL_RANGE_YUV_TO_RGB
+                    HdrSdrColorScience.BT2020_FULL_RANGE_YUV_TO_RGB
                 } else {
-                    BT2020_LIMITED_RANGE_YUV_TO_RGB
+                    HdrSdrColorScience.BT2020_LIMITED_RANGE_YUV_TO_RGB
                 }
                 GLES20.glUniformMatrix3fv(yuvMatrixHandle, 1, false, matrix, 0)
                 if (yuvOffsetHandle >= 0) {
@@ -2252,18 +2252,6 @@ internal object DirectMediaCodecTranscoder {
         }
 
         companion object {
-            // ITU-R BT.2020 YUV -> RGB column-major matrices (matching Media3 DefaultShaderProgram)
-            private val BT2020_FULL_RANGE_YUV_TO_RGB = floatArrayOf(
-                1.0000f, 1.0000f, 1.0000f,
-                0.0000f, -0.1646f, 1.8814f,
-                1.4746f, -0.5714f, 0.0000f
-            )
-            private val BT2020_LIMITED_RANGE_YUV_TO_RGB = floatArrayOf(
-                1.1689f, 1.1689f, 1.1689f,
-                0.0000f, -0.1881f, 2.1502f,
-                1.6853f, -0.6530f, 0.0000f
-            )
-
             private const val VERTEX_SHADER = """
                 uniform mat4 uMVPMatrix;
                 uniform mat4 uSTMatrix;
@@ -2336,181 +2324,6 @@ internal object DirectMediaCodecTranscoder {
                 }
             """.trimIndent()
 
-            /**
-             * Shared Studio ITU-R BT.2390-9 + Soft BT.2020->BT.709 Gamut Compression +
-             * Stevens/Hunt Perceptual Contrast & Saturation + Exact BT.709 OETF + Bitrate-Adaptive IGN Dither
-             * GLSL body (identical math to [HdrSdrColorScience]).
-             */
-            private const val STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS = """
-                const mat3 BT2020_TO_BT709 = mat3(
-                    1.6604910, -0.1245505, -0.0181508,
-                   -0.5876411,  1.1328999, -0.1005789,
-                   -0.0728499, -0.0083494,  1.1187297
-                );
-                const vec3 LUMA_2020 = vec3(0.26270021, 0.67799807, 0.05930172);
-                const vec3 LUMA_709  = vec3(0.21263901, 0.71516868, 0.07219232);
-                const float SDR_WHITE_NITS = 203.0;
-
-                float pqOetfScalar(float nits) {
-                    const float m1 = 2610.0 / 16384.0;
-                    const float m2 = (2523.0 / 4096.0) * 128.0;
-                    const float c1 = 3424.0 / 4096.0;
-                    const float c2 = (2413.0 / 4096.0) * 32.0;
-                    const float c3 = (2392.0 / 4096.0) * 32.0;
-                    float y = clamp(nits / 10000.0, 0.0, 1.0);
-                    float ym1 = pow(max(y, 0.0), m1);
-                    return pow(max((c1 + c2 * ym1) / (1.0 + c3 * ym1), 0.0), m2);
-                }
-
-                float pqEotfScalar(float e) {
-                    const float m1 = 2610.0 / 16384.0;
-                    const float m2 = (2523.0 / 4096.0) * 128.0;
-                    const float c1 = 3424.0 / 4096.0;
-                    const float c2 = (2413.0 / 4096.0) * 32.0;
-                    const float c3 = (2392.0 / 4096.0) * 32.0;
-                    float ep = pow(clamp(e, 0.0, 1.0), 1.0 / m2);
-                    float num = max(ep - c1, 0.0);
-                    float den = max(c2 - c3 * ep, 1e-6);
-                    return 10000.0 * pow(num / den, 1.0 / m1);
-                }
-
-                vec3 pqEotfRgbNits(vec3 pq) {
-                    return vec3(pqEotfScalar(pq.r), pqEotfScalar(pq.g), pqEotfScalar(pq.b));
-                }
-
-                float hlgInvOetfScalar(float e) {
-                    const float a = 0.17883277;
-                    const float b = 0.28466892;
-                    const float c = 0.55991073;
-                    float v = clamp(e, 0.0, 1.0);
-                    return (v <= 0.5) ? (v * v / 3.0) : ((exp((v - c) / a) + b) / 12.0);
-                }
-
-                vec3 hlgEotfRgbNits(vec3 hlg) {
-                    vec3 s = vec3(hlgInvOetfScalar(hlg.r), hlgInvOetfScalar(hlg.g), hlgInvOetfScalar(hlg.b));
-                    float ys = dot(s, LUMA_2020);
-                    float gain = 1000.0 * pow(max(ys, 1e-6), 0.2);
-                    return s * gain;
-                }
-
-                float bt709EotfScalar(float e) {
-                    float v = clamp(e, 0.0, 1.0);
-                    return (v < 0.081) ? (v / 4.5) : pow((v + 0.099) / 1.099, 1.0 / 0.45);
-                }
-
-                float bt709OetfScalar(float l) {
-                    float v = clamp(l, 0.0, 1.0);
-                    return (v < 0.018) ? (4.5 * v) : (1.099 * pow(v, 0.45) - 0.099);
-                }
-
-                vec3 bt709OetfRgb(vec3 lin) {
-                    return vec3(bt709OetfScalar(lin.r), bt709OetfScalar(lin.g), bt709OetfScalar(lin.b));
-                }
-
-                float bt2390Normalized(float valNits, float peakNits) {
-                    if (valNits <= 1e-5) return 0.0;
-                    float safePeak = max(peakNits, SDR_WHITE_NITS + 50.0);
-                    float maxLum = pqOetfScalar(safePeak);
-                    float maxOut = pqOetfScalar(SDR_WHITE_NITS);
-                    float e1 = min(1.0, pqOetfScalar(valNits) / max(maxLum, 1e-6));
-                    float maxL = maxOut / max(maxLum, 1e-6);
-                    float ks = 1.5 * maxL - 0.5;
-                    float e2 = e1;
-                    if (e1 >= ks) {
-                        float t = (e1 - ks) / max(1.0 - ks, 1e-6);
-                        float t2 = t * t;
-                        float t3 = t2 * t;
-                        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-                           + (t3 - 2.0 * t2 + t) * (1.0 - ks)
-                           + (-2.0 * t3 + 3.0 * t2) * maxL;
-                    }
-                    return clamp(pqEotfScalar(e2 * maxLum) / SDR_WHITE_NITS, 0.0, 1.0);
-                }
-
-                float ign(vec2 p) {
-                    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-                    return fract(magic.z * fract(dot(p, magic.xy)));
-                }
-
-                vec3 applyTriangularDither(vec3 c, float strength) {
-                    if (strength <= 0.01) return clamp(c, 0.0, 1.0);
-                    float n1 = ign(gl_FragCoord.xy);
-                    float n2 = ign(gl_FragCoord.xy + vec2(5.588238, 11.176476));
-                    float d = ((n1 + n2 - 1.0) / 255.0) * strength;
-                    return clamp(c + vec3(d), 0.0, 1.0);
-                }
-
-                vec3 mapStudioColorToBt709Sdr(vec3 elecRgb2020, int mode, float peakNits, float ditherStrength) {
-                    if (mode == 3) {
-                        // Wide-gamut BT.2020 SDR (BT.709 transfer) -> BT.709 SDR
-                        vec3 lin2020 = vec3(bt709EotfScalar(elecRgb2020.r), bt709EotfScalar(elecRgb2020.g), bt709EotfScalar(elecRgb2020.b));
-                        vec3 c7 = BT2020_TO_BT709 * lin2020;
-                        float y7 = max(0.0, dot(c7, LUMA_709));
-                        float lo = min(c7.r, min(c7.g, c7.b));
-                        if (lo < 0.0 && y7 > 1e-5) {
-                            float tLuma = y7 / max(y7 - lo, 1e-5);
-                            float t = 0.55 * tLuma + 0.45;
-                            c7 = max(vec3(0.0), vec3(y7) + (c7 - vec3(y7)) * t);
-                        } else {
-                            c7 = max(vec3(0.0), c7);
-                        }
-                        float hi = max(c7.r, max(c7.g, c7.b));
-                        if (hi > 1.0) {
-                            c7 /= hi;
-                        }
-                        return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
-                    }
-
-                    // HDR PQ (mode == 1) or HLG (mode == 2) -> Studio BT.2390-9 SDR
-                    vec3 rgbNits = (mode == 2) ? hlgEotfRgbNits(elecRgb2020) : pqEotfRgbNits(elecRgb2020);
-                    float m2020 = max(rgbNits.r, max(rgbNits.g, rgbNits.b));
-                    if (m2020 <= 1e-5) {
-                        return vec3(0.0);
-                    }
-                    float y2020 = dot(rgbNits, LUMA_2020);
-                    float metric = 0.50 * y2020 + 0.50 * m2020;
-                    float metricOut = bt2390Normalized(metric, peakNits);
-                    vec3 tm = rgbNits * (metricOut / max(metric, 1e-5));
-
-                    vec3 c7 = BT2020_TO_BT709 * tm;
-                    float y7 = max(0.0, dot(c7, LUMA_709));
-
-                    // Step 1: Soft negative-channel gamut mapping preserving vivid chroma
-                    float lo = min(c7.r, min(c7.g, c7.b));
-                    if (lo < 0.0 && y7 > 1e-5) {
-                        float tLuma = y7 / max(y7 - lo, 1e-5);
-                        float t = 0.55 * tLuma + 0.45;
-                        c7 = max(vec3(0.0), vec3(y7) + (c7 - vec3(y7)) * t);
-                    } else {
-                        c7 = max(vec3(0.0), c7);
-                    }
-
-                    // Step 2: Hue-preserving highlight rolloff (crimson stays red, never salmon/pink)
-                    float hi = max(c7.r, max(c7.g, c7.b));
-                    if (hi > 1.0) {
-                        float desatT = clamp((hi - 1.5) * 0.25, 0.0, 0.35);
-                        vec3 sc = c7 / hi;
-                        float ySc = min(1.0, dot(sc, LUMA_709));
-                        c7 = mix(sc, vec3(1.0), desatT * ySc);
-                    }
-
-                    // Step 3: Stevens/Hunt perceptual contrast & saturation compensation
-                    float y7c = clamp(dot(c7, LUMA_709), 0.0, 1.0);
-                    if (y7c > 1e-5) {
-                        float yPow = pow(y7c, 1.06);
-                        float yBoost = clamp((yPow * 1.08) / (1.0 + 0.08 * yPow), 0.0, 1.0);
-                        c7 *= (yBoost / y7c);
-                        c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.12);
-                        float hi2 = max(c7.r, max(c7.g, c7.b));
-                        if (hi2 > 1.0) {
-                            c7 /= hi2;
-                        }
-                    }
-
-                    return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
-                }
-            """
-
             private val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3 = """
                 #version 300 es
                 #extension GL_OES_EGL_image_external : require
@@ -2524,7 +2337,7 @@ internal object DirectMediaCodecTranscoder {
                 uniform float uPeakNits;
                 uniform float uDitherStrength;
                 out vec4 fragColor;
-                $STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS
+                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
                 void main() {
                     vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
                     vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
@@ -2543,7 +2356,7 @@ internal object DirectMediaCodecTranscoder {
                 uniform float uPeakNits;
                 uniform float uDitherStrength;
                 out vec4 fragColor;
-                $STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS
+                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
                 void main() {
                     vec3 elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
                     vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);

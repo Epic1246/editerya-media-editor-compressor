@@ -165,4 +165,45 @@ class HdrSdrColorScienceTest {
         )
         assertEquals(null, standard10BitSdrFilter)
     }
+
+    @Test
+    fun defaultLutGridSizeIs33AndWideGamutCubeLutCachesCleanly() {
+        assertEquals(33, HdrSdrColorScience.STUDIO_LUT_GRID_SIZE)
+        assertEquals(17, HdrSdrColorScience.COMPACT_LUT_GRID_SIZE)
+
+        val lutDir = File(tempFolder.root, "luts")
+        val pqLut1 = HdrSdrColorScience.resolveOrCreateCubeLut(
+            directory = lutDir,
+            isHlg = false,
+            peakNits = 800.0,
+            isWideGamutSdr = false
+        )
+        assertTrue(pqLut1.isFile && pqLut1.name == "editerya_lut_pq_800_33.cube")
+        val pqDataLines = pqLut1.readLines().filterNot {
+            it.isBlank() || it.startsWith("#") || it.startsWith("TITLE") || it.startsWith("LUT_3D_SIZE") || it.startsWith("DOMAIN_")
+        }
+        assertEquals(33 * 33 * 33, pqDataLines.size)
+
+        // Second call reuses exact cached file
+        val pqLut2 = HdrSdrColorScience.resolveOrCreateCubeLut(
+            directory = lutDir,
+            isHlg = false,
+            peakNits = 800.0,
+            isWideGamutSdr = false
+        )
+        assertEquals(pqLut1.absolutePath, pqLut2.absolutePath)
+
+        // Wide-Gamut BT.2020 SDR fallback 33^3 LUT
+        val wgLut = HdrSdrColorScience.resolveOrCreateCubeLut(
+            directory = lutDir,
+            isHlg = false,
+            isWideGamutSdr = true
+        )
+        assertTrue(wgLut.isFile && wgLut.name == "editerya_lut_wg2020_sdr_33.cube")
+        val wgDataLines = wgLut.readLines().filterNot {
+            it.isBlank() || it.startsWith("#") || it.startsWith("TITLE") || it.startsWith("LUT_3D_SIZE") || it.startsWith("DOMAIN_")
+        }
+        assertEquals(33 * 33 * 33, wgDataLines.size)
+        assertEquals("0.00000 0.00000 0.00000", wgDataLines.first())
+    }
 }

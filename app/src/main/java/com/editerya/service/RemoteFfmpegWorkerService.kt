@@ -17,6 +17,9 @@ import android.os.SystemClock
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.editerya.data.FfmpegEngine
 import com.editerya.data.FfmpegStepResult
+import com.editerya.data.HybridGpuPipeConfig
+import com.editerya.data.HybridGpuPipeFeeder
+import com.editerya.data.HybridGpuPipeResult
 import com.editerya.domain.AppLanguageController
 import com.editerya.domain.LiveCpuStatus
 import kotlinx.coroutines.CancellationException
@@ -65,6 +68,8 @@ class RemoteFfmpegWorkerService : Service() {
     private var serviceMessenger: Messenger? = null
     private val activeStepJob = AtomicReference<Job?>(null)
     private val activeRequestId = AtomicInteger(0)
+    private val activePipeCancelFlag = AtomicReference<AtomicBoolean?>(null)
+    private val activePipeReadPfd = AtomicReference<android.os.ParcelFileDescriptor?>(null)
 
     override fun onCreate() {
         super.onCreate()
@@ -89,6 +94,8 @@ class RemoteFfmpegWorkerService : Service() {
 
     private fun cancelRunningStep() {
         activeRequestId.set(0)
+        activePipeCancelFlag.getAndSet(null)?.set(true)
+        runCatching { activePipeReadPfd.getAndSet(null)?.close() }
         runCatching { FFmpegKit.cancel() }
         activeStepJob.getAndSet(null)?.cancel()
     }
@@ -109,6 +116,8 @@ class RemoteFfmpegWorkerService : Service() {
                     val captureRawOutput = data.getBoolean(KEY_CAPTURE_RAW_OUTPUT, false)
                     val wantsBenchDiag = data.getBoolean(KEY_WANTS_BENCH_DIAG, false)
                     val isInfoQuery = data.getBoolean(KEY_IS_INFO_QUERY, false)
+                    val hybridPipePlaceholder = data.getString(KEY_HYBRID_PIPE_PLACEHOLDER).orEmpty()
+                    val hybridPipeConfig = unpackHybridPipeConfig(data)
                     launchRemoteFfmpegStep(
                         requestId = requestId,
                         replyTo = replyTo,
@@ -118,7 +127,9 @@ class RemoteFfmpegWorkerService : Service() {
                         expectedDurationSec = expectedDurSec,
                         captureRawOutput = captureRawOutput,
                         wantsBenchDiag = wantsBenchDiag,
-                        isInfoQuery = isInfoQuery
+                        isInfoQuery = isInfoQuery,
+                        hybridPipePlaceholder = hybridPipePlaceholder,
+                        hybridPipeConfig = hybridPipeConfig
                     )
                 }
                 MSG_CANCEL -> {
@@ -151,7 +162,9 @@ class RemoteFfmpegWorkerService : Service() {
         expectedDurationSec: Double?,
         captureRawOutput: Boolean,
         wantsBenchDiag: Boolean,
-        isInfoQuery: Boolean = false
+        isInfoQuery: Boolean = false,
+        hybridPipePlaceholder: String = "",
+        hybridPipeConfig: HybridGpuPipeConfig? = null
     ) {
         cancelRunningStep()
         activeRequestId.set(requestId)
@@ -191,9 +204,43 @@ class RemoteFfmpegWorkerService : Service() {
             }
 
             var benchDiagJob: Job? = null
+            var pipeReadPfd: android.os.ParcelFileDescriptor? = null
+            var feederCancelFlag: AtomicBoolean? = null
+            var feederThread: Thread? = null
+            val feederResultRef = AtomicReference<HybridGpuPipeResult?>(null)
             try {
+                var workingArgs = rawArgs
+                if (hybridPipeConfig != null && hybridPipePlaceholder.isNotBlank()) {
+                    if (inputUriString.isBlank()) {
+                        throw IllegalStateException(AppLanguageController.currentStrings().errSafReadFailed)
+                    }
+                    val pipeFds = android.os.ParcelFileDescriptor.createPipe()
+                    val rPfd = pipeFds[0]
+                    val wPfd = pipeFds[1]
+                    pipeReadPfd = rPfd
+                    activePipeReadPfd.set(rPfd)
+                    val cancelFlag = AtomicBoolean(false)
+                    feederCancelFlag = cancelFlag
+                    activePipeCancelFlag.set(cancelFlag)
+                    val pipeArg = "pipe:${rPfd.fd}"
+                    workingArgs = workingArgs.map { arg ->
+                        if (arg == hybridPipePlaceholder) pipeArg else arg
+                    }
+                    val sourceUri = Uri.parse(inputUriString)
+                    feederThread = Thread({
+                        val res = HybridGpuPipeFeeder.feedPipe(
+                            context = applicationContext,
+                            sourceUri = sourceUri,
+                            config = hybridPipeConfig,
+                            writePfd = wPfd,
+                            cancelFlag = cancelFlag
+                        )
+                        feederResultRef.set(res)
+                    }, "fflab-hybrid-gpu-pipe").apply { start() }
+                }
+
                 val resolvedArgs = resolveArgsWithUri(
-                    args = rawArgs,
+                    args = workingArgs,
                     inputPlaceholder = inputPlaceholder,
                     resolveUri = {
                         if (inputUriString.isBlank()) {
@@ -231,7 +278,7 @@ class RemoteFfmpegWorkerService : Service() {
                     }
                 }
 
-                val stepResult = FfmpegEngine.executeStep(
+                val rawStepResult = FfmpegEngine.executeStep(
                     args = resolvedArgs,
                     expectedDurationSec = expectedDurationSec,
                     captureRawOutput = captureRawOutput || wantsBenchDiag || isInfoQuery,
@@ -271,6 +318,35 @@ class RemoteFfmpegWorkerService : Service() {
                         flushLogs(force = false)
                     }
                 )
+
+                // Always tear down the pipe reader & wait for GPU feeder completion before reporting
+                // so EGL/MediaCodec resources are freed and truncated pipe feeds never masquerade as success.
+                if (feederThread != null) {
+                    if (!rawStepResult.success || rawStepResult.cancelled) {
+                        feederCancelFlag?.set(true)
+                    }
+                    runCatching { pipeReadPfd?.close() }
+                    activePipeReadPfd.compareAndSet(pipeReadPfd, null)
+                    pipeReadPfd = null
+                    runCatching { feederThread.join(2_500L) }
+                    feederThread = null
+                }
+                val feederRes = feederResultRef.get()
+                val stepResult = if (
+                    hybridPipeConfig != null &&
+                    !rawStepResult.cancelled &&
+                    (feederRes == null || !feederRes.success)
+                ) {
+                    val detail = feederRes?.errorDetail ?: "Hybrid GPU pipe feeder terminated unexpectedly"
+                    rawStepResult.copy(
+                        success = false,
+                        returnCode = if (rawStepResult.returnCode == 0) -2 else rawStepResult.returnCode,
+                        logs = (rawStepResult.logs + detail).takeLast(80),
+                        rawOutput = if (rawStepResult.rawOutput.isBlank()) detail else "${rawStepResult.rawOutput}\n$detail"
+                    )
+                } else {
+                    rawStepResult
+                }
 
                 val finalEarly = if (wantsBenchDiag) {
                     earlyBenchDiag.get() ?: runCatching {
@@ -332,6 +408,11 @@ class RemoteFfmpegWorkerService : Service() {
                 }
                 runCatching { replyTo.send(failMsg) }
             } finally {
+                feederCancelFlag?.set(true)
+                activePipeCancelFlag.compareAndSet(feederCancelFlag, null)
+                runCatching { pipeReadPfd?.close() }
+                activePipeReadPfd.compareAndSet(pipeReadPfd, null)
+                runCatching { feederThread?.join(2_000L) }
                 benchDiagJob?.cancel()
                 runCatching { cpuBooster.stop() }
                 activeRequestId.compareAndSet(requestId, 0)
@@ -357,6 +438,17 @@ class RemoteFfmpegWorkerService : Service() {
         const val KEY_CAPTURE_RAW_OUTPUT = "capture_raw_output"
         const val KEY_WANTS_BENCH_DIAG = "wants_bench_diag"
         const val KEY_IS_INFO_QUERY = "is_info_query"
+        const val KEY_HYBRID_PIPE_ENABLED = "hybrid_pipe_enabled"
+        const val KEY_HYBRID_PIPE_PLACEHOLDER = "hybrid_pipe_placeholder"
+        const val KEY_HYBRID_PIPE_W = "hybrid_pipe_w"
+        const val KEY_HYBRID_PIPE_H = "hybrid_pipe_h"
+        const val KEY_HYBRID_PIPE_FPS = "hybrid_pipe_fps"
+        const val KEY_HYBRID_PIPE_HLG = "hybrid_pipe_hlg"
+        const val KEY_HYBRID_PIPE_FULL_RANGE = "hybrid_pipe_full_range"
+        const val KEY_HYBRID_PIPE_PEAK_NITS = "hybrid_pipe_peak_nits"
+        const val KEY_HYBRID_PIPE_DITHER = "hybrid_pipe_dither"
+        const val KEY_HYBRID_PIPE_CLIP_START_US = "hybrid_pipe_clip_start_us"
+        const val KEY_HYBRID_PIPE_CLIP_END_US = "hybrid_pipe_clip_end_us"
 
         const val KEY_CUR_SEC = "cur_sec"
         const val KEY_PERCENT = "percent"
@@ -432,6 +524,44 @@ class RemoteFfmpegWorkerService : Service() {
                 topCurrentMaxMhz = curMax,
                 topHardwareMaxMhz = hwMax,
                 isThermalThrottled = thermal
+            )
+        }
+
+        internal fun packHybridPipeConfig(
+            bundle: Bundle,
+            placeholder: String,
+            config: HybridGpuPipeConfig
+        ) {
+            bundle.putBoolean(KEY_HYBRID_PIPE_ENABLED, true)
+            bundle.putString(KEY_HYBRID_PIPE_PLACEHOLDER, placeholder)
+            bundle.putInt(KEY_HYBRID_PIPE_W, config.outputWidth)
+            bundle.putInt(KEY_HYBRID_PIPE_H, config.outputHeight)
+            bundle.putDouble(KEY_HYBRID_PIPE_FPS, config.targetFps)
+            bundle.putBoolean(KEY_HYBRID_PIPE_HLG, config.sourceIsHlg)
+            bundle.putBoolean(KEY_HYBRID_PIPE_FULL_RANGE, config.sourceColorRangeFull)
+            bundle.putDouble(KEY_HYBRID_PIPE_PEAK_NITS, config.hdrPeakNits)
+            bundle.putFloat(KEY_HYBRID_PIPE_DITHER, config.ditherStrength)
+            bundle.putLong(KEY_HYBRID_PIPE_CLIP_START_US, config.clipStartUs ?: -1L)
+            bundle.putLong(KEY_HYBRID_PIPE_CLIP_END_US, config.clipEndUs ?: -1L)
+        }
+
+        internal fun unpackHybridPipeConfig(bundle: Bundle?): HybridGpuPipeConfig? {
+            if (bundle == null || !bundle.getBoolean(KEY_HYBRID_PIPE_ENABLED, false)) return null
+            val w = bundle.getInt(KEY_HYBRID_PIPE_W, 0)
+            val h = bundle.getInt(KEY_HYBRID_PIPE_H, 0)
+            if (w < 16 || h < 16) return null
+            val startRaw = bundle.getLong(KEY_HYBRID_PIPE_CLIP_START_US, -1L)
+            val endRaw = bundle.getLong(KEY_HYBRID_PIPE_CLIP_END_US, -1L)
+            return HybridGpuPipeConfig(
+                outputWidth = w,
+                outputHeight = h,
+                targetFps = bundle.getDouble(KEY_HYBRID_PIPE_FPS, 30.0),
+                sourceIsHlg = bundle.getBoolean(KEY_HYBRID_PIPE_HLG, false),
+                sourceColorRangeFull = bundle.getBoolean(KEY_HYBRID_PIPE_FULL_RANGE, false),
+                hdrPeakNits = bundle.getDouble(KEY_HYBRID_PIPE_PEAK_NITS, 1000.0),
+                ditherStrength = bundle.getFloat(KEY_HYBRID_PIPE_DITHER, 0.0f),
+                clipStartUs = startRaw.takeIf { it >= 0L },
+                clipEndUs = endRaw.takeIf { it >= 0L }
             )
         }
 
@@ -550,6 +680,8 @@ internal object RemoteFfmpegWorkerClient {
             captureRawOutput: Boolean = false,
             wantsBenchDiag: Boolean = false,
             isInfoQuery: Boolean = false,
+            hybridPipePlaceholder: String = "",
+            hybridPipeConfig: HybridGpuPipeConfig? = null,
             onProgress: (currentSec: Double, percent: Int?, speed: String, sizeKb: Long, remoteLiveCpu: LiveCpuStatus?) -> Unit,
             onLogLine: (String) -> Unit
         ): RemoteFfmpegExecutionOutcome? {
@@ -573,6 +705,9 @@ internal object RemoteFfmpegWorkerClient {
                         putBoolean(RemoteFfmpegWorkerService.KEY_CAPTURE_RAW_OUTPUT, captureRawOutput)
                         putBoolean(RemoteFfmpegWorkerService.KEY_WANTS_BENCH_DIAG, wantsBenchDiag)
                         putBoolean(RemoteFfmpegWorkerService.KEY_IS_INFO_QUERY, isInfoQuery)
+                        if (hybridPipeConfig != null && hybridPipePlaceholder.isNotBlank()) {
+                            RemoteFfmpegWorkerService.packHybridPipeConfig(this, hybridPipePlaceholder, hybridPipeConfig)
+                        }
                     }
                 }
                 remoteMessenger.send(msg)

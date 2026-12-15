@@ -1833,7 +1833,8 @@ object FfmpegMath {
         args: MutableList<String>,
         media: MediaInfo,
         outputExtension: String,
-        preserveSubtitles: Boolean
+        preserveSubtitles: Boolean,
+        inputStreamIndex: Int = 0
     ) {
         if (!preserveSubtitles || !media.hasSubtitles) {
             args.addAll(listOf("-sn", "-dn"))
@@ -1843,9 +1844,9 @@ object FfmpegMath {
         val ext = outputExtension.lowercase(Locale.US).trimStart('.')
         when (ext) {
             "mkv", "mka" -> {
-                args.addAll(listOf("-map", "0:s?", "-c:s", "copy"))
+                args.addAll(listOf("-map", "$inputStreamIndex:s?", "-c:s", "copy"))
                 if (media.hasAssSubtitles) {
-                    args.addAll(listOf("-map", "0:t?", "-c:t", "copy"))
+                    args.addAll(listOf("-map", "$inputStreamIndex:t?", "-c:t", "copy"))
                 }
             }
             "mp4", "mov", "m4v" -> {
@@ -1854,7 +1855,7 @@ object FfmpegMath {
                     args.add("-sn")
                 } else {
                     for (t in textTracks) {
-                        args.addAll(listOf("-map", "0:s:${t.subtitleStreamIndex}"))
+                        args.addAll(listOf("-map", "$inputStreamIndex:s:${t.subtitleStreamIndex}"))
                     }
                     val allAlreadyMovText = textTracks.all {
                         val c = it.codec.lowercase(Locale.US)
@@ -1869,7 +1870,7 @@ object FfmpegMath {
                     args.add("-sn")
                 } else {
                     for (t in textTracks) {
-                        args.addAll(listOf("-map", "0:s:${t.subtitleStreamIndex}"))
+                        args.addAll(listOf("-map", "$inputStreamIndex:s:${t.subtitleStreamIndex}"))
                     }
                     args.addAll(listOf("-c:s", "webvtt"))
                 }
@@ -1935,35 +1936,370 @@ object FfmpegMath {
         return "G($gx,$gy)B($bx,$by)R($rx,$ry)WP($wpx,$wpy)L($maxL,$minL)"
     }
 
+    /**
+     * Configuration for Katman 1 Hybrid GPU -> Raw NV12 Pipe -> FFmpeg execution.
+     * When passed to [buildFfmpegSteps], Input 0 becomes a zero-compression BT.709 Limited NV12
+     * rawvideo stream (`-f rawvideo -pix_fmt nv12 -s WxH -r FPS -i pipeInputToken`) fed by
+     * `HybridGpuPipeFeeder`, while audio/subtitles (if needed) are mapped directly from Input 1.
+     */
+    data class HybridGpuPipeSpec(
+        val pipeInputToken: String,
+        val width: Int,
+        val height: Int,
+        val targetFps: Double,
+        val clipStartSec: Double? = null,
+        val clipEndSec: Double? = null
+    )
+
+    fun isHybridGpuPipeEligibleMode(config: ModeConfigState): Boolean = when (config.mode) {
+        ProcessingMode.DISCORD_20MB,
+        ProcessingMode.WHATSAPP_100MB,
+        ProcessingMode.GMAIL_25MB,
+        ProcessingMode.CUSTOM_SIZE,
+        ProcessingMode.VIDEO_ONLY_CRF,
+        ProcessingMode.VIDEO_AND_AUDIO_CRF -> true
+        ProcessingMode.TRIM_VIDEO ->
+            config.trimSubMode == TrimSubMode.CRF_AUDIO_COPY ||
+                config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC
+        ProcessingMode.EMBED_SUBTITLES -> config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB
+        else -> false
+    }
+
+    /**
+     * Resolves display-oriented even output dimensions for Katman 1 GPU NV12 packing.
+     * Returns `null` when width is not divisible by 4 (required by RGBA8 4-byte-per-texel GPU
+     * NV12 packing) so the caller cleanly uses Katman 2 (33^3 `.cube` LUT) instead.
+     */
+    fun resolveHybridPipeDimensions(
+        media: MediaInfo,
+        config: ModeConfigState
+    ): Pair<Int, Int>? {
+        val wIn = media.width ?: return null
+        val hIn = media.height ?: return null
+        if (wIn < 16 || hIn < 16) return null
+        val supportsScaling = config.mode in setOf(
+            ProcessingMode.DISCORD_20MB,
+            ProcessingMode.WHATSAPP_100MB,
+            ProcessingMode.GMAIL_25MB,
+            ProcessingMode.CUSTOM_SIZE
+        ) || (config.mode == ProcessingMode.TRIM_VIDEO &&
+            (config.trimSubMode == TrimSubMode.CRF_AUDIO_COPY || config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC))
+
+        val (rawW, rawH) = if (supportsScaling && config.resolution != ResolutionOption.ORIGINAL) {
+            resolveEffectiveOutputDimensions(wIn, hIn, config.resolution, media.sampleAspectRatio)
+        } else {
+            resolveDisplayDimensions(wIn, hIn, media.sampleAspectRatio)
+        }
+        val evenW = if (rawW % 2 == 0) rawW else (rawW - 1).coerceAtLeast(2)
+        val evenH = if (rawH % 2 == 0) rawH else (rawH - 1).coerceAtLeast(2)
+        if (evenW < 16 || evenH < 16 || evenW % 4 != 0 || evenH % 2 != 0) return null
+        return evenW to evenH
+    }
+
+    fun resolveHybridPipeFps(media: MediaInfo, config: ModeConfigState): Double {
+        val src = (media.fps ?: 30.0).takeIf { it.isFinite() && it in 1.0..240.0 } ?: 30.0
+        val supportsFpsDrop = config.mode in setOf(
+            ProcessingMode.DISCORD_20MB,
+            ProcessingMode.WHATSAPP_100MB,
+            ProcessingMode.GMAIL_25MB,
+            ProcessingMode.CUSTOM_SIZE
+        ) || (config.mode == ProcessingMode.TRIM_VIDEO &&
+            (config.trimSubMode == TrimSubMode.CRF_AUDIO_COPY || config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC))
+        return if (supportsFpsDrop && config.fps == FpsOption.FPS_30) {
+            minOf(src, 30.0)
+        } else {
+            src
+        }.coerceIn(15.0, 120.0)
+    }
+
+    fun formatHybridPipeFps(fps: Double): String {
+        val safe = fps.coerceIn(1.0, 240.0)
+        val rounded = kotlin.math.round(safe)
+        return if (kotlin.math.abs(safe - rounded) < 0.005) {
+            rounded.toInt().toString()
+        } else {
+            String.format(Locale.US, "%.3f", safe).trimEnd('0').trimEnd('.')
+        }
+    }
+
     private data class ColorAndHdrPlan(
+        /** Optional `scale` filter key=value params merged directly into the primary scale step. */
+        val mergeIntoScaleArgs: String? = null,
+        /** Post-scale color filter chain (e.g. `colorspace=...` or `format=rgb24,lut3d=...`). */
         val tonemapFilter: String? = null,
         val ffmpegColorArgs: List<String> = emptyList(),
+        val x264ColorParams: List<String> = emptyList(),
         val x265ColorParams: List<String> = emptyList()
     )
 
+    private fun resolveFfmpegInputColorRange(rawRange: String?): String =
+        when (rawRange?.trim()?.lowercase(Locale.US)) {
+            "pc", "jpeg", "full" -> "pc"
+            else -> "tv"
+        }
+
+    private fun normalizeColorPrimaries(raw: String?): String? =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            "bt2020" -> "bt2020"
+            "bt709" -> "bt709"
+            "smpte170m" -> "smpte170m"
+            "bt470bg" -> "bt470bg"
+            "bt470m" -> "bt470m"
+            "smpte240m" -> "smpte240m"
+            "film" -> "film"
+            "smpte428" -> "smpte428"
+            "smpte431" -> "smpte431"
+            "smpte432" -> "smpte432"
+            else -> null
+        }
+
+    private fun normalizeColorTransfer(raw: String?): String? =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            "smpte2084", "pq" -> "smpte2084"
+            "arib-std-b67", "hlg" -> "arib-std-b67"
+            "bt709" -> "bt709"
+            "smpte170m" -> "smpte170m"
+            "bt470bg" -> "bt470bg"
+            "bt470m" -> "bt470m"
+            "smpte240m" -> "smpte240m"
+            "bt2020-10", "bt2020_10bit" -> "bt2020-10"
+            "bt2020-12", "bt2020_12bit" -> "bt2020-12"
+            "linear" -> "linear"
+            "iec61966-2-1" -> "iec61966-2-1"
+            else -> null
+        }
+
+    private fun normalizeColorSpace(raw: String?): String? =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            "bt2020nc", "bt2020_ncl" -> "bt2020nc"
+            "bt2020c", "bt2020_cl" -> "bt2020c"
+            "bt709" -> "bt709"
+            "smpte170m" -> "smpte170m"
+            "bt470bg" -> "bt470bg"
+            "fcc" -> "fcc"
+            "smpte240m" -> "smpte240m"
+            "ycgco" -> "ycgco"
+            "ictcp" -> "ictcp"
+            else -> null
+        }
+
+    private fun isBt601ColorTag(raw: String?): Boolean =
+        raw?.trim()?.lowercase(Locale.US) in setOf("smpte170m", "bt470bg", "bt470m")
+
     /**
-     * Returns an empty color/HDR plan for FFmpeg commands.
-     * All later-added FFmpeg 10-bit/HDR color filters (`eq=contrast/brightness/saturation/gamma`,
-     * forced `-color_primaries`/`-color_trc`/`-colorspace`/`-color_range`, and x265 HDR10 SEI
-     * flags) are intentionally omitted so FFmpeg operates raw with standard `-pix_fmt` output.
+     * Builds the unified 10-bit HDR10 passthrough + 3-tier 8-bit FFmpeg color plan:
+     * - **10-bit HEVC (`yuv420p10le`):** Preserves full source VUI colorimetry + x265 HDR10 SEI
+     *   (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG `atc-sei=18` with zero tonemap.
+     * - **8-bit (`yuv420p`):** NEVER stamps HDR tags on 8-bit output; always emits BT.709 SDR Limited
+     *   VUI (`-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv` + x264/x265 VUI):
+     *   - **Katman 1 (Hybrid GPU Pipe):** GPU shader already produced BT.709 Limited NV12 (no extra `-vf`).
+     *   - **Katman 2 (True HDR PQ/HLG CPU fallback):** Post-scale `33^3` `.cube` `lut3d=interp=tetrahedral`
+     *     with locked `in_color_matrix=bt2020nc:in_range=<tv|pc>` -> `rgb24` -> `lut3d` -> `out_color_matrix=bt709:out_range=tv,format=yuv420p`.
+     *   - **Katman 0B (Non-HDR 10-bit Wide-Gamut BT.2020 SDR):** Fast SIMD YUV `colorspace=all=bt709:iall=bt2020:irange=<tv|pc>:range=tv:fast=1,format=yuv420p`
+     *     (or `33^3` Wide-Gamut `.cube` LUT fallback when [hdrLutPath] is supplied for retry).
+     *   - **Katman 0A (Non-HDR 10-bit Standard BT.709 SDR):** Matrix/range-locked `scale` + `format=yuv420p`.
+     *   - **Standard 8-bit SDR:** Zero filter overhead, explicit BT.709 VUI (preserving explicit SD BT.601 if `<720p`).
      */
     private fun buildColorAndHdrPlan(
-        @Suppress("UNUSED_PARAMETER") media: MediaInfo,
-        @Suppress("UNUSED_PARAMETER") targetBitDepth: BitDepthOption,
-        @Suppress("UNUSED_PARAMETER") enableHdrToSdrTonemap: Boolean,
-        @Suppress("UNUSED_PARAMETER") hdrLutPath: String? = null
-    ): ColorAndHdrPlan = ColorAndHdrPlan()
+        media: MediaInfo,
+        targetBitDepth: BitDepthOption,
+        enableHdrToSdrTonemap: Boolean,
+        hdrLutPath: String? = null,
+        usesHybridGpuPipe: Boolean = false
+    ): ColorAndHdrPlan {
+        // 3.0) 10-Bit Output Preservation (`yuv420p10le` / HEVC Main10)
+        if (targetBitDepth == BitDepthOption.BIT_10) {
+            val isHdr = media.isHdrVideo
+            val prim = normalizeColorPrimaries(media.colorPrimaries) ?: if (isHdr) "bt2020" else null
+            val trc = normalizeColorTransfer(media.colorTransfer) ?: if (isHdr && !media.isWideGamutSdr) "smpte2084" else null
+            val space = normalizeColorSpace(media.colorSpace) ?: if (isHdr) "bt2020nc" else null
+            val rangeIn = resolveFfmpegInputColorRange(media.colorRange)
+            val rangePair: Pair<String, String>? = when {
+                !media.colorRange.isNullOrBlank() || isHdr || media.bitDepthIn != "8bit" ->
+                    if (rangeIn == "pc") ("pc" to "full") else ("tv" to "limited")
+                else -> null
+            }
+
+            val ffArgs = mutableListOf<String>()
+            val x265Params = mutableListOf<String>()
+            if (prim != null) {
+                ffArgs.addAll(listOf("-color_primaries", prim))
+                x265Params.add("colorprim=$prim")
+            }
+            if (trc != null) {
+                ffArgs.addAll(listOf("-color_trc", trc))
+                x265Params.add("transfer=$trc")
+            }
+            if (space != null) {
+                ffArgs.addAll(listOf("-colorspace", space))
+                x265Params.add("colormatrix=$space")
+            }
+            if (rangePair != null) {
+                ffArgs.addAll(listOf("-color_range", rangePair.first))
+                x265Params.add("range=${rangePair.second}")
+            }
+            if (trc == "smpte2084") {
+                x265Params.add("hdr10=1")
+                x265Params.add("hdr10-opt=1")
+                media.hdrMasterDisplay?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    x265Params.add("master-display=$it")
+                }
+                media.hdrMaxCll?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    x265Params.add("max-cll=$it")
+                }
+            } else if (trc == "arib-std-b67") {
+                x265Params.add("atc-sei=18")
+            }
+            return ColorAndHdrPlan(
+                mergeIntoScaleArgs = null,
+                tonemapFilter = null,
+                ffmpegColorArgs = ffArgs,
+                x264ColorParams = emptyList(),
+                x265ColorParams = x265Params
+            )
+        }
+
+        // 8-Bit Output (`yuv420p`) — Mandatory BT.709 SDR Limited VUI (NEVER stamp HDR metadata on 8-bit)
+        val bt709FfArgs = listOf(
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-colorspace", "bt709",
+            "-color_range", "tv"
+        )
+        val bt709X264Params = listOf("colorprim=bt709", "transfer=bt709", "colormatrix=bt709")
+        val bt709X265Params = listOf("colorprim=bt709", "transfer=bt709", "colormatrix=bt709", "range=limited")
+
+        // Katman 1: Hybrid GPU Pipe already delivered BT.709 Limited NV12 at target dimensions
+        if (usesHybridGpuPipe) {
+            return ColorAndHdrPlan(
+                mergeIntoScaleArgs = null,
+                tonemapFilter = null,
+                ffmpegColorArgs = bt709FfArgs,
+                x264ColorParams = bt709X264Params,
+                x265ColorParams = bt709X265Params
+            )
+        }
+
+        val inRange = resolveFfmpegInputColorRange(media.colorRange)
+
+        // Katman 2: True HDR (PQ/HLG) -> 8-bit SDR via 33^3 tetrahedral .cube LUT (post-downscale)
+        if (media.needsHdrToSdrTonemap) {
+            if (enableHdrToSdrTonemap && !hdrLutPath.isNullOrBlank()) {
+                val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(hdrLutPath)
+                return ColorAndHdrPlan(
+                    mergeIntoScaleArgs = "in_color_matrix=bt2020nc:in_range=$inRange",
+                    tonemapFilter = "format=rgb24,lut3d=file='$escapedLut':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                    ffmpegColorArgs = bt709FfArgs,
+                    x264ColorParams = bt709X264Params,
+                    x265ColorParams = bt709X265Params
+                )
+            }
+            return ColorAndHdrPlan(
+                mergeIntoScaleArgs = null,
+                tonemapFilter = null,
+                ffmpegColorArgs = bt709FfArgs,
+                x264ColorParams = bt709X264Params,
+                x265ColorParams = bt709X265Params
+            )
+        }
+
+        // Katman 0B: Non-HDR Wide-Gamut BT.2020 SDR -> 8-bit BT.709 SDR
+        if (media.isWideGamutSdr) {
+            if (!hdrLutPath.isNullOrBlank()) {
+                // Automatic 33^3 Wide-Gamut .cube LUT fallback when `colorspace` filter fails at runtime
+                val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(hdrLutPath)
+                return ColorAndHdrPlan(
+                    mergeIntoScaleArgs = "in_color_matrix=bt2020nc:in_range=$inRange",
+                    tonemapFilter = "format=rgb24,lut3d=file='$escapedLut':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                    ffmpegColorArgs = bt709FfArgs,
+                    x264ColorParams = bt709X264Params,
+                    x265ColorParams = bt709X265Params
+                )
+            }
+            return ColorAndHdrPlan(
+                mergeIntoScaleArgs = null,
+                tonemapFilter = "colorspace=all=bt709:iall=bt2020:irange=$inRange:range=tv:fast=1,format=yuv420p",
+                ffmpegColorArgs = bt709FfArgs,
+                x264ColorParams = bt709X264Params,
+                x265ColorParams = bt709X265Params
+            )
+        }
+
+        // Katman 0A: Non-HDR 10-bit/12-bit Standard SDR -> 8-bit BT.709 SDR (matrix/range-locked scale)
+        if (media.bitDepthIn != "8bit") {
+            val inMatrix = if (isBt601ColorTag(media.colorSpace)) "bt601" else "bt709"
+            return ColorAndHdrPlan(
+                mergeIntoScaleArgs = "in_color_matrix=$inMatrix:out_color_matrix=bt709:in_range=$inRange:out_range=tv",
+                tonemapFilter = "format=yuv420p",
+                ffmpegColorArgs = bt709FfArgs,
+                x264ColorParams = bt709X264Params,
+                x265ColorParams = bt709X265Params
+            )
+        }
+
+        // Standard 8-bit SDR source -> 0% filter overhead; preserve explicit SD BT.601 tags, else stamp BT.709
+        val srcShort = minOf(media.width ?: 1920, media.height ?: 1080)
+        val explicitSdBt601 = srcShort < 720 && isBt601ColorTag(media.colorSpace)
+        if (explicitSdBt601) {
+            val sp = normalizeColorSpace(media.colorSpace) ?: "smpte170m"
+            val pr = normalizeColorPrimaries(media.colorPrimaries) ?: sp
+            val tr = normalizeColorTransfer(media.colorTransfer) ?: "smpte170m"
+            return ColorAndHdrPlan(
+                mergeIntoScaleArgs = null,
+                tonemapFilter = null,
+                ffmpegColorArgs = listOf(
+                    "-color_primaries", pr,
+                    "-color_trc", tr,
+                    "-colorspace", sp,
+                    "-color_range", "tv"
+                ),
+                x264ColorParams = listOf("colorprim=$pr", "transfer=$tr", "colormatrix=$sp"),
+                x265ColorParams = listOf("colorprim=$pr", "transfer=$tr", "colormatrix=$sp", "range=limited")
+            )
+        }
+
+        return ColorAndHdrPlan(
+            mergeIntoScaleArgs = null,
+            tonemapFilter = null,
+            ffmpegColorArgs = bt709FfArgs,
+            x264ColorParams = bt709X264Params,
+            x265ColorParams = bt709X265Params
+        )
+    }
 
     private fun joinVideoFilters(vararg filters: String?): String? {
         val parts = filters.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(",")
     }
 
+    private fun injectArgsIntoScaleFilter(scaleVf: String?, extraScaleArgs: String): String {
+        val trimmed = scaleVf?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return "scale=iw:ih:$extraScaleArgs"
+        }
+        if (!trimmed.startsWith("scale=")) {
+            return "$trimmed,scale=iw:ih:$extraScaleArgs"
+        }
+        val commaIdx = trimmed.indexOf(',')
+        return if (commaIdx < 0) {
+            "$trimmed:$extraScaleArgs"
+        } else {
+            "${trimmed.substring(0, commaIdx)}:$extraScaleArgs${trimmed.substring(commaIdx)}"
+        }
+    }
+
     private fun combineScaleAndColorFilters(
         scaleVf: String?,
-        tonemapFilter: String?,
+        colorPlan: ColorAndHdrPlan,
         vararg trailingFilters: String?
-    ): String? = joinVideoFilters(scaleVf, tonemapFilter, *trailingFilters)
+    ): String? {
+        val mergedScale = if (!colorPlan.mergeIntoScaleArgs.isNullOrBlank()) {
+            injectArgsIntoScaleFilter(scaleVf, colorPlan.mergeIntoScaleArgs)
+        } else {
+            scaleVf
+        }
+        return joinVideoFilters(mergedScale, colorPlan.tonemapFilter, *trailingFilters)
+    }
 
     /**
      * Non-blocking container/codec compatibility hint for [ProcessingMode.REMUX_FORMAT].
@@ -2164,7 +2500,8 @@ object FfmpegMath {
         subtitleFontsDirPath: String? = null,
         liveAllowedCpuCount: Int? = null,
         enableHdrToSdrTonemap: Boolean = false,
-        hdrLutPath: String? = null
+        hdrLutPath: String? = null,
+        hybridPipeSpec: HybridGpuPipeSpec? = null
     ): List<FfmpegStepSpec> {
         val codec = config.codec
         val pixFmt = config.bitDepth.pixFmt
@@ -2178,11 +2515,13 @@ object FfmpegMath {
         }
         val outExt = outputPath.substringAfterLast('.', "mp4").lowercase(Locale.US)
         val isIsoBmffOutput = outExt in setOf("mp4", "mov", "m4v")
+        val useHybridPipe = hybridPipeSpec != null && config.bitDepth == BitDepthOption.BIT_8
         val colorPlan = buildColorAndHdrPlan(
             media = media,
             targetBitDepth = config.bitDepth,
             enableHdrToSdrTonemap = enableHdrToSdrTonemap,
-            hdrLutPath = hdrLutPath
+            hdrLutPath = hdrLutPath,
+            usesHybridGpuPipe = useHybridPipe
         )
 
         // Closed-GOP (`open-gop=0`) + inline VPS/SPS/PPS (`repeat-headers=1`) has 0% speed impact
@@ -2212,6 +2551,8 @@ object FfmpegMath {
                     args.addAll(listOf("-tag:v", "hvc1"))
                 }
                 args.addAll(listOf("-x265-params", composeX265Params(*extraX265Params)))
+            } else if (codec == VideoCodecOption.H264 && colorPlan.x264ColorParams.isNotEmpty()) {
+                args.addAll(listOf("-x264-params", colorPlan.x264ColorParams.joinToString(":")))
             }
         }
 
@@ -2219,6 +2560,23 @@ object FfmpegMath {
             if (colorPlan.ffmpegColorArgs.isNotEmpty()) {
                 args.addAll(colorPlan.ffmpegColorArgs)
             }
+        }
+
+        fun addHybridPipeInputArgs(args: MutableList<String>) {
+            val pipe = hybridPipeSpec ?: return
+            args.addAll(
+                listOf(
+                    "-f", "rawvideo",
+                    "-pix_fmt", "nv12",
+                    "-s", "${pipe.width}x${pipe.height}",
+                    "-r", formatHybridPipeFps(pipe.targetFps),
+                    "-color_primaries", "bt709",
+                    "-color_trc", "bt709",
+                    "-colorspace", "bt709",
+                    "-color_range", "tv",
+                    "-i", pipe.pipeInputToken
+                )
+            )
         }
 
         return when (config.mode) {
@@ -2248,19 +2606,24 @@ object FfmpegMath {
                 )
                 val vkbps = plan.videoBitrateKbps
                 val abps = plan.audioBitrateKbps
-                val scaleVf = buildScaleFilter(
-                    width = media.width,
-                    height = media.height,
-                    resolution = config.resolution,
-                    needsEvenScale = media.needsEvenScale,
-                    sampleAspectRatio = media.sampleAspectRatio
-                )
-                val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
+                val scaleVf = if (useHybridPipe) {
+                    null
+                } else {
+                    buildScaleFilter(
+                        width = media.width,
+                        height = media.height,
+                        resolution = config.resolution,
+                        needsEvenScale = media.needsEvenScale,
+                        sampleAspectRatio = media.sampleAspectRatio
+                    )
+                }
+                val vf = combineScaleAndColorFilters(scaleVf, colorPlan)
                 val fpsVal = config.fps.ffmpegValue
                 // libx265 lacks VFR ratecontrol and divides target ABR bitrate by FFmpeg's `r_frame_rate`
                 // (often 60/120/1000 fps on Android camera/screen-recording VFR, starving outputs by 1.5x-4x).
                 // Passing the real average playback FPS restores exact target bitrate while preserving VFR PTS.
                 val x265VfrFpsParam = if (
+                    !useHybridPipe &&
                     codec == VideoCodecOption.H265 &&
                     fpsVal == null &&
                     media.hasVfrRateMismatch
@@ -2270,13 +2633,19 @@ object FfmpegMath {
                     ""
                 }
 
-                val pass1 = mutableListOf("-y", "-i", inputTokenProvider(), "-map", "0:V:0")
-                if (fpsVal != null) {
-                    pass1.addAll(listOf("-r", fpsVal))
+                val pass1 = mutableListOf("-y")
+                if (useHybridPipe) {
+                    addHybridPipeInputArgs(pass1)
+                    pass1.addAll(listOf("-map", "0:v:0"))
                 } else {
-                    // Match Pass 1 (-f null) and Pass 2 (.mp4) on the exact same VSYNC_VFR policy so
-                    // frame counts and mbtree/cutree stats indices never desync on VFR inputs.
-                    pass1.addAll(listOf("-fps_mode", "vfr"))
+                    pass1.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
+                    if (fpsVal != null) {
+                        pass1.addAll(listOf("-r", fpsVal))
+                    } else {
+                        // Match Pass 1 (-f null) and Pass 2 (.mp4) on the exact same VSYNC_VFR policy so
+                        // frame counts and mbtree/cutree stats indices never desync on VFR inputs.
+                        pass1.addAll(listOf("-fps_mode", "vfr"))
+                    }
                 }
                 vf?.let { pass1.addAll(listOf("-filter_threads", "0", "-vf", it)) }
                 pass1.addAll(
@@ -2299,18 +2668,29 @@ object FfmpegMath {
                         x265VfrFpsParam
                     )
                 } else {
+                    addH265CodecArgs(args = pass1, emitIsoTag = false)
                     pass1.addAll(listOf("-pass", "1", "-passlogfile", passLogPrefix))
                 }
                 pass1.addAll(listOf("-an", "-f", "null", "/dev/null"))
 
-                val pass2 = mutableListOf("-y", "-i", inputTokenProvider(), "-map", "0:V:0")
-                if (abps > 0) {
-                    pass2.addAll(listOf("-map", "0:a:0?"))
-                }
-                if (fpsVal != null) {
-                    pass2.addAll(listOf("-r", fpsVal))
+                val pass2 = mutableListOf("-y")
+                if (useHybridPipe) {
+                    addHybridPipeInputArgs(pass2)
+                    if (abps > 0) {
+                        pass2.addAll(listOf("-i", inputTokenProvider(), "-map", "0:v:0", "-map", "1:a:0?"))
+                    } else {
+                        pass2.addAll(listOf("-map", "0:v:0"))
+                    }
                 } else {
-                    pass2.addAll(listOf("-fps_mode", "vfr"))
+                    pass2.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
+                    if (abps > 0) {
+                        pass2.addAll(listOf("-map", "0:a:0?"))
+                    }
+                    if (fpsVal != null) {
+                        pass2.addAll(listOf("-r", fpsVal))
+                    } else {
+                        pass2.addAll(listOf("-fps_mode", "vfr"))
+                    }
                 }
                 vf?.let { pass2.addAll(listOf("-filter_threads", "0", "-vf", it)) }
                 pass2.addAll(
@@ -2333,6 +2713,7 @@ object FfmpegMath {
                         x265VfrFpsParam
                     )
                 } else {
+                    addH265CodecArgs(args = pass2, emitIsoTag = false)
                     pass2.addAll(listOf("-pass", "2", "-passlogfile", passLogPrefix))
                 }
                 if (abps == 0) {
@@ -2421,23 +2802,47 @@ object FfmpegMath {
                         listOf(FfmpegStepSpec(strings.stepTrimVideoLosslessAudioAac(targetAb), args, clipDur))
                     }
                     TrimSubMode.CRF_AUDIO_COPY -> {
-                        if (startT != null) args.addAll(listOf("-ss", startT))
-                        if (endT != null) args.addAll(listOf("-to", endT))
-                        val scaleVf = buildScaleFilter(
-                            width = media.width,
-                            height = media.height,
-                            resolution = config.resolution,
-                            needsEvenScale = media.needsEvenScale,
-                            sampleAspectRatio = media.sampleAspectRatio
-                        )
-                        val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
-                        args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
-                        if (media.hasAudio) {
-                            args.addAll(listOf("-map", "0:a:0?"))
+                        val scaleVf = if (useHybridPipe) {
+                            null
+                        } else {
+                            buildScaleFilter(
+                                width = media.width,
+                                height = media.height,
+                                resolution = config.resolution,
+                                needsEvenScale = media.needsEvenScale,
+                                sampleAspectRatio = media.sampleAspectRatio
+                            )
                         }
-                        config.fps.ffmpegValue?.let { args.addAll(listOf("-r", it)) }
+                        val vf = combineScaleAndColorFilters(scaleVf, colorPlan)
+                        val needsAuxSourceInput = media.hasAudio || (config.preserveSubtitles && media.hasSubtitles)
+                        if (useHybridPipe) {
+                            addHybridPipeInputArgs(args)
+                            if (needsAuxSourceInput) {
+                                if (startT != null) args.addAll(listOf("-ss", startT))
+                                if (endT != null) args.addAll(listOf("-to", endT))
+                                args.addAll(listOf("-i", inputTokenProvider()))
+                            }
+                            args.addAll(listOf("-map", "0:v:0"))
+                            if (media.hasAudio) {
+                                args.addAll(listOf("-map", "1:a:0?"))
+                            }
+                        } else {
+                            if (startT != null) args.addAll(listOf("-ss", startT))
+                            if (endT != null) args.addAll(listOf("-to", endT))
+                            args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
+                            if (media.hasAudio) {
+                                args.addAll(listOf("-map", "0:a:0?"))
+                            }
+                            config.fps.ffmpegValue?.let { args.addAll(listOf("-r", it)) }
+                        }
                         vf?.let { args.addAll(listOf("-filter_threads", "0", "-vf", it)) }
-                        appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                        appendSubtitlePreservationArgs(
+                            args = args,
+                            media = media,
+                            outputExtension = outExt,
+                            preserveSubtitles = config.preserveSubtitles,
+                            inputStreamIndex = if (useHybridPipe) 1 else 0
+                        )
                         args.addAll(
                             listOf(
                                 "-c:v", codec.encoder,
@@ -2476,23 +2881,47 @@ object FfmpegMath {
                         )
                     }
                     TrimSubMode.CRF_AUDIO_AAC -> {
-                        if (startT != null) args.addAll(listOf("-ss", startT))
-                        if (endT != null) args.addAll(listOf("-to", endT))
-                        val scaleVf = buildScaleFilter(
-                            width = media.width,
-                            height = media.height,
-                            resolution = config.resolution,
-                            needsEvenScale = media.needsEvenScale,
-                            sampleAspectRatio = media.sampleAspectRatio
-                        )
-                        val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
-                        args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
-                        if (media.hasAudio) {
-                            args.addAll(listOf("-map", "0:a:0?"))
+                        val scaleVf = if (useHybridPipe) {
+                            null
+                        } else {
+                            buildScaleFilter(
+                                width = media.width,
+                                height = media.height,
+                                resolution = config.resolution,
+                                needsEvenScale = media.needsEvenScale,
+                                sampleAspectRatio = media.sampleAspectRatio
+                            )
                         }
-                        config.fps.ffmpegValue?.let { args.addAll(listOf("-r", it)) }
+                        val vf = combineScaleAndColorFilters(scaleVf, colorPlan)
+                        val needsAuxSourceInput = media.hasAudio || (config.preserveSubtitles && media.hasSubtitles)
+                        if (useHybridPipe) {
+                            addHybridPipeInputArgs(args)
+                            if (needsAuxSourceInput) {
+                                if (startT != null) args.addAll(listOf("-ss", startT))
+                                if (endT != null) args.addAll(listOf("-to", endT))
+                                args.addAll(listOf("-i", inputTokenProvider()))
+                            }
+                            args.addAll(listOf("-map", "0:v:0"))
+                            if (media.hasAudio) {
+                                args.addAll(listOf("-map", "1:a:0?"))
+                            }
+                        } else {
+                            if (startT != null) args.addAll(listOf("-ss", startT))
+                            if (endT != null) args.addAll(listOf("-to", endT))
+                            args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
+                            if (media.hasAudio) {
+                                args.addAll(listOf("-map", "0:a:0?"))
+                            }
+                            config.fps.ffmpegValue?.let { args.addAll(listOf("-r", it)) }
+                        }
                         vf?.let { args.addAll(listOf("-filter_threads", "0", "-vf", it)) }
-                        appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                        appendSubtitlePreservationArgs(
+                            args = args,
+                            media = media,
+                            outputExtension = outExt,
+                            preserveSubtitles = config.preserveSubtitles,
+                            inputStreamIndex = if (useHybridPipe) 1 else 0
+                        )
                         args.addAll(
                             listOf(
                                 "-c:v", codec.encoder,
@@ -2606,15 +3035,33 @@ object FfmpegMath {
             }
 
             ProcessingMode.VIDEO_ONLY_CRF -> {
-                val scaleVf = buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
-                val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
-                val args = mutableListOf("-y", "-i", inputTokenProvider())
-                args.addAll(listOf("-map", "0:v:0"))
-                if (media.hasAudio) {
-                    args.addAll(listOf("-map", "0:a:0?"))
+                val scaleVf = if (useHybridPipe) null else buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
+                val vf = combineScaleAndColorFilters(scaleVf, colorPlan)
+                val args = mutableListOf("-y")
+                val needsAuxSourceInput = media.hasAudio || (config.preserveSubtitles && media.hasSubtitles)
+                if (useHybridPipe) {
+                    addHybridPipeInputArgs(args)
+                    if (needsAuxSourceInput) {
+                        args.addAll(listOf("-i", inputTokenProvider()))
+                    }
+                    args.addAll(listOf("-map", "0:v:0"))
+                    if (media.hasAudio) {
+                        args.addAll(listOf("-map", "1:a:0?"))
+                    }
+                } else {
+                    args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:v:0"))
+                    if (media.hasAudio) {
+                        args.addAll(listOf("-map", "0:a:0?"))
+                    }
                 }
                 vf?.let { args.addAll(listOf("-filter_threads", "0", "-vf", it)) }
-                appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                appendSubtitlePreservationArgs(
+                    args = args,
+                    media = media,
+                    outputExtension = outExt,
+                    preserveSubtitles = config.preserveSubtitles,
+                    inputStreamIndex = if (useHybridPipe) 1 else 0
+                )
                 args.addAll(
                     listOf(
                         // Keep exact original video frame PTS so -c:a copy never drifts on VFR clips
@@ -2660,15 +3107,33 @@ object FfmpegMath {
             }
 
             ProcessingMode.VIDEO_AND_AUDIO_CRF -> {
-                val scaleVf = buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
-                val vf = combineScaleAndColorFilters(scaleVf, colorPlan.tonemapFilter)
-                val args = mutableListOf("-y", "-i", inputTokenProvider())
-                args.addAll(listOf("-map", "0:v:0"))
-                if (media.hasAudio) {
-                    args.addAll(listOf("-map", "0:a:0?"))
+                val scaleVf = if (useHybridPipe) null else buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
+                val vf = combineScaleAndColorFilters(scaleVf, colorPlan)
+                val args = mutableListOf("-y")
+                val needsAuxSourceInput = media.hasAudio || (config.preserveSubtitles && media.hasSubtitles)
+                if (useHybridPipe) {
+                    addHybridPipeInputArgs(args)
+                    if (needsAuxSourceInput) {
+                        args.addAll(listOf("-i", inputTokenProvider()))
+                    }
+                    args.addAll(listOf("-map", "0:v:0"))
+                    if (media.hasAudio) {
+                        args.addAll(listOf("-map", "1:a:0?"))
+                    }
+                } else {
+                    args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:v:0"))
+                    if (media.hasAudio) {
+                        args.addAll(listOf("-map", "0:a:0?"))
+                    }
                 }
                 vf?.let { args.addAll(listOf("-filter_threads", "0", "-vf", it)) }
-                appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                appendSubtitlePreservationArgs(
+                    args = args,
+                    media = media,
+                    outputExtension = outExt,
+                    preserveSubtitles = config.preserveSubtitles,
+                    inputStreamIndex = if (useHybridPipe) 1 else 0
+                )
                 args.addAll(
                     listOf(
                         "-fps_mode", "passthrough",
@@ -2827,11 +3292,21 @@ object FfmpegMath {
                         } else {
                             "ass='$escapedAss'"
                         }
-                        val evenScale = buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
-                        val fullVf = combineScaleAndColorFilters(evenScale, colorPlan.tonemapFilter, assFilter) ?: assFilter
-                        val args = mutableListOf("-y", "-i", inputTokenProvider(), "-map", "0:V:0")
-                        if (media.hasAudio) {
-                            args.addAll(listOf("-map", "0:a:0?"))
+                        val evenScale = if (useHybridPipe) null else buildScaleFilter(media.width, media.height, ResolutionOption.ORIGINAL, media.needsEvenScale)
+                        val fullVf = combineScaleAndColorFilters(evenScale, colorPlan, assFilter) ?: assFilter
+                        val args = mutableListOf("-y")
+                        if (useHybridPipe) {
+                            addHybridPipeInputArgs(args)
+                            if (media.hasAudio) {
+                                args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:v:0", "-map", "1:a:0?"))
+                            } else {
+                                args.addAll(listOf("-map", "0:v:0"))
+                            }
+                        } else {
+                            args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
+                            if (media.hasAudio) {
+                                args.addAll(listOf("-map", "0:a:0?"))
+                            }
                         }
                         args.addAll(
                             listOf(
@@ -3038,6 +3513,7 @@ object FfmpegMath {
         return "$toolBinary " + args.joinToString(" ") { rawArg ->
             var cleaned = when {
                 inputPlaceholder != null && rawArg == inputPlaceholder -> safeInputName
+                rawArg == "__HYBRID_PIPE_INPUT__" || rawArg.startsWith("pipe:") -> "gpu-nv12-pipe"
                 rawArg.startsWith("saf:") -> safeInputName
                 else -> rawArg
             }

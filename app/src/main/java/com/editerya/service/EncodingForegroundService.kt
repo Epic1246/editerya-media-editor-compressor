@@ -21,7 +21,12 @@ import com.editerya.BuildConfig
 import com.editerya.MainActivity
 import com.editerya.R
 import com.editerya.data.DeviceCodecInventory
+import com.editerya.data.DirectTranscodeMath
 import com.editerya.data.FfmpegEngine
+import com.editerya.data.HdrKeyframePeakAnalyzer
+import com.editerya.data.HybridGpuPipeConfig
+import com.editerya.data.HybridGpuPipeFeeder
+import com.editerya.data.HybridGpuPipeResult
 import com.editerya.data.Media3TurboEngine
 import com.editerya.data.MediaStoreSaver
 import com.editerya.data.PreferencesRepository
@@ -37,6 +42,7 @@ import com.editerya.domain.CustomCommandTool
 import com.editerya.domain.CustomFfmpegParser
 import com.editerya.domain.EncodingState
 import com.editerya.domain.FfmpegMath
+import com.editerya.domain.HdrSdrColorScience
 import com.editerya.domain.LiveCpuStatus
 import com.editerya.domain.Media3CompatibilityAdvisor
 import com.editerya.domain.Media3CompatibilityReport
@@ -1441,6 +1447,156 @@ class EncodingForegroundService : Service() {
      * when [remoteSession] is available, falling back transparently to in-process execution if the
      * remote worker cannot be bound (e.g., unit tests or restricted ROM environments).
      */
+    private data class FfmpegColorExecutionPlan(
+        val effectivePeakNits: Double,
+        val sourceIsHlg: Boolean,
+        val hybridPipePlaceholder: String = "__HYBRID_PIPE_INPUT__",
+        val hybridPipeSpec: FfmpegMath.HybridGpuPipeSpec? = null,
+        val hybridPipeConfig: HybridGpuPipeConfig? = null,
+        val hdrLutFile: File? = null
+    )
+
+    /**
+     * Resolves the 3-tier FFmpeg 8-bit color execution plan (and 10-bit passthrough bypass):
+     * - 10-bit output (`BIT_10`) or standard 8-bit SDR or Katman 0A/0B: 0 ms pre-scan, no LUT yet.
+     * - True HDR (PQ/HLG) -> 8-bit SDR:
+     *   1) Runs fast (~100-250ms) keyframe PQ 99.5th-percentile peak pre-scan only when needed.
+     *   2) Checks Katman 1 (Hybrid MediaCodec GPU BT.2390-9 -> NV12 Pipe) eligibility.
+     *   3) Otherwise generates the L2/L3-cache-friendly 33^3 `.cube` LUT directly in [workDir]
+     *      (automatically deleted when `workDir.deleteRecursively()` runs on completion/cancel).
+     */
+    private suspend fun prepareFfmpegColorExecutionPlan(
+        media: MediaInfo,
+        config: ModeConfigState,
+        workDir: File,
+        runId: Long
+    ): FfmpegColorExecutionPlan {
+        val defaultPeak = HdrSdrColorScience.resolveHdrPeakNits(media)
+        val sourceIsHlg = media.colorTransfer?.lowercase(Locale.US)?.let {
+            it.contains("arib-std-b67") || it.contains("hlg")
+        } == true
+        if (config.bitDepth != BitDepthOption.BIT_8 || !media.needsHdrToSdrTonemap) {
+            return FfmpegColorExecutionPlan(
+                effectivePeakNits = defaultPeak,
+                sourceIsHlg = sourceIsHlg
+            )
+        }
+
+        val cancelFlag = AtomicBoolean(false)
+        val effectivePeakNits = withContext(Dispatchers.IO) {
+            if (!EncodingJobController.isRunActive(runId)) {
+                cancelFlag.set(true)
+                defaultPeak
+            } else {
+                HdrKeyframePeakAnalyzer.resolveEffectivePeakNits(
+                    context = applicationContext,
+                    sourceUri = media.uri,
+                    media = media,
+                    cancelFlag = cancelFlag
+                )
+            }
+        }
+        if (!EncodingJobController.isRunActive(runId)) {
+            return FfmpegColorExecutionPlan(effectivePeakNits = effectivePeakNits, sourceIsHlg = sourceIsHlg)
+        }
+
+        val sourceColorRangeFull = media.colorRange?.lowercase(Locale.US)?.let {
+            it == "pc" || it == "jpeg" || it == "full"
+        } == true
+        val isTargetSize = config.mode in setOf(
+            ProcessingMode.DISCORD_20MB,
+            ProcessingMode.WHATSAPP_100MB,
+            ProcessingMode.GMAIL_25MB,
+            ProcessingMode.CUSTOM_SIZE
+        )
+        // Strict v2.4.21 invariant: IGN dither MUST stay 0.0f for Target-Size and < 8 Mbps
+        val estimatedVideoBps = if (isTargetSize) {
+            0
+        } else {
+            val outDims = FfmpegMath.resolveHybridPipeDimensions(media, config)
+            val pixels = (outDims?.first?.toLong() ?: 1920L) * (outDims?.second?.toLong() ?: 1080L)
+            if (pixels >= 3840L * 2160L) 14_000_000 else 6_000_000
+        }
+        val ditherStrength = DirectTranscodeMath.resolveIgnDitherStrength(
+            isTargetSizeMode = isTargetSize,
+            videoBitrateBps = estimatedVideoBps
+        )
+
+        // Check Katman 1 (Hybrid GPU Shader -> Raw NV12 Pipe -> FFmpeg) eligibility
+        val pipeDims = if (FfmpegMath.isHybridGpuPipeEligibleMode(config)) {
+            FfmpegMath.resolveHybridPipeDimensions(media, config)
+        } else null
+        val canUseHybridGpuPipe = if (pipeDims != null) {
+            withContext(Dispatchers.IO) {
+                HybridGpuPipeFeeder.canHardwareDecodeHdr(applicationContext, media.uri)
+            }
+        } else false
+
+        if (canUseHybridGpuPipe && pipeDims != null) {
+            val targetFps = FfmpegMath.resolveHybridPipeFps(media, config)
+            var clipStartSec: Double? = null
+            var clipEndSec: Double? = null
+            if (config.mode == ProcessingMode.TRIM_VIDEO) {
+                val (startStr, endStr, _) = FfmpegMath.resolveTrimRange(config, media.durationSec)
+                clipStartSec = startStr?.let { FfmpegMath.parseTimestampToSeconds(it) }?.coerceAtLeast(0.0)
+                clipEndSec = endStr?.let { FfmpegMath.parseTimestampToSeconds(it) }?.coerceAtLeast(0.0)
+            }
+            val pipePlaceholder = "__HYBRID_PIPE_INPUT__"
+            return FfmpegColorExecutionPlan(
+                effectivePeakNits = effectivePeakNits,
+                sourceIsHlg = sourceIsHlg,
+                hybridPipePlaceholder = pipePlaceholder,
+                hybridPipeSpec = FfmpegMath.HybridGpuPipeSpec(
+                    pipeInputToken = pipePlaceholder,
+                    width = pipeDims.first,
+                    height = pipeDims.second,
+                    targetFps = targetFps,
+                    clipStartSec = clipStartSec,
+                    clipEndSec = clipEndSec
+                ),
+                hybridPipeConfig = HybridGpuPipeConfig(
+                    outputWidth = pipeDims.first,
+                    outputHeight = pipeDims.second,
+                    targetFps = targetFps,
+                    sourceIsHlg = sourceIsHlg,
+                    sourceColorRangeFull = sourceColorRangeFull,
+                    hdrPeakNits = effectivePeakNits,
+                    ditherStrength = ditherStrength,
+                    clipStartUs = clipStartSec?.let { (it * 1_000_000.0).toLong() },
+                    clipEndUs = clipEndSec?.let { (it * 1_000_000.0).toLong() }
+                ),
+                hdrLutFile = null
+            )
+        }
+
+        // Katman 2 (CPU fallback): Write 33^3 tetrahedral .cube LUT inside per-job workDir
+        val lutFile = withContext(Dispatchers.IO) {
+            runCatching {
+                HdrSdrColorScience.resolveOrCreateCubeLut(
+                    directory = workDir,
+                    isHlg = sourceIsHlg,
+                    peakNits = effectivePeakNits,
+                    isWideGamutSdr = false,
+                    gridSize = HdrSdrColorScience.STUDIO_LUT_GRID_SIZE
+                )
+            }.getOrNull()
+        }
+        return FfmpegColorExecutionPlan(
+            effectivePeakNits = effectivePeakNits,
+            sourceIsHlg = sourceIsHlg,
+            hdrLutFile = lutFile
+        )
+    }
+
+    private fun cleanupPartialFfmpegArtifacts(tempOutFile: File, workDir: File) {
+        runCatching { if (tempOutFile.exists()) tempOutFile.delete() }
+        runCatching {
+            workDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("ff2pass")) f.delete()
+            }
+        }
+    }
+
     private suspend fun executeFfmpegStepPreferRemote(
         runId: Long,
         remoteSession: RemoteFfmpegWorkerClient.Session?,
@@ -1451,6 +1607,8 @@ class EncodingForegroundService : Service() {
         captureRawOutput: Boolean = false,
         wantsBenchDiag: Boolean = false,
         isInfoQuery: Boolean = false,
+        hybridPipePlaceholder: String = "",
+        hybridPipeConfig: HybridGpuPipeConfig? = null,
         onProgress: (currentSec: Double, percent: Int?, speed: String, sizeKb: Long, liveCpu: LiveCpuStatus?) -> Unit,
         onLogLine: (String) -> Unit
     ): RemoteFfmpegExecutionOutcome {
@@ -1463,6 +1621,8 @@ class EncodingForegroundService : Service() {
                 captureRawOutput = captureRawOutput,
                 wantsBenchDiag = wantsBenchDiag,
                 isInfoQuery = isInfoQuery,
+                hybridPipePlaceholder = hybridPipePlaceholder,
+                hybridPipeConfig = hybridPipeConfig,
                 onProgress = onProgress,
                 onLogLine = onLogLine
             )
@@ -1471,9 +1631,35 @@ class EncodingForegroundService : Service() {
             }
         }
 
-        // Transparent local fallback
+        // Transparent local fallback (supports optional Katman 1 GPU -> NV12 pipe too)
+        var pipeReadPfd: android.os.ParcelFileDescriptor? = null
+        var feederCancelFlag: AtomicBoolean? = null
+        var feederThread: Thread? = null
+        val feederResultRef = AtomicReference<HybridGpuPipeResult?>(null)
+        var workingArgs = rawArgs
+        if (hybridPipeConfig != null && hybridPipePlaceholder.isNotBlank() && inputUri != null) {
+            val pipeFds = android.os.ParcelFileDescriptor.createPipe()
+            val rPfd = pipeFds[0]
+            val wPfd = pipeFds[1]
+            pipeReadPfd = rPfd
+            val cFlag = AtomicBoolean(false)
+            feederCancelFlag = cFlag
+            val pipeArg = "pipe:${rPfd.fd}"
+            workingArgs = workingArgs.map { arg -> if (arg == hybridPipePlaceholder) pipeArg else arg }
+            feederThread = Thread({
+                val res = HybridGpuPipeFeeder.feedPipe(
+                    context = applicationContext,
+                    sourceUri = inputUri,
+                    config = hybridPipeConfig,
+                    writePfd = wPfd,
+                    cancelFlag = cFlag
+                )
+                feederResultRef.set(res)
+            }, "fflab-hybrid-gpu-pipe-local").apply { start() }
+        }
+
         val resolvedArgs = RemoteFfmpegWorkerService.resolveArgsWithUri(
-            args = rawArgs,
+            args = workingArgs,
             inputPlaceholder = inputPlaceholder,
             resolveUri = {
                 val uri = inputUri
@@ -1503,7 +1689,7 @@ class EncodingForegroundService : Service() {
         }
         return try {
             cpuBooster.scheduleEarlyThreadDiscovery(serviceScope)
-            val localResult = FfmpegEngine.executeStep(
+            val rawLocalResult = FfmpegEngine.executeStep(
                 args = resolvedArgs,
                 expectedDurationSec = expectedDurationSec,
                 captureRawOutput = captureRawOutput || wantsBenchDiag || isInfoQuery,
@@ -1515,6 +1701,31 @@ class EncodingForegroundService : Service() {
                 },
                 onLogLine = onLogLine
             )
+            if (feederThread != null) {
+                if (!rawLocalResult.success || rawLocalResult.cancelled) {
+                    feederCancelFlag?.set(true)
+                }
+                runCatching { pipeReadPfd?.close() }
+                pipeReadPfd = null
+                runCatching { feederThread.join(2_500L) }
+                feederThread = null
+            }
+            val feederRes = feederResultRef.get()
+            val localResult = if (
+                hybridPipeConfig != null &&
+                !rawLocalResult.cancelled &&
+                (feederRes == null || !feederRes.success)
+            ) {
+                val detail = feederRes?.errorDetail ?: "Hybrid GPU pipe feeder terminated unexpectedly"
+                rawLocalResult.copy(
+                    success = false,
+                    returnCode = if (rawLocalResult.returnCode == 0) -2 else rawLocalResult.returnCode,
+                    logs = (rawLocalResult.logs + detail).takeLast(80),
+                    rawOutput = if (rawLocalResult.rawOutput.isBlank()) detail else "${rawLocalResult.rawOutput}\n$detail"
+                )
+            } else {
+                rawLocalResult
+            }
             val finalEarly = if (wantsBenchDiag) {
                 earlyDiag.get() ?: runCatching {
                     cpuBooster.captureBenchmarkKernelDiagnostic("BenchDiag")
@@ -1528,6 +1739,9 @@ class EncodingForegroundService : Service() {
                 lateBenchDiag = if (wantsBenchDiag) lateDiag.get() else null
             )
         } finally {
+            feederCancelFlag?.set(true)
+            runCatching { pipeReadPfd?.close() }
+            runCatching { feederThread?.join(2_000L) }
             benchDiagJob?.cancel()
         }
     }
@@ -1610,200 +1824,281 @@ class EncodingForegroundService : Service() {
             val initialRemoteCpu = remoteEncoderSession?.queryInitialLiveCpu()
             val liveAllowedCpuCount = initialRemoteCpu?.activeCores
                 ?: NativeCpuAffinity.getAllowedCpus().size.takeIf { it > 0 }
-            val steps = FfmpegMath.buildFfmpegSteps(
+            val colorExecPlan = prepareFfmpegColorExecutionPlan(
                 media = media,
                 config = effectiveConfig,
-                inputTokenProvider = { inputPlaceholder },
-                outputPath = tempOutFile.absolutePath,
-                passLogPrefix = passLogPrefix,
-                strings = s,
-                subtitleFilePath = preparedSubs?.subtitleFile?.absolutePath,
-                subtitleFontsDirPath = preparedSubs?.fontsDir?.absolutePath,
-                liveAllowedCpuCount = liveAllowedCpuCount
+                workDir = workDir,
+                runId = runId
             )
+            if (!EncodingJobController.isRunActive(runId)) return
 
+            var activeHybridSpec = colorExecPlan.hybridPipeSpec
+            var activeHybridConfig = colorExecPlan.hybridPipeConfig
+            var activeLutPath = colorExecPlan.hdrLutFile?.absolutePath
+            var retriedWithLutFallback = false
             val executedCommands = mutableListOf<String>()
+            var lastAttemptedStepArgs: List<String>? = null
 
-            for ((idx, step) in steps.withIndex()) {
+            while (true) {
                 if (!EncodingJobController.isRunActive(runId)) return
-                val passNum = idx + 1
-                val totalPasses = steps.size
-                val stepTerminalCmd = FfmpegMath.formatCommandForTerminal(
-                    toolBinary = "ffmpeg",
-                    args = step.args,
-                    mediaFileName = media.fileName,
-                    workDirPath = workDir.absolutePath,
-                    inputPlaceholder = inputPlaceholder
+                val steps = FfmpegMath.buildFfmpegSteps(
+                    media = media,
+                    config = effectiveConfig,
+                    inputTokenProvider = { inputPlaceholder },
+                    outputPath = tempOutFile.absolutePath,
+                    passLogPrefix = passLogPrefix,
+                    strings = s,
+                    subtitleFilePath = preparedSubs?.subtitleFile?.absolutePath,
+                    subtitleFontsDirPath = preparedSubs?.fontsDir?.absolutePath,
+                    liveAllowedCpuCount = liveAllowedCpuCount,
+                    enableHdrToSdrTonemap = true,
+                    hdrLutPath = activeLutPath,
+                    hybridPipeSpec = activeHybridSpec
                 )
-                executedCommands.add(stepTerminalCmd)
-                if (totalPasses > 1) {
-                    appendLog("${s.logTagStep(passNum, totalPasses)} ${step.label}")
-                }
+                lastAttemptedStepArgs = steps.lastOrNull()?.args
+                executedCommands.clear()
+                var failedStepResult: FfmpegStepResult? = null
+                var failedStepArgs: List<String> = emptyList()
+                var failedStepTerminalCmd = ""
 
-                val initialLiveCpu = initialRemoteCpu ?: cpuBooster.sampleLiveCpuStatusCached(force = true)
-                EncodingJobController.updateStateIfActive(
-                    runId,
-                    EncodingState.Running(
-                        modeTitle = modeTitle,
-                        outputFileName = expectedOutputName,
+                for ((idx, step) in steps.withIndex()) {
+                    if (!EncodingJobController.isRunActive(runId)) return
+                    val passNum = idx + 1
+                    val totalPasses = steps.size
+                    val stepTerminalCmd = FfmpegMath.formatCommandForTerminal(
+                        toolBinary = "ffmpeg",
+                        args = step.args,
+                        mediaFileName = media.fileName,
+                        workDirPath = workDir.absolutePath,
+                        inputPlaceholder = inputPlaceholder
+                    )
+                    executedCommands.add(stepTerminalCmd)
+                    if (totalPasses > 1) {
+                        appendLog("${s.logTagStep(passNum, totalPasses)} ${step.label}")
+                    }
+
+                    val initialLiveCpu = initialRemoteCpu ?: cpuBooster.sampleLiveCpuStatusCached(force = true)
+                    EncodingJobController.updateStateIfActive(
+                        runId,
+                        EncodingState.Running(
+                            modeTitle = modeTitle,
+                            outputFileName = expectedOutputName,
+                            passIndex = passNum,
+                            totalPasses = totalPasses,
+                            statusMessage = step.label,
+                            currentTimeSec = 0.0,
+                            totalDurationSec = step.expectedDurationSec,
+                            percent = if (step.expectedDurationSec != null) 0 else null,
+                            speed = "...",
+                            sizeKb = 0L,
+                            logs = currentLogs(),
+                            summaryBanner = summaryBanner,
+                            videoSpecsSummary = videoSpecsSummary,
+                            presetLabel = presetLabel,
+                            canSwitchToTurbo = canSwitchToTurbo,
+                            activePerfStamps = activePerfStamps,
+                            executedCommand = stepTerminalCmd,
+                            liveCpuStatus = initialLiveCpu
+                        )
+                    )
+                    updateNotificationThrottled(
+                        runId = runId,
+                        title = "FFmpeg · $modeLocalizedTitle",
+                        text = step.label,
+                        percent = 0,
                         passIndex = passNum,
                         totalPasses = totalPasses,
-                        statusMessage = step.label,
-                        currentTimeSec = 0.0,
-                        totalDurationSec = step.expectedDurationSec,
-                        percent = if (step.expectedDurationSec != null) 0 else null,
-                        speed = "...",
-                        sizeKb = 0L,
-                        logs = currentLogs(),
-                        summaryBanner = summaryBanner,
-                        videoSpecsSummary = videoSpecsSummary,
-                        presetLabel = presetLabel,
-                        canSwitchToTurbo = canSwitchToTurbo,
-                        activePerfStamps = activePerfStamps,
-                        executedCommand = stepTerminalCmd,
-                        liveCpuStatus = initialLiveCpu
+                        force = true
                     )
-                )
-                updateNotificationThrottled(
-                    runId = runId,
-                    title = "FFmpeg · $modeLocalizedTitle",
-                    text = step.label,
-                    percent = 0,
-                    passIndex = passNum,
-                    totalPasses = totalPasses,
-                    force = true
-                )
 
-                var lastUiEmitMs = 0L
-                var lastEmittedPct: Int? = null
-                var lastEmittedWholeSec = -1L
-                var lastEmittedTenthMb = -1L
-                var lastLogEmitMs = 0L
+                    var lastUiEmitMs = 0L
+                    var lastEmittedPct: Int? = null
+                    var lastEmittedWholeSec = -1L
+                    var lastEmittedTenthMb = -1L
+                    var lastLogEmitMs = 0L
 
-                val stepOutcome = executeFfmpegStepPreferRemote(
-                    runId = runId,
-                    remoteSession = remoteEncoderSession,
-                    rawArgs = step.args,
-                    inputPlaceholder = inputPlaceholder,
-                    inputUri = media.uri,
-                    expectedDurationSec = step.expectedDurationSec,
-                    onProgress = { curSec, pct, spd, kb, liveCpu ->
-                        if (!EncodingJobController.isRunActive(runId)) return@executeFfmpegStepPreferRemote
-                        cpuBooster.pulseIfDue()
-                        val nowMs = SystemClock.elapsedRealtime()
-                        val wholeSec = kotlin.math.floor(curSec.coerceAtLeast(0.0)).toLong()
-                        val tenthMb = (kb * 10L) / 1024L
-                        val pctChanged = pct != lastEmittedPct
-                        val visualChanged = pctChanged || wholeSec != lastEmittedWholeSec || tenthMb != lastEmittedTenthMb
-                        val reachedBoundary = lastUiEmitMs == 0L || (pct == 100 && lastEmittedPct != 100)
-                        if (reachedBoundary || (visualChanged && nowMs - lastUiEmitMs >= FFMPEG_UI_EMIT_INTERVAL_MS)) {
-                            lastUiEmitMs = nowMs
-                            lastEmittedPct = pct
-                            lastEmittedWholeSec = wholeSec
-                            lastEmittedTenthMb = tenthMb
-                            EncodingJobController.updateStateIfActive(
-                                runId,
-                                EncodingState.Running(
-                                    modeTitle = modeTitle,
-                                    outputFileName = expectedOutputName,
-                                    passIndex = passNum,
-                                    totalPasses = totalPasses,
-                                    statusMessage = step.label,
-                                    currentTimeSec = wholeSec.toDouble(),
+                    val stepOutcome = executeFfmpegStepPreferRemote(
+                        runId = runId,
+                        remoteSession = remoteEncoderSession,
+                        rawArgs = step.args,
+                        inputPlaceholder = inputPlaceholder,
+                        inputUri = media.uri,
+                        expectedDurationSec = step.expectedDurationSec,
+                        hybridPipePlaceholder = if (activeHybridConfig != null) colorExecPlan.hybridPipePlaceholder else "",
+                        hybridPipeConfig = activeHybridConfig,
+                        onProgress = { curSec, pct, spd, kb, liveCpu ->
+                            if (!EncodingJobController.isRunActive(runId)) return@executeFfmpegStepPreferRemote
+                            cpuBooster.pulseIfDue()
+                            val nowMs = SystemClock.elapsedRealtime()
+                            val wholeSec = kotlin.math.floor(curSec.coerceAtLeast(0.0)).toLong()
+                            val tenthMb = (kb * 10L) / 1024L
+                            val pctChanged = pct != lastEmittedPct
+                            val visualChanged = pctChanged || wholeSec != lastEmittedWholeSec || tenthMb != lastEmittedTenthMb
+                            val reachedBoundary = lastUiEmitMs == 0L || (pct == 100 && lastEmittedPct != 100)
+                            if (reachedBoundary || (visualChanged && nowMs - lastUiEmitMs >= FFMPEG_UI_EMIT_INTERVAL_MS)) {
+                                lastUiEmitMs = nowMs
+                                lastEmittedPct = pct
+                                lastEmittedWholeSec = wholeSec
+                                lastEmittedTenthMb = tenthMb
+                                EncodingJobController.updateStateIfActive(
+                                    runId,
+                                    EncodingState.Running(
+                                        modeTitle = modeTitle,
+                                        outputFileName = expectedOutputName,
+                                        passIndex = passNum,
+                                        totalPasses = totalPasses,
+                                        statusMessage = step.label,
+                                        currentTimeSec = wholeSec.toDouble(),
+                                        totalDurationSec = step.expectedDurationSec,
+                                        percent = pct,
+                                        speed = spd,
+                                        sizeKb = kb,
+                                        logs = currentLogs(),
+                                        summaryBanner = summaryBanner,
+                                        videoSpecsSummary = videoSpecsSummary,
+                                        presetLabel = presetLabel,
+                                        canSwitchToTurbo = canSwitchToTurbo,
+                                        activePerfStamps = activePerfStamps,
+                                        executedCommand = stepTerminalCmd,
+                                        liveCpuStatus = liveCpu ?: initialLiveCpu
+                                    )
+                                )
+                            }
+                            if (isNotificationUpdateDue(nowMs)) {
+                                val liveStrings = AppLanguageController.currentStrings()
+                                val notifText = FfmpegMath.formatTelemetryLine(
+                                    currentSec = wholeSec.toDouble(),
                                     totalDurationSec = step.expectedDurationSec,
                                     percent = pct,
                                     speed = spd,
                                     sizeKb = kb,
-                                    logs = currentLogs(),
-                                    summaryBanner = summaryBanner,
-                                    videoSpecsSummary = videoSpecsSummary,
-                                    presetLabel = presetLabel,
-                                    canSwitchToTurbo = canSwitchToTurbo,
-                                    activePerfStamps = activePerfStamps,
-                                    executedCommand = stepTerminalCmd,
-                                    liveCpuStatus = liveCpu ?: initialLiveCpu
+                                    includePercent = false,
+                                    strings = liveStrings
                                 )
-                            )
-                        }
-                        if (isNotificationUpdateDue(nowMs)) {
-                            val liveStrings = AppLanguageController.currentStrings()
-                            val notifText = FfmpegMath.formatTelemetryLine(
-                                currentSec = wholeSec.toDouble(),
-                                totalDurationSec = step.expectedDurationSec,
-                                percent = pct,
-                                speed = spd,
-                                sizeKb = kb,
-                                includePercent = false,
-                                strings = liveStrings
-                            )
-                            val titlePrefix = if (totalPasses > 1) "($passNum/$totalPasses) " else ""
-                            updateNotificationThrottled(
-                                runId = runId,
-                                title = "FFmpeg · $titlePrefix${config.mode.localizedTitle(liveStrings)}",
-                                text = notifText,
-                                percent = pct,
-                                passIndex = passNum,
-                                totalPasses = totalPasses,
-                                force = false
-                            )
-                        }
-                    },
-                    onLogLine = { line ->
-                        if (!EncodingJobController.isRunActive(runId)) return@executeFfmpegStepPreferRemote
-                        appendLog(line)
-                        val nowMs = SystemClock.elapsedRealtime()
-                        if (nowMs - lastLogEmitMs >= 320L) {
-                            lastLogEmitMs = nowMs
-                            val snapshot = currentLogs()
-                            val cur = EncodingJobController.state.value
-                            if (cur is EncodingState.Running && cur.logs !== snapshot) {
-                                EncodingJobController.updateStateIfActive(
-                                    runId,
-                                    cur.copy(logs = snapshot)
+                                val titlePrefix = if (totalPasses > 1) "($passNum/$totalPasses) " else ""
+                                updateNotificationThrottled(
+                                    runId = runId,
+                                    title = "FFmpeg · $titlePrefix${config.mode.localizedTitle(liveStrings)}",
+                                    text = notifText,
+                                    percent = pct,
+                                    passIndex = passNum,
+                                    totalPasses = totalPasses,
+                                    force = false
                                 )
                             }
+                        },
+                        onLogLine = { line ->
+                            if (!EncodingJobController.isRunActive(runId)) return@executeFfmpegStepPreferRemote
+                            appendLog(line)
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastLogEmitMs >= 320L) {
+                                lastLogEmitMs = nowMs
+                                val snapshot = currentLogs()
+                                val cur = EncodingJobController.state.value
+                                if (cur is EncodingState.Running && cur.logs !== snapshot) {
+                                    EncodingJobController.updateStateIfActive(
+                                        runId,
+                                        cur.copy(logs = snapshot)
+                                    )
+                                }
+                            }
                         }
-                    }
-                )
-                val stepResult = stepOutcome.result
+                    )
+                    val stepResult = stepOutcome.result
 
-                if (!EncodingJobController.isRunActive(runId) || stepResult.cancelled) {
-                    return
+                    if (!EncodingJobController.isRunActive(runId) || stepResult.cancelled) {
+                        return
+                    }
+
+                    if (!stepResult.success) {
+                        failedStepResult = stepResult
+                        failedStepArgs = step.args
+                        failedStepTerminalCmd = stepTerminalCmd
+                        break
+                    }
                 }
 
-                if (!stepResult.success) {
-                    val curS = AppLanguageController.currentStrings()
-                    val errMsg = curS.errFfmpegExitCode(stepResult.returnCode)
-                    appendLog("${curS.logTagError} $errMsg")
-                    val hint = resolveContextualHint(config, curS)
-                    val snapLogs = currentLogs()
-                    EncodingJobController.updateStateIfActive(
-                        runId,
-                        EncodingState.Failed(
+                if (failedStepResult == null) {
+                    break
+                }
+
+                // Silent automatic fallbacks:
+                // 1) Katman 1 (Hybrid GPU -> NV12 Pipe) failed -> silently fall back to Katman 2 (33^3 .cube LUT)
+                if (!retriedWithLutFallback && activeHybridConfig != null) {
+                    retriedWithLutFallback = true
+                    cleanupPartialFfmpegArtifacts(tempOutFile, workDir)
+                    activeHybridSpec = null
+                    activeHybridConfig = null
+                    val fallbackLut = withContext(Dispatchers.IO) {
+                        runCatching {
+                            HdrSdrColorScience.resolveOrCreateCubeLut(
+                                directory = workDir,
+                                isHlg = colorExecPlan.sourceIsHlg,
+                                peakNits = colorExecPlan.effectivePeakNits,
+                                isWideGamutSdr = false,
+                                gridSize = HdrSdrColorScience.STUDIO_LUT_GRID_SIZE
+                            )
+                        }.getOrNull()
+                    }
+                    activeLutPath = fallbackLut?.absolutePath
+                    continue
+                }
+
+                // 2) Katman 0B (`colorspace` filter on Wide-Gamut BT.2020 SDR) failed -> fall back to 33^3 Wide-Gamut LUT
+                if (!retriedWithLutFallback &&
+                    effectiveConfig.bitDepth == BitDepthOption.BIT_8 &&
+                    media.isWideGamutSdr &&
+                    activeLutPath.isNullOrBlank()
+                ) {
+                    retriedWithLutFallback = true
+                    cleanupPartialFfmpegArtifacts(tempOutFile, workDir)
+                    val wgLut = withContext(Dispatchers.IO) {
+                        runCatching {
+                            HdrSdrColorScience.resolveOrCreateCubeLut(
+                                directory = workDir,
+                                isHlg = false,
+                                isWideGamutSdr = true,
+                                gridSize = HdrSdrColorScience.STUDIO_LUT_GRID_SIZE
+                            )
+                        }.getOrNull()
+                    }
+                    if (wgLut != null) {
+                        activeLutPath = wgLut.absolutePath
+                        continue
+                    }
+                }
+
+                val curS = AppLanguageController.currentStrings()
+                val errMsg = curS.errFfmpegExitCode(failedStepResult.returnCode)
+                appendLog("${curS.logTagError} $errMsg")
+                val hint = resolveContextualHint(config, curS)
+                val snapLogs = currentLogs()
+                EncodingJobController.updateStateIfActive(
+                    runId,
+                    EncodingState.Failed(
+                        modeTitle = modeTitle,
+                        errorMessage = errMsg,
+                        hint = hint,
+                        logs = snapLogs,
+                        wasCancelled = false,
+                        executedCommand = failedStepTerminalCmd,
+                        rawErrorDetails = FfmpegMath.buildAiRawErrorReport(
                             modeTitle = modeTitle,
                             errorMessage = errMsg,
-                            hint = hint,
-                            logs = snapLogs,
-                            wasCancelled = false,
-                            executedCommand = stepTerminalCmd,
-                            rawErrorDetails = FfmpegMath.buildAiRawErrorReport(
-                                modeTitle = modeTitle,
-                                errorMessage = errMsg,
-                                mediaFileName = media.fileName,
-                                mediaSummary = describeMediaForErrorReport(media),
-                                executedCommand = FfmpegMath.formatCommandForErrorReport(
-                                    toolBinary = "ffmpeg",
-                                    args = step.args,
-                                    mediaExtension = media.extension
-                                ),
-                                returnCode = stepResult.returnCode,
-                                rawOutput = stepResult.rawOutput,
-                                logs = snapLogs
-                            )
+                            mediaFileName = media.fileName,
+                            mediaSummary = describeMediaForErrorReport(media),
+                            executedCommand = FfmpegMath.formatCommandForErrorReport(
+                                toolBinary = "ffmpeg",
+                                args = failedStepArgs,
+                                mediaExtension = media.extension
+                            ),
+                            returnCode = failedStepResult.returnCode,
+                            rawOutput = failedStepResult.rawOutput,
+                            logs = snapLogs
                         )
                     )
-                    return
-                }
+                )
+                return
             }
 
             if (!EncodingJobController.isRunActive(runId)) return
@@ -1827,8 +2122,8 @@ class EncodingForegroundService : Service() {
                             errorMessage = curS.errOutputNotCreated,
                             mediaFileName = media.fileName,
                             mediaSummary = describeMediaForErrorReport(media),
-                            executedCommand = steps.lastOrNull()?.let {
-                                FfmpegMath.formatCommandForErrorReport("ffmpeg", it.args, media.extension)
+                            executedCommand = lastAttemptedStepArgs?.let {
+                                FfmpegMath.formatCommandForErrorReport("ffmpeg", it, media.extension)
                             },
                             logs = snapLogs
                         )
@@ -2731,6 +3026,31 @@ class EncodingForegroundService : Service() {
             val passLogPrefix = File(prepWorkDir, "ff2pass_prep").absolutePath
             val inputPlaceholder = "__FFMPEG_LAZY_PREP_INPUT__"
             val initialPrepLiveCpu = remoteEncoderSession?.queryInitialLiveCpu()
+            val prepLutPath = if (prepConfig.bitDepth == BitDepthOption.BIT_8 && effectivePrepMedia.needsHdrToSdrTonemap) {
+                val prepIsHlg = effectivePrepMedia.colorTransfer?.lowercase(Locale.US)?.let {
+                    it.contains("arib-std-b67") || it.contains("hlg")
+                } == true
+                val prepPeakNits = withContext(Dispatchers.IO) {
+                    HdrKeyframePeakAnalyzer.resolveEffectivePeakNits(
+                        context = applicationContext,
+                        sourceUri = effectivePrepMedia.uri,
+                        media = effectivePrepMedia
+                    )
+                }
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        HdrSdrColorScience.resolveOrCreateCubeLut(
+                            directory = prepWorkDir,
+                            isHlg = prepIsHlg,
+                            peakNits = prepPeakNits,
+                            isWideGamutSdr = false,
+                            gridSize = HdrSdrColorScience.STUDIO_LUT_GRID_SIZE
+                        ).absolutePath
+                    }.getOrNull()
+                }
+            } else {
+                null
+            }
             val steps = FfmpegMath.buildFfmpegSteps(
                 media = effectivePrepMedia,
                 config = prepConfig,
@@ -2738,7 +3058,9 @@ class EncodingForegroundService : Service() {
                 outputPath = prepFile.absolutePath,
                 passLogPrefix = passLogPrefix,
                 strings = s,
-                liveAllowedCpuCount = initialPrepLiveCpu?.activeCores
+                liveAllowedCpuCount = initialPrepLiveCpu?.activeCores,
+                enableHdrToSdrTonemap = true,
+                hdrLutPath = prepLutPath
             )
 
             for ((idx, step) in steps.withIndex()) {

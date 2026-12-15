@@ -1715,16 +1715,22 @@ class FfmpegMathTest {
         assertFalse("MKV must not include MP4-only -movflags", argsWithSubs.contains("-movflags"))
         assertTrue(argsWithSubs.contains("-avoid_negative_ts") && argsWithSubs.contains("make_zero"))
         assertTrue(argsWithSubs.contains("-profile:v") && argsWithSubs.contains("main10"))
-        assertFalse(argsWithSubs.contains("-color_primaries"))
-        assertFalse(argsWithSubs.contains("-color_trc"))
-        assertFalse(argsWithSubs.contains("-colorspace"))
+        assertEquals("bt2020", argsWithSubs[argsWithSubs.indexOf("-color_primaries") + 1])
+        assertEquals("smpte2084", argsWithSubs[argsWithSubs.indexOf("-color_trc") + 1])
+        assertEquals("bt2020nc", argsWithSubs[argsWithSubs.indexOf("-colorspace") + 1])
+        assertEquals("tv", argsWithSubs[argsWithSubs.indexOf("-color_range") + 1])
         val x265Idx = argsWithSubs.indexOf("-x265-params")
         assertTrue(x265Idx >= 0)
         val x265Str = argsWithSubs[x265Idx + 1]
         assertTrue(x265Str.contains("open-gop=0:repeat-headers=1"))
-        assertFalse(x265Str.contains("hdr10=1"))
-        assertFalse(x265Str.contains("colorprim="))
-        assertFalse(x265Str.contains("master-display="))
+        assertTrue(x265Str.contains("colorprim=bt2020"))
+        assertTrue(x265Str.contains("transfer=smpte2084"))
+        assertTrue(x265Str.contains("colormatrix=bt2020nc"))
+        assertTrue(x265Str.contains("range=limited"))
+        assertTrue(x265Str.contains("hdr10=1"))
+        assertTrue(x265Str.contains("hdr10-opt=1"))
+        assertTrue(x265Str.contains("master-display=$masterDisplay"))
+        assertTrue(x265Str.contains("max-cll=1000,400"))
 
         // 2) Precise Trim (CRF_AUDIO_COPY) WITHOUT subtitles -> MKV+eac3 STILL stays .mkv so Android HW
         //    never chokes on broken MP4 eac3 frame size (`track 1: codec frame size is not set`).
@@ -1748,7 +1754,7 @@ class FfmpegMathTest {
         assertTrue(aacArgs.contains("-af") && aacArgs.contains("aresample=async=1:first_pts=0"))
         assertTrue(aacArgs.contains("-avoid_negative_ts") && aacArgs.contains("make_zero"))
 
-        // 4) Explicit HDR10 -> 8-bit SDR emits pure scale filter and -pix_fmt yuv420p with ZERO eq/color/tonemap filters
+        // 4) Explicit HDR10 -> 8-bit SDR always stamps BT.709 SDR Limited VUI (NEVER HDR tags on 8-bit)
         val trimHdrTo8Bit = trimAacNoSubs.copy(bitDepth = BitDepthOption.BIT_8)
         val hdrToSdrArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
@@ -1762,14 +1768,18 @@ class FfmpegMathTest {
         assertTrue(vfIdx >= 0)
         val vfStr = hdrToSdrArgs[vfIdx + 1]
         assertEquals("scale=1280:-2", vfStr)
-        assertFalse(hdrToSdrArgs.contains("-color_primaries"))
-        assertFalse(hdrToSdrArgs.contains("-color_trc"))
-        assertFalse(hdrToSdrArgs.contains("-colorspace"))
-        assertFalse(hdrToSdrArgs.contains("-color_range"))
+        assertEquals("bt709", hdrToSdrArgs[hdrToSdrArgs.indexOf("-color_primaries") + 1])
+        assertEquals("bt709", hdrToSdrArgs[hdrToSdrArgs.indexOf("-color_trc") + 1])
+        assertEquals("bt709", hdrToSdrArgs[hdrToSdrArgs.indexOf("-colorspace") + 1])
+        assertEquals("tv", hdrToSdrArgs[hdrToSdrArgs.indexOf("-color_range") + 1])
+        val sdrX265Str = hdrToSdrArgs[hdrToSdrArgs.indexOf("-x265-params") + 1]
+        assertFalse("8-bit output must NEVER stamp hdr10=1", sdrX265Str.contains("hdr10=1"))
+        assertFalse("8-bit output must NEVER stamp smpte2084", sdrX265Str.contains("smpte2084"))
+        assertTrue(sdrX265Str.contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"))
         assertTrue(hdrToSdrArgs.contains("-pix_fmt") && hdrToSdrArgs.contains("yuv420p"))
         assertTrue(hdrToSdrArgs.contains("-profile:v") && hdrToSdrArgs.contains("main"))
 
-        // 4b) Even if a legacy hdrLutPath is passed, FFmpeg emits zero eq/lut3d/zscale color filters
+        // 4b) Katman 2: HDR10 -> 8-bit SDR with 33^3 .cube LUT downscales FIRST, then applies lut3d tetrahedral -> BT.709 Limited yuv420p
         val hdrLutArgs = FfmpegMath.buildFfmpegSteps(
             media = sampleHdrMkv,
             config = trimHdrTo8Bit,
@@ -1780,7 +1790,10 @@ class FfmpegMathTest {
             hdrLutPath = "/data/cache/hdr_to_sdr_bt2390.cube"
         ).single().args
         val lutVf = hdrLutArgs[hdrLutArgs.indexOf("-vf") + 1]
-        assertEquals("scale=1280:-2", lutVf)
+        assertEquals(
+            "scale=1280:-2:in_color_matrix=bt2020nc:in_range=tv,format=rgb24,lut3d=file='/data/cache/hdr_to_sdr_bt2390.cube':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            lutVf
+        )
 
         // 4c) AUDIO_ONLY_AAC includes aresample=async=1:first_pts=0 for clean zero-offset AAC timestamps
         val audioOnlyArgs = FfmpegMath.buildFfmpegSteps(
@@ -1812,7 +1825,7 @@ class FfmpegMathTest {
     }
 
     @Test
-    fun tenBitToEightBitFfmpegEmitsCleanRawOutputWithoutColorFilters() {
+    fun tenBitAndHdrFfmpegThreeTierColorPipelineAndTenBitPassthroughWorkCorrectly() {
         val discordH264 = ModeConfigState(
             mode = ProcessingMode.DISCORD_20MB,
             codec = VideoCodecOption.H264,
@@ -1823,7 +1836,7 @@ class FfmpegMathTest {
             audioBitrateInput = "128"
         )
 
-        // 1) 10-bit HDR MKV missing color_transfer -> FFmpeg omits eq/tonemap/colorimetry tags completely
+        // 1) Katman 2: True HDR PQ -> 8-bit H.264 2-Pass ABR with 33^3 .cube LUT
         val hdrMissingTrc = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "movie_4k_10bit.mkv",
@@ -1849,19 +1862,48 @@ class FfmpegMathTest {
             inputTokenProvider = { "\$IN" },
             outputPath = "out.mp4",
             passLogPrefix = "/tmp/p",
-            enableHdrToSdrTonemap = true
+            enableHdrToSdrTonemap = true,
+            hdrLutPath = "/cache/editerya_lut_pq_1000_33.cube"
         )
         assertEquals(2, hdrSteps.size)
         for (step in hdrSteps) {
-            assertFalse("FFmpeg must not emit -vf eq/tonemap without scaling", step.args.contains("-vf"))
-            assertFalse(step.args.contains("-color_primaries"))
-            assertFalse(step.args.contains("-color_trc"))
-            assertFalse(step.args.contains("-colorspace"))
-            assertFalse(step.args.contains("-color_range"))
+            val vf = step.args[step.args.indexOf("-vf") + 1]
+            assertTrue("Expected locked bt2020nc scale + rgb24 + lut3d tetrahedral: $vf",
+                vf.contains("scale=iw:ih:in_color_matrix=bt2020nc:in_range=tv,format=rgb24,lut3d=file='/cache/editerya_lut_pq_1000_33.cube':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"))
+            assertFalse("Must never use eq filter for HDR->SDR", vf.contains("eq="))
+            assertEquals("bt709", step.args[step.args.indexOf("-color_primaries") + 1])
+            assertEquals("bt709", step.args[step.args.indexOf("-color_trc") + 1])
+            assertEquals("bt709", step.args[step.args.indexOf("-colorspace") + 1])
+            assertEquals("tv", step.args[step.args.indexOf("-color_range") + 1])
+            assertEquals("colorprim=bt709:transfer=bt709:colormatrix=bt709", step.args[step.args.indexOf("-x264-params") + 1])
             assertTrue(step.args.contains("-pix_fmt") && step.args.contains("yuv420p"))
         }
 
-        // 2) 10-bit Wide-Gamut SDR -> zero eq/color filters
+        // 1b) Hardsub + HDR -> 8-bit: `ass=...` MUST appear AFTER lut3d and format=yuv420p
+        val hardsubCfg = ModeConfigState(
+            mode = ProcessingMode.EMBED_SUBTITLES,
+            subtitleEmbedMode = com.editerya.domain.SubtitleEmbedMode.HARDSUB,
+            codec = VideoCodecOption.H264,
+            bitDepth = BitDepthOption.BIT_8
+        )
+        val hardsubArgs = FfmpegMath.buildFfmpegSteps(
+            media = hdrMissingTrc,
+            config = hardsubCfg,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "hardsub.mp4",
+            passLogPrefix = "/tmp/p",
+            subtitleFilePath = "/cache/sub.ass",
+            subtitleFontsDirPath = "/cache/fonts",
+            enableHdrToSdrTonemap = true,
+            hdrLutPath = "/cache/editerya_lut_pq_1000_33.cube"
+        ).single().args
+        val hardsubVf = hardsubArgs[hardsubArgs.indexOf("-vf") + 1]
+        val lutPos = hardsubVf.indexOf("lut3d=")
+        val yuvPos = hardsubVf.indexOf("format=yuv420p")
+        val assPos = hardsubVf.indexOf("ass=")
+        assertTrue("Hardsub ass= must follow lut3d and format=yuv420p: $hardsubVf", lutPos >= 0 && yuvPos > lutPos && assPos > yuvPos)
+
+        // 2) Katman 0B: 10-bit Wide-Gamut BT.2020 SDR -> fast SIMD colorspace (post-downscale) + BT.709 VUI
         val wideGamutSdr = hdrMissingTrc.copy(
             colorTransfer = "bt709",
             hdrMasterDisplay = null,
@@ -1871,16 +1913,30 @@ class FfmpegMathTest {
         assertTrue(wideGamutSdr.isWideGamutSdr)
         val widePass2 = FfmpegMath.buildFfmpegSteps(
             media = wideGamutSdr,
-            config = discordH264,
+            config = discordH264.copy(resolution = ResolutionOption.P1080),
             inputTokenProvider = { "\$IN" },
             outputPath = "out.mp4",
             passLogPrefix = "/tmp/p",
             enableHdrToSdrTonemap = true
         )[1].args
-        assertFalse("10-bit wide-gamut SDR without resize must not emit -vf", widePass2.contains("-vf"))
-        assertFalse(widePass2.contains("-color_primaries"))
+        val wideVf = widePass2[widePass2.indexOf("-vf") + 1]
+        assertEquals("scale=1920:-2,colorspace=all=bt709:iall=bt2020:irange=tv:range=tv:fast=1,format=yuv420p", wideVf)
+        assertEquals("bt709", widePass2[widePass2.indexOf("-color_primaries") + 1])
 
-        // 3) 10-bit Standard SDR -> zero filter overhead and no forced colorimetry tags
+        // 2b) Katman 0B LUT fallback when colorspace filter fails at runtime
+        val wideLutPass2 = FfmpegMath.buildFfmpegSteps(
+            media = wideGamutSdr,
+            config = discordH264,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            hdrLutPath = "/cache/wg2020_sdr_33.cube"
+        )[1].args
+        val wideLutVf = wideLutPass2[wideLutPass2.indexOf("-vf") + 1]
+        assertTrue("Wide-gamut fallback must use 33^3 lut3d: $wideLutVf", wideLutVf.contains("lut3d=file='/cache/wg2020_sdr_33.cube':interp=tetrahedral"))
+
+        // 3) Katman 0A: Non-HDR 10-bit Standard BT.709 SDR -> matrix/range-locked scale + BT.709 VUI (NO tonemap/eq)
         val tenBitSdr = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "125829.mkv",
@@ -1906,10 +1962,64 @@ class FfmpegMathTest {
             passLogPrefix = "/tmp/p",
             enableHdrToSdrTonemap = true
         )[1].args
-        assertFalse("10-bit standard SDR without resize must not emit an unnecessary -vf chain", sdrPass2.contains("-vf"))
-        assertFalse(sdrPass2.contains("-color_primaries"))
-        assertFalse(sdrPass2.contains("-color_trc"))
-        assertFalse(sdrPass2.contains("-colorspace"))
-        assertFalse(sdrPass2.contains("-color_range"))
+        val sdrVf = sdrPass2[sdrPass2.indexOf("-vf") + 1]
+        assertEquals("scale=iw:ih:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv,format=yuv420p", sdrVf)
+        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_primaries") + 1])
+        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-color_trc") + 1])
+        assertEquals("bt709", sdrPass2[sdrPass2.indexOf("-colorspace") + 1])
+        assertEquals("tv", sdrPass2[sdrPass2.indexOf("-color_range") + 1])
+
+        // 4) Katman 1: Hybrid GPU NV12 Pipe -> FFmpeg 2-Pass ABR (no double-encode, no scale/lut3d, audio from input 1)
+        val pipeDims = FfmpegMath.resolveHybridPipeDimensions(hdrMissingTrc, discordH264.copy(resolution = ResolutionOption.P1080))
+        assertEquals(1920 to 800, pipeDims)
+        val pipeSpec = FfmpegMath.HybridGpuPipeSpec(
+            pipeInputToken = "__HYBRID_PIPE_INPUT__",
+            width = 1920,
+            height = 800,
+            targetFps = 29.97
+        )
+        val pipeSteps = FfmpegMath.buildFfmpegSteps(
+            media = hdrMissingTrc,
+            config = discordH264.copy(resolution = ResolutionOption.P1080),
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            hybridPipeSpec = pipeSpec
+        )
+        assertEquals(2, pipeSteps.size)
+        val p1 = pipeSteps[0].args
+        assertTrue(p1.contains("-f") && p1.contains("rawvideo") && p1.contains("nv12"))
+        assertTrue(p1.contains("1920x800") && p1.contains("29.97"))
+        assertTrue(p1.contains("__HYBRID_PIPE_INPUT__"))
+        assertFalse("Pass 1 rawvideo pipe should not open source file as input 1", p1.contains("\$IN"))
+        assertFalse("Katman 1 pipe must not emit redundant -vf scale/lut3d", p1.contains("-vf"))
+        val p2 = pipeSteps[1].args
+        assertTrue(p2.contains("__HYBRID_PIPE_INPUT__") && p2.contains("\$IN"))
+        assertTrue(p2.contains("0:v:0") && p2.contains("1:a:0?"))
+        assertFalse("Katman 1 Pass 2 must not emit redundant -vf", p2.contains("-vf"))
+        assertEquals("bt709", p2[p2.lastIndexOf("-color_primaries") + 1])
+
+        // 5) 3.0 HLG 10-bit preservation emits atc-sei=18 + arib-std-b67 + bt2020nc
+        val hlg10 = hdrMissingTrc.copy(
+            colorTransfer = "arib-std-b67",
+            hdrMasterDisplay = null,
+            hdrMaxCll = null
+        )
+        val hlgArgs = FfmpegMath.buildFfmpegSteps(
+            media = hlg10,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "\$IN" },
+            outputPath = "hlg10.mkv",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        val hlgX265 = hlgArgs[hlgArgs.indexOf("-x265-params") + 1]
+        assertTrue("HLG 10-bit must emit atc-sei=18: $hlgX265", hlgX265.contains("atc-sei=18"))
+        assertTrue(hlgX265.contains("transfer=arib-std-b67"))
+        assertFalse("HLG 10-bit must not emit PQ hdr10=1", hlgX265.contains("hdr10=1"))
     }
 }

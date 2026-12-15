@@ -32,7 +32,10 @@ object HdrSdrColorScience {
 
     const val SDR_REFERENCE_WHITE_NITS = 203.0
     const val DEFAULT_HDR_PEAK_NITS = 1000.0
-    const val STUDIO_LUT_GRID_SIZE = 65
+    /** L2/L3 cache-friendly 33x33x33 tetrahedral 3D LUT (35,937 entries — 8x smaller than 65^3). */
+    const val STUDIO_LUT_GRID_SIZE = 33
+    /** Compact 17x17x17 LUT option for low-memory fallback devices. */
+    const val COMPACT_LUT_GRID_SIZE = 17
 
     // Tunable fast pure-YUV FFmpeg `eq` color-compensation presets for 10-bit HDR / Wide-Gamut -> 8-bit SDR.
     // Runs directly on planar `yuv420p` via 256-entry 1D LUTs (~0.5% CPU, zero zscale/lut3d/RGB round-trip)
@@ -393,8 +396,8 @@ object HdrSdrColorScience {
     }
 
     /**
-     * Writes an Adobe `.cube` 3D LUT file (`gridSize^3`, default 65x65x65) for FFmpeg's native
-     * `lut3d=interp=tetrahedral` filter. Zero per-entry String.format allocations (~30-50ms).
+     * Writes an Adobe `.cube` 3D LUT file (`gridSize^3`, default 33x33x33 = 35,937 entries) for
+     * FFmpeg's native `lut3d=interp=tetrahedral` filter. Zero per-entry String.format allocations (~6-12ms).
      *
      * Adobe `.cube` loop order: Red varies fastest (innermost), Green middle, Blue slowest (outermost).
      */
@@ -434,6 +437,278 @@ object HdrSdrColorScience {
         }
         return outFile
     }
+
+    /**
+     * Writes a 33x33x33 Adobe `.cube` 3D LUT mapping Wide-Gamut BT.2020 SDR (BT.709 transfer)
+     * into BT.709 SDR without HDR luminance compression. Used as an automatic runtime fallback
+     * if FFmpeg's `colorspace=all=bt709:iall=bt2020:fast=1` rejects an unusual stream.
+     */
+    fun writeStudioWideGamutSdrToBt709CubeLut(
+        outFile: File,
+        gridSize: Int = STUDIO_LUT_GRID_SIZE
+    ): File {
+        val n = gridSize.coerceIn(2, 65)
+        val invMax = 1.0 / (n - 1).toDouble()
+        val rgb = DoubleArray(3)
+        val lineBuf = StringBuilder(40)
+        BufferedWriter(OutputStreamWriter(FileOutputStream(outFile), Charsets.US_ASCII), 65_536).use { w ->
+            w.write("TITLE \"Editerya Studio BT2020-SDR-to-BT709\"\n")
+            w.write("LUT_3D_SIZE ")
+            w.write(n.toString())
+            w.write("\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
+            for (bi in 0 until n) {
+                val b = bi * invMax
+                for (gi in 0 until n) {
+                    val g = gi * invMax
+                    for (ri in 0 until n) {
+                        val r = ri * invMax
+                        mapWideGamutSdrToBt709(r, g, b, rgb)
+                        lineBuf.setLength(0)
+                        appendFixed5(lineBuf, rgb[0])
+                        lineBuf.append(' ')
+                        appendFixed5(lineBuf, rgb[1])
+                        lineBuf.append(' ')
+                        appendFixed5(lineBuf, rgb[2])
+                        lineBuf.append('\n')
+                        w.write(lineBuf.toString())
+                    }
+                }
+            }
+        }
+        return outFile
+    }
+
+    /**
+     * Resolves (or atomically writes and reuses) a `.cube` LUT file in [directory] for the given
+     * `(isWideGamutSdr, isHlg, roundedPeakNits, gridSize)` key so 2-Pass Pass 1 and Pass 2 share
+     * the exact same file with zero redundant regeneration.
+     */
+    fun resolveOrCreateCubeLut(
+        directory: File,
+        isHlg: Boolean,
+        peakNits: Double = DEFAULT_HDR_PEAK_NITS,
+        isWideGamutSdr: Boolean = false,
+        gridSize: Int = STUDIO_LUT_GRID_SIZE
+    ): File {
+        if (!directory.exists()) directory.mkdirs()
+        val safeGrid = gridSize.coerceIn(2, 65)
+        val safePeak = peakNits.coerceIn(300.0, 4000.0).roundToInt()
+        val modeTag = when {
+            isWideGamutSdr -> "wg2020_sdr"
+            isHlg -> "hlg_1000"
+            else -> "pq_${safePeak}"
+        }
+        val target = File(directory, "editerya_lut_${modeTag}_${safeGrid}.cube")
+        if (target.isFile && target.length() > 1024L) {
+            return target
+        }
+        val tmp = File(directory, "${target.name}.${System.nanoTime()}.tmp")
+        try {
+            if (isWideGamutSdr) {
+                writeStudioWideGamutSdrToBt709CubeLut(tmp, safeGrid)
+            } else {
+                writeStudioHdrToSdrCubeLut(tmp, isHlg = isHlg, peakNits = safePeak.toDouble(), gridSize = safeGrid)
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+        return target
+    }
+
+    /**
+     * Shared ITU-R BT.2020 YUV -> RGB column-major matrices used identically by both
+     * `DirectMediaCodecTranscoder` (MediaCodec Turbo) and `HybridGpuPipeFeeder` (FFmpeg Katman 1).
+     */
+    val BT2020_FULL_RANGE_YUV_TO_RGB = floatArrayOf(
+        1.0000f, 1.0000f, 1.0000f,
+        0.0000f, -0.1646f, 1.8814f,
+        1.4746f, -0.5714f, 0.0000f
+    )
+    val BT2020_LIMITED_RANGE_YUV_TO_RGB = floatArrayOf(
+        1.1689f, 1.1689f, 1.1689f,
+        0.0000f, -0.1881f, 2.1502f,
+        1.6853f, -0.6530f, 0.0000f
+    )
+
+    /**
+     * Shared Studio ITU-R BT.2390-9 + Soft BT.2020->BT.709 Gamut Compression +
+     * Stevens/Hunt Perceptual Contrast & Saturation + Exact BT.709 OETF + Bitrate-Adaptive IGN Dither
+     * GLSL function body shared identically between `DirectMediaCodecTranscoder` and `HybridGpuPipeFeeder`.
+     */
+    const val STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS = """
+        const mat3 BT2020_TO_BT709 = mat3(
+            1.6604910, -0.1245505, -0.0181508,
+           -0.5876411,  1.1328999, -0.1005789,
+           -0.0728499, -0.0083494,  1.1187297
+        );
+        const vec3 LUMA_2020 = vec3(0.26270021, 0.67799807, 0.05930172);
+        const vec3 LUMA_709  = vec3(0.21263901, 0.71516868, 0.07219232);
+        const float SDR_WHITE_NITS = 203.0;
+
+        float pqOetfScalar(float nits) {
+            const float m1 = 2610.0 / 16384.0;
+            const float m2 = (2523.0 / 4096.0) * 128.0;
+            const float c1 = 3424.0 / 4096.0;
+            const float c2 = (2413.0 / 4096.0) * 32.0;
+            const float c3 = (2392.0 / 4096.0) * 32.0;
+            float y = clamp(nits / 10000.0, 0.0, 1.0);
+            float ym1 = pow(max(y, 0.0), m1);
+            return pow(max((c1 + c2 * ym1) / (1.0 + c3 * ym1), 0.0), m2);
+        }
+
+        float pqEotfScalar(float e) {
+            const float m1 = 2610.0 / 16384.0;
+            const float m2 = (2523.0 / 4096.0) * 128.0;
+            const float c1 = 3424.0 / 4096.0;
+            const float c2 = (2413.0 / 4096.0) * 32.0;
+            const float c3 = (2392.0 / 4096.0) * 32.0;
+            float ep = pow(clamp(e, 0.0, 1.0), 1.0 / m2);
+            float num = max(ep - c1, 0.0);
+            float den = max(c2 - c3 * ep, 1e-6);
+            return 10000.0 * pow(num / den, 1.0 / m1);
+        }
+
+        vec3 pqEotfRgbNits(vec3 pq) {
+            return vec3(pqEotfScalar(pq.r), pqEotfScalar(pq.g), pqEotfScalar(pq.b));
+        }
+
+        float hlgInvOetfScalar(float e) {
+            const float a = 0.17883277;
+            const float b = 0.28466892;
+            const float c = 0.55991073;
+            float v = clamp(e, 0.0, 1.0);
+            return (v <= 0.5) ? (v * v / 3.0) : ((exp((v - c) / a) + b) / 12.0);
+        }
+
+        vec3 hlgEotfRgbNits(vec3 hlg) {
+            vec3 s = vec3(hlgInvOetfScalar(hlg.r), hlgInvOetfScalar(hlg.g), hlgInvOetfScalar(hlg.b));
+            float ys = dot(s, LUMA_2020);
+            float gain = 1000.0 * pow(max(ys, 1e-6), 0.2);
+            return s * gain;
+        }
+
+        float bt709EotfScalar(float e) {
+            float v = clamp(e, 0.0, 1.0);
+            return (v < 0.081) ? (v / 4.5) : pow((v + 0.099) / 1.099, 1.0 / 0.45);
+        }
+
+        float bt709OetfScalar(float l) {
+            float v = clamp(l, 0.0, 1.0);
+            return (v < 0.018) ? (4.5 * v) : (1.099 * pow(v, 0.45) - 0.099);
+        }
+
+        vec3 bt709OetfRgb(vec3 lin) {
+            return vec3(bt709OetfScalar(lin.r), bt709OetfScalar(lin.g), bt709OetfScalar(lin.b));
+        }
+
+        float bt2390Normalized(float valNits, float peakNits) {
+            if (valNits <= 1e-5) return 0.0;
+            float safePeak = max(peakNits, SDR_WHITE_NITS + 50.0);
+            float maxLum = pqOetfScalar(safePeak);
+            float maxOut = pqOetfScalar(SDR_WHITE_NITS);
+            float e1 = min(1.0, pqOetfScalar(valNits) / max(maxLum, 1e-6));
+            float maxL = maxOut / max(maxLum, 1e-6);
+            float ks = 1.5 * maxL - 0.5;
+            float e2 = e1;
+            if (e1 >= ks) {
+                float t = (e1 - ks) / max(1.0 - ks, 1e-6);
+                float t2 = t * t;
+                float t3 = t2 * t;
+                e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                   + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                   + (-2.0 * t3 + 3.0 * t2) * maxL;
+            }
+            return clamp(pqEotfScalar(e2 * maxLum) / SDR_WHITE_NITS, 0.0, 1.0);
+        }
+
+        float ign(vec2 p) {
+            vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+            return fract(magic.z * fract(dot(p, magic.xy)));
+        }
+
+        vec3 applyTriangularDither(vec3 c, float strength) {
+            if (strength <= 0.01) return clamp(c, 0.0, 1.0);
+            float n1 = ign(gl_FragCoord.xy);
+            float n2 = ign(gl_FragCoord.xy + vec2(5.588238, 11.176476));
+            float d = ((n1 + n2 - 1.0) / 255.0) * strength;
+            return clamp(c + vec3(d), 0.0, 1.0);
+        }
+
+        vec3 mapStudioColorToBt709Sdr(vec3 elecRgb2020, int mode, float peakNits, float ditherStrength) {
+            if (mode == 3) {
+                // Wide-gamut BT.2020 SDR (BT.709 transfer) -> BT.709 SDR
+                vec3 lin2020 = vec3(bt709EotfScalar(elecRgb2020.r), bt709EotfScalar(elecRgb2020.g), bt709EotfScalar(elecRgb2020.b));
+                vec3 c7 = BT2020_TO_BT709 * lin2020;
+                float y7 = max(0.0, dot(c7, LUMA_709));
+                float lo = min(c7.r, min(c7.g, c7.b));
+                if (lo < 0.0 && y7 > 1e-5) {
+                    float tLuma = y7 / max(y7 - lo, 1e-5);
+                    float t = 0.55 * tLuma + 0.45;
+                    c7 = max(vec3(0.0), vec3(y7) + (c7 - vec3(y7)) * t);
+                } else {
+                    c7 = max(vec3(0.0), c7);
+                }
+                float hi = max(c7.r, max(c7.g, c7.b));
+                if (hi > 1.0) {
+                    c7 /= hi;
+                }
+                return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
+            }
+
+            // HDR PQ (mode == 1) or HLG (mode == 2) -> Studio BT.2390-9 SDR
+            vec3 rgbNits = (mode == 2) ? hlgEotfRgbNits(elecRgb2020) : pqEotfRgbNits(elecRgb2020);
+            float m2020 = max(rgbNits.r, max(rgbNits.g, rgbNits.b));
+            if (m2020 <= 1e-5) {
+                return vec3(0.0);
+            }
+            float y2020 = dot(rgbNits, LUMA_2020);
+            float metric = 0.50 * y2020 + 0.50 * m2020;
+            float metricOut = bt2390Normalized(metric, peakNits);
+            vec3 tm = rgbNits * (metricOut / max(metric, 1e-5));
+
+            vec3 c7 = BT2020_TO_BT709 * tm;
+            float y7 = max(0.0, dot(c7, LUMA_709));
+
+            // Step 1: Soft negative-channel gamut mapping preserving vivid chroma
+            float lo = min(c7.r, min(c7.g, c7.b));
+            if (lo < 0.0 && y7 > 1e-5) {
+                float tLuma = y7 / max(y7 - lo, 1e-5);
+                float t = 0.55 * tLuma + 0.45;
+                c7 = max(vec3(0.0), vec3(y7) + (c7 - vec3(y7)) * t);
+            } else {
+                c7 = max(vec3(0.0), c7);
+            }
+
+            // Step 2: Hue-preserving highlight rolloff (crimson stays red, never salmon/pink)
+            float hi = max(c7.r, max(c7.g, c7.b));
+            if (hi > 1.0) {
+                float desatT = clamp((hi - 1.5) * 0.25, 0.0, 0.35);
+                vec3 sc = c7 / hi;
+                float ySc = min(1.0, dot(sc, LUMA_709));
+                c7 = mix(sc, vec3(1.0), desatT * ySc);
+            }
+
+            // Step 3: Stevens/Hunt perceptual contrast & saturation compensation
+            float y7c = clamp(dot(c7, LUMA_709), 0.0, 1.0);
+            if (y7c > 1e-5) {
+                float yPow = pow(y7c, 1.06);
+                float yBoost = clamp((yPow * 1.08) / (1.0 + 0.08 * yPow), 0.0, 1.0);
+                c7 *= (yBoost / y7c);
+                c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.12);
+                float hi2 = max(c7.r, max(c7.g, c7.b));
+                if (hi2 > 1.0) {
+                    c7 /= hi2;
+                }
+            }
+
+            return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
+        }
+    """
 
     /**
      * Writes a minimal identity 2x2x2 `.cube` file for fast capability probing in `FfmpegEngine`.
