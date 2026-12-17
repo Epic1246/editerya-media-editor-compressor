@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="72" height="72" alt="Editerya icon" />
+
 <h2>Editerya Media Editor &amp; Compressor</h2>
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
