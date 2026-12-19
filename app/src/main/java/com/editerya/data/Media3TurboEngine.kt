@@ -390,7 +390,8 @@ object Media3TurboEngine {
         fps: Int,
         videoBitrateBps: Int,
         isTargetSizeMode: Boolean,
-        maxComplexity: Int?
+        maxComplexity: Int?,
+        isTwoPassAbrControlled: Boolean = false
     ): HardwareH264QualityPlan? {
         if (!videoMime.equals(MimeTypes.VIDEO_H264, ignoreCase = true)) return null
         if (!isTargetSizeMode) {
@@ -413,7 +414,7 @@ object Media3TurboEngine {
             height.toDouble().coerceAtLeast(16.0) *
             fps.toDouble().coerceIn(15.0, 120.0)
         val bpp = videoBitrateBps.toDouble().coerceAtLeast(64_000.0) / pixelsPerSec
-        return when {
+        val basePlan = when {
             // Tier 1: Abundant BPP (e.g. short clips, 720p30 >= 2.2 Mbps, 1080p30 >= 5.0 Mbps)
             bpp >= 0.080 -> HardwareH264QualityPlan(
                 preferredMaxBFrames = 2,
@@ -525,6 +526,15 @@ object Media3TurboEngine {
                 initialQpB = 42
             )
         }
+        // When closed-loop 2-Pass ABR actively regulates bitrate per scene, relax tight-tier
+        // qpMin floors by 4 steps (Tiers 4-7) so complex/key scenes can use their allocated bits
+        // for crisp detail instead of being artificially capped by 1-pass blind VBR floors.
+        if (!isTwoPassAbrControlled || bpp >= 0.028) return basePlan
+        return basePlan.copy(
+            qpIMin = basePlan.qpIMin?.let { (it - 4).coerceAtLeast(18) },
+            qpPMin = basePlan.qpPMin?.let { (it - 4).coerceAtLeast(20) },
+            qpBMin = basePlan.qpBMin?.let { (it - 4).coerceAtLeast(22) }
+        )
     }
 
     /**
@@ -1133,7 +1143,19 @@ object Media3TurboEngine {
             media.colorTransfer?.lowercase(Locale.US)?.contains("hlg") == true
         val sourceColorRangeFull = probe.sourceColorRangeFull ||
             media.colorRange?.lowercase(Locale.US)?.let { it == "pc" || it == "jpeg" || it == "full" } == true
-        val hdrPeakNits = HdrSdrColorScience.resolveHdrPeakNits(media)
+        // Use fast (~100-250ms) 99.5th-percentile keyframe PQ peak pre-scan on HDR->8-bit SDR
+        // jobs whenever static MaxCLL is missing/contradicting (matching FFmpeg Katman 1/2).
+        val hdrPeakNits = if (!wants10BitHevc && sourceIsHdr && !sourceIsHlg) {
+            withContext(Dispatchers.IO) {
+                HdrKeyframePeakAnalyzer.resolveEffectivePeakNits(
+                    context = context,
+                    sourceUri = sourceUri,
+                    media = media
+                )
+            }
+        } else {
+            HdrSdrColorScience.resolveHdrPeakNits(media)
+        }
 
         var clipStartUs: Long? = null
         var clipEndUs: Long? = null

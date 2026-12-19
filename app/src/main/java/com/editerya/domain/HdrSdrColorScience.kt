@@ -333,14 +333,14 @@ object HdrSdrColorScience {
         // Step 3: Stevens/Hunt perceptual contrast & saturation compensation for HDR->SDR
         val y7c = (r7 * Y709_R + g7 * Y709_G + b7 * Y709_B).coerceIn(0.0, 1.0)
         if (y7c > 1e-6) {
-            val yPow = y7c.pow(1.06)
-            val yBoost = ((yPow * 1.08) / (1.0 + 0.08 * yPow)).coerceIn(0.0, 1.0)
+            val yPow = y7c.pow(1.08)
+            val yBoost = ((yPow * 1.10) / (1.0 + 0.10 * yPow)).coerceIn(0.0, 1.0)
             val lr = yBoost / y7c
             r7 *= lr
             g7 *= lr
             b7 *= lr
 
-            val sat = 1.12
+            val sat = 1.18
             r7 = max(0.0, yBoost + (r7 - yBoost) * sat)
             g7 = max(0.0, yBoost + (g7 - yBoost) * sat)
             b7 = max(0.0, yBoost + (b7 - yBoost) * sat)
@@ -710,10 +710,10 @@ object HdrSdrColorScience {
             // Step 3: Stevens/Hunt perceptual contrast & saturation compensation
             float y7c = clamp(dot(c7, LUMA_709), 0.0, 1.0);
             if (y7c > 1e-5) {
-                float yPow = pow(y7c, 1.06);
-                float yBoost = clamp((yPow * 1.08) / (1.0 + 0.08 * yPow), 0.0, 1.0);
+                float yPow = pow(y7c, 1.08);
+                float yBoost = clamp((yPow * 1.10) / (1.0 + 0.10 * yPow), 0.0, 1.0);
                 c7 *= (yBoost / y7c);
-                c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.12);
+                c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.18);
                 float hi2 = max(c7.r, max(c7.g, c7.b));
                 if (hi2 > 1.0) {
                     c7 /= hi2;

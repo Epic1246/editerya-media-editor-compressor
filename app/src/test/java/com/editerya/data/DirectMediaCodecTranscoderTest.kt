@@ -305,4 +305,42 @@ class DirectMediaCodecTranscoderTest {
         assertFalse(controller.shouldRequestSceneCutSyncFrame(9_066_000L))
         assertTrue(controller.shouldRequestSceneCutSyncFrame(16_000_000L))
     }
+
+    @Test
+    fun hardwareTwoPassRateControllerAvoidsIdrDoubleBrakingAndAlignsExactSceneCuts() {
+        val complexity = DoubleArray(24) { sec -> if (sec < 12) 1.0 else 2.5 }
+        val controller = HardwareTwoPassRateController(
+            strictTargetBytes = 10_000_000L,
+            measuredAudioBytes = 384_000L,
+            effectiveDurationSec = 24.0,
+            bucketComplexity = complexity,
+            sceneCutPtsUs = longArrayOf(9_833_000L, 16_466_000L)
+        )
+
+        // Exact-frame scene-cut alignment must NOT fire at start of second (9.033s); must fire at 9.833s
+        assertFalse(controller.shouldRequestSceneCutSyncFrame(9_033_000L))
+        assertTrue(controller.shouldRequestSceneCutSyncFrame(9_833_000L))
+        assertFalse(controller.shouldRequestSceneCutSyncFrame(9_866_000L))
+        assertTrue(controller.shouldRequestSceneCutSyncFrame(16_466_000L))
+
+        // Simulate realistic 5s GOP IDR spikes (4.5x normal frame size) on +25% hot VBR
+        val fps = 30
+        val totalFrames = 24 * fps
+        var currentBps = controller.initialBitrateBps()
+        var updates = 0
+        for (f in 0 until totalFrames) {
+            val ptsUs = (f * 1_000_000L) / fps
+            val isKey = (f % (5 * fps) == 0)
+            val baseFrame = (currentBps * 1.25) / (8.0 * fps)
+            val frameBytes = (baseFrame * if (isKey) 4.5 else 0.95).toInt().coerceAtLeast(100)
+            controller.onEncodedFrame(ptsUs, frameBytes, isKeyFrame = isKey)?.let { updated ->
+                currentBps = updated
+                updates++
+            }
+        }
+        val totalProjected = controller.totalEncodedVideoBytes + controller.measuredAudioBytes + controller.muxOverheadBytes
+        assertTrue("Must stay strictly <= 10 MB under IDR spikes (got $totalProjected)", totalProjected <= 10_000_000L)
+        assertTrue("Must retain high budget utilization (>= 85%, got $totalProjected)", totalProjected >= 8_500_000L)
+        assertTrue("1.0s window + 7% delta must avoid HAL thrashing (updates=$updates)", updates in 1..14)
+    }
 }

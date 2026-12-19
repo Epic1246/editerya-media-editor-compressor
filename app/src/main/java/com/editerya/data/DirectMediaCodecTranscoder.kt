@@ -182,6 +182,7 @@ internal object DirectTranscodeMath {
 internal data class Pass1ComplexityProfile(
     val bucketComplexity: DoubleArray,
     val sceneCutSeconds: Set<Int> = emptySet(),
+    val sceneCutPtsUs: LongArray = LongArray(0),
     val analyzedFrames: Int = 0
 )
 
@@ -203,6 +204,7 @@ internal class HardwareTwoPassRateController(
     val effectiveDurationSec: Double,
     bucketComplexity: DoubleArray?,
     val sceneCutSeconds: Set<Int> = emptySet(),
+    val sceneCutPtsUs: LongArray = LongArray(0),
     private val minBitrateBps: Int = 64_000,
     private val maxBitrateBps: Int = 28_000_000
 ) {
@@ -221,12 +223,15 @@ internal class HardwareTwoPassRateController(
     var totalEncodedVideoBytes: Long = 0L
         private set
     private var windowEncodedBytes: Long = 0L
+    private var windowNonKeyBytes: Long = 0L
+    private var windowKeyFrameCount: Int = 0
     private var lastUpdatePtsUs: Long = 0L
     private var hasInitializedPts: Boolean = false
     private var emaGain: Double = 1.05
     var lastRequestedBps: Int
         private set
     private var lastSceneCutSyncPtsUs: Long = -5_000_000L
+    private var nextSceneCutIdx: Int = 0
 
     init {
         val raw = DoubleArray(totalBuckets) { idx ->
@@ -281,7 +286,24 @@ internal class HardwareTwoPassRateController(
     fun initialBitrateBps(): Int = lastRequestedBps
 
     fun shouldRequestSceneCutSyncFrame(ptsUs: Long): Boolean {
-        if (sceneCutSeconds.isEmpty() || ptsUs < 1_500_000L) return false
+        if (ptsUs < 1_500_000L) return false
+        if (sceneCutPtsUs.isNotEmpty()) {
+            while (nextSceneCutIdx < sceneCutPtsUs.size && sceneCutPtsUs[nextSceneCutIdx] < ptsUs - 120_000L) {
+                nextSceneCutIdx++
+            }
+            if (nextSceneCutIdx < sceneCutPtsUs.size) {
+                val targetPts = sceneCutPtsUs[nextSceneCutIdx]
+                if (ptsUs >= targetPts - 40_000L && ptsUs <= targetPts + 120_000L) {
+                    nextSceneCutIdx++
+                    if (ptsUs - lastSceneCutSyncPtsUs >= 2_500_000L) {
+                        lastSceneCutSyncPtsUs = ptsUs
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        if (sceneCutSeconds.isEmpty()) return false
         val sec = (ptsUs / 1_000_000L).toInt()
         val fracUs = ptsUs % 1_000_000L
         if (sec in sceneCutSeconds && fracUs < 120_000L && ptsUs - lastSceneCutSyncPtsUs >= 2_500_000L) {
@@ -300,28 +322,43 @@ internal class HardwareTwoPassRateController(
 
     /**
      * Records an encoded video frame and returns a new `PARAMETER_KEY_VIDEO_BITRATE` value
-     * whenever the closed-loop controller determines an update (>= 4% delta) is needed.
+     * whenever the closed-loop controller determines an update (>= 7% delta over a >= 1.0 s
+     * window) is needed. Separates IDR keyframe spikes from `emaGain` to prevent post-IDR
+     * double-braking and avoid Codec2 HAL VBV resets.
      */
-    fun onEncodedFrame(ptsUs: Long, frameBytes: Int): Int? {
+    fun onEncodedFrame(ptsUs: Long, frameBytes: Int, isKeyFrame: Boolean = false): Int? {
         if (frameBytes <= 0) return null
         val safePts = ptsUs.coerceAtLeast(0L)
         totalEncodedVideoBytes += frameBytes.toLong()
         windowEncodedBytes += frameBytes.toLong()
+        if (isKeyFrame) {
+            windowKeyFrameCount++
+        } else {
+            windowNonKeyBytes += frameBytes.toLong()
+        }
         if (!hasInitializedPts) {
             hasInitializedPts = true
             lastUpdatePtsUs = safePts
             return null
         }
         val windowUs = safePts - lastUpdatePtsUs
-        if (windowUs < 500_000L) return null
+        if (windowUs < 1_000_000L) return null
 
         val windowSec = (windowUs / 1_000_000.0).coerceAtLeast(0.25)
         val expectedWindowBytes = ((lastRequestedBps.toDouble() * windowSec) / 8.0).coerceAtLeast(1_024.0)
-        val instantGain = (windowEncodedBytes.toDouble() / expectedWindowBytes).coerceIn(0.60, 1.95)
-        emaGain = (0.62 * emaGain + 0.38 * instantGain).coerceIn(0.72, 1.75)
+        if (windowKeyFrameCount == 0 && windowNonKeyBytes > 0L) {
+            val instantGain = (windowNonKeyBytes.toDouble() / expectedWindowBytes).coerceIn(0.65, 1.80)
+            emaGain = (0.75 * emaGain + 0.25 * instantGain).coerceIn(0.75, 1.65)
+        } else if (windowEncodedBytes > 0L) {
+            // Damped update on IDR-containing windows so periodic keyframes never spike emaGain
+            val instantGain = ((windowEncodedBytes.toDouble() * 0.85) / expectedWindowBytes).coerceIn(0.70, 1.45)
+            emaGain = (0.88 * emaGain + 0.12 * instantGain).coerceIn(0.75, 1.65)
+        }
 
         lastUpdatePtsUs = safePts
         windowEncodedBytes = 0L
+        windowNonKeyBytes = 0L
+        windowKeyFrameCount = 0
 
         val secDouble = (safePts / 1_000_000.0).coerceIn(0.0, effectiveDurationSec.coerceAtLeast(0.5))
         val s = secDouble.toInt().coerceIn(0, totalBuckets - 1)
@@ -347,12 +384,13 @@ internal class HardwareTwoPassRateController(
         val aheadDenom = maxOf(cumPlanned, targetVideoBytes.toDouble() * 0.14).coerceAtLeast(32_000.0)
         val aheadRatio = aheadBytes / aheadDenom
 
-        // Progressive anti-overshoot brake (tightens smoothly in the final 30% of the video)
+        // Progressive anti-overshoot brake (avoids double-braking right after IDR keyframes
+        // while tightening smoothly in the final 25% of the video)
         val progressFrac = (secDouble / effectiveDurationSec.coerceAtLeast(0.5)).coerceIn(0.0, 1.0)
-        val endGain = if (progressFrac > 0.70) 1.35 else 1.0
+        val endGain = if (progressFrac > 0.75) 1.30 else 1.0
         val brakeFactor = when {
-            aheadRatio > 0.02 -> (1.0 - (aheadRatio * 1.55 * endGain).coerceAtMost(0.55)).coerceAtLeast(0.45)
-            aheadRatio < -0.06 -> (1.0 + ((-aheadRatio - 0.06) * 0.65).coerceAtMost(0.20))
+            aheadRatio > 0.05 -> (1.0 - ((aheadRatio - 0.03) * 1.35 * endGain).coerceAtMost(0.45)).coerceAtLeast(0.55)
+            aheadRatio < -0.05 -> (1.0 + ((-aheadRatio - 0.05) * 0.70).coerceAtMost(0.22))
             else -> 1.0
         }
 
@@ -366,7 +404,7 @@ internal class HardwareTwoPassRateController(
             .coerceIn(lowerClamp, upperClamp)
 
         val relDelta = abs(compensatedBps - lastRequestedBps).toDouble() / lastRequestedBps.coerceAtLeast(1).toDouble()
-        if (relDelta >= 0.04) {
+        if (relDelta >= 0.07) {
             lastRequestedBps = compensatedBps
             return compensatedBps
         }
@@ -1141,6 +1179,7 @@ internal object DirectMediaCodecTranscoder {
                     effectiveDurationSec = request.effectiveDurationSec,
                     bucketComplexity = pass1Profile?.bucketComplexity,
                     sceneCutSeconds = pass1Profile?.sceneCutSeconds ?: emptySet(),
+                    sceneCutPtsUs = pass1Profile?.sceneCutPtsUs ?: LongArray(0),
                     minBitrateBps = request.minEncoderBitrateBps,
                     maxBitrateBps = request.maxEncoderBitrateBps
                 )
@@ -1171,7 +1210,8 @@ internal object DirectMediaCodecTranscoder {
                 iFrameIntervalSec = request.iFrameIntervalSec,
                 isTargetSizeMode = request.isTargetSizeMode,
                 maxComplexity = request.maxComplexity,
-                qualityPlanBitrateBps = pass2QualityPlanBitrateBps
+                qualityPlanBitrateBps = pass2QualityPlanBitrateBps,
+                isTwoPassAbrControlled = (twoPassController != null)
             )
             videoEncoder = encoder
 
@@ -1388,7 +1428,8 @@ internal object DirectMediaCodecTranscoder {
 
                                     // Feed closed-loop 2-Pass ABR rate controller to enforce exact target
                                     // size while allocating complexity-weighted bitrate across the whole video.
-                                    twoPassController?.onEncodedFrame(safePts, encBufferInfo.size)?.let { updatedBps ->
+                                    val isEncodedKeyFrame = (encBufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                    twoPassController?.onEncodedFrame(safePts, encBufferInfo.size, isEncodedKeyFrame)?.let { updatedBps ->
                                         runCatching {
                                             encoder.setParameters(Bundle().apply {
                                                 putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, updatedBps)
@@ -1718,9 +1759,11 @@ internal object DirectMediaCodecTranscoder {
             }
 
             val totalBuckets = kotlin.math.ceil(effectiveDurationSec.coerceAtLeast(1.0)).toInt().coerceAtLeast(1)
-            val bucketBytes = DoubleArray(totalBuckets)
-            val bucketFrames = IntArray(totalBuckets)
-            val frameRecords = ArrayList<Pair<Int, Int>>(totalBuckets * scanFps)
+            val bucketPBytes = DoubleArray(totalBuckets)
+            val bucketPFrames = IntArray(totalBuckets)
+            val bucketAllBytes = DoubleArray(totalBuckets)
+            val bucketAllFrames = IntArray(totalBuckets)
+            val frameRecords = ArrayList<Pair<Long, Int>>(totalBuckets * scanFps)
 
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
@@ -1755,12 +1798,15 @@ internal object DirectMediaCodecTranscoder {
                             if (!isConfig && encInfo.size > 0) {
                                 val ptsUs = encInfo.presentationTimeUs.coerceAtLeast(0L)
                                 val secIdx = (ptsUs / 1_000_000L).toInt().coerceIn(0, totalBuckets - 1)
-                                bucketBytes[secIdx] += encInfo.size.toDouble()
-                                bucketFrames[secIdx]++
+                                bucketAllBytes[secIdx] += encInfo.size.toDouble()
+                                bucketAllFrames[secIdx]++
                                 analyzedFrames++
                                 val isKey = (encInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                                 if (!isKey) {
-                                    frameRecords.add(secIdx to encInfo.size)
+                                    // Exclude periodic 2s Pass 1 I-frames so even seconds are never inflated
+                                    bucketPBytes[secIdx] += encInfo.size.toDouble()
+                                    bucketPFrames[secIdx]++
+                                    frameRecords.add(ptsUs to encInfo.size)
                                 }
                                 val nowMs = SystemClock.elapsedRealtime()
                                 if (nowMs - lastProgressMs >= 250L) {
@@ -1843,26 +1889,33 @@ internal object DirectMediaCodecTranscoder {
 
             if (cancelFlag.get() || analyzedFrames < 10) return null
 
-            // Normalize per-second bytes by frame count so partial final seconds aren't penalized
-            val avgFramesPerSec = bucketFrames.filter { it > 0 }.average().takeIf { it.isFinite() && it > 0.0 } ?: scanFps.toDouble()
+            // Normalize per-second P-frame bytes by frame count (unbiased by 2s Pass 1 IDRs)
+            val avgPFramesPerSec = bucketPFrames.filter { it > 0 }.average().takeIf { it.isFinite() && it > 0.0 } ?: scanFps.toDouble()
             val normalizedComplexity = DoubleArray(totalBuckets) { i ->
-                val f = bucketFrames[i]
-                if (f > 0) (bucketBytes[i] / f.toDouble()) * avgFramesPerSec else 0.0
+                when {
+                    bucketPFrames[i] > 0 -> (bucketPBytes[i] / bucketPFrames[i].toDouble()) * avgPFramesPerSec
+                    bucketAllFrames[i] > 0 -> (bucketAllBytes[i] / bucketAllFrames[i].toDouble()) * avgPFramesPerSec
+                    else -> 0.0
+                }
             }
             val positiveMean = normalizedComplexity.filter { it > 0.0 }.average().takeIf { it.isFinite() && it > 0.0 } ?: 1.0
             for (i in normalizedComplexity.indices) {
                 if (normalizedComplexity[i] <= 0.0) normalizedComplexity[i] = positiveMean
             }
 
-            // Detect hard mid-GOP scene cuts where a single P-frame jumps > 2.6x above local median
+            // Detect hard mid-GOP scene cuts with exact frame PTS (where P-frame > 2.6x median)
             val sceneCuts = LinkedHashSet<Int>()
+            val sceneCutPtsList = ArrayList<Long>()
             if (frameRecords.size >= 16) {
                 val sortedSizes = frameRecords.map { it.second }.sorted()
                 val medianP = sortedSizes[sortedSizes.size / 2].coerceAtLeast(512)
                 val spikeThreshold = (medianP * 2.6).toInt()
-                for ((secIdx, sz) in frameRecords) {
-                    if (secIdx >= 2 && sz >= spikeThreshold) {
-                        sceneCuts.add(secIdx)
+                var lastCutPtsUs = -5_000_000L
+                for ((ptsUs, sz) in frameRecords) {
+                    if (ptsUs >= 2_000_000L && sz >= spikeThreshold && ptsUs - lastCutPtsUs >= 2_500_000L) {
+                        sceneCutPtsList.add(ptsUs)
+                        sceneCuts.add((ptsUs / 1_000_000L).toInt())
+                        lastCutPtsUs = ptsUs
                     }
                 }
             }
@@ -1870,6 +1923,7 @@ internal object DirectMediaCodecTranscoder {
             Pass1ComplexityProfile(
                 bucketComplexity = normalizedComplexity,
                 sceneCutSeconds = sceneCuts,
+                sceneCutPtsUs = sceneCutPtsList.toLongArray(),
                 analyzedFrames = analyzedFrames
             )
         } catch (_: Throwable) {
@@ -1906,7 +1960,8 @@ internal object DirectMediaCodecTranscoder {
         iFrameIntervalSec: Int = 2,
         isTargetSizeMode: Boolean = false,
         maxComplexity: Int? = null,
-        qualityPlanBitrateBps: Int? = null
+        qualityPlanBitrateBps: Int? = null,
+        isTwoPassAbrControlled: Boolean = false
     ): Triple<MediaCodec, Boolean, Boolean> {
         fun copyColorMetadata(target: MediaFormat, includeHdrStaticInfo: Boolean) {
             for (intKey in listOf(
@@ -1936,7 +1991,8 @@ internal object DirectMediaCodecTranscoder {
             fps = fps,
             videoBitrateBps = qualityPlanBitrateBps ?: (if (useCbr) bitrateBps else vbrFallbackBitrateBps),
             isTargetSizeMode = isTargetSizeMode,
-            maxComplexity = maxComplexity
+            maxComplexity = maxComplexity,
+            isTwoPassAbrControlled = isTwoPassAbrControlled
         )
 
         fun buildFormat(

@@ -1877,7 +1877,7 @@ class FfmpegMathTest {
         ).single().args
         val lutVf = hdrLutArgs[hdrLutArgs.indexOf("-vf") + 1]
         assertEquals(
-            "scale=1280:-2:in_color_matrix=bt2020nc:in_range=tv,format=rgb24,lut3d=file='/data/cache/hdr_to_sdr_bt2390.cube':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "scale=1280:-2:in_color_matrix=bt2020nc:in_range=tv,format=rgb48le,lut3d=file='/data/cache/hdr_to_sdr_bt2390.cube':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
             lutVf
         )
 
@@ -1955,7 +1955,7 @@ class FfmpegMathTest {
         for (step in hdrSteps) {
             val vf = step.args[step.args.indexOf("-vf") + 1]
             assertTrue("Expected locked bt2020nc scale + rgb24 + lut3d tetrahedral: $vf",
-                vf.contains("scale=iw:ih:in_color_matrix=bt2020nc:in_range=tv,format=rgb24,lut3d=file='/cache/editerya_lut_pq_1000_33.cube':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"))
+                vf.contains("scale=iw:ih:in_color_matrix=bt2020nc:in_range=tv,format=rgb48le,lut3d=file='/cache/editerya_lut_pq_1000_33.cube':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"))
             assertFalse("Must never use eq filter for HDR->SDR", vf.contains("eq="))
             assertEquals("bt709", step.args[step.args.indexOf("-color_primaries") + 1])
             assertEquals("bt709", step.args[step.args.indexOf("-color_trc") + 1])

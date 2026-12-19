@@ -2304,13 +2304,13 @@ object FfmpegMath {
 
         val inRange = resolveFfmpegInputColorRange(media.colorRange)
 
-        // Katman 2: True HDR (PQ/HLG) -> 8-bit SDR via 33^3 tetrahedral .cube LUT (post-downscale)
+        // Katman 2: True HDR (PQ/HLG) -> 8-bit SDR via 33^3 tetrahedral .cube LUT (post-downscale, 16-bit rgb48le precision)
         if (media.needsHdrToSdrTonemap) {
             if (enableHdrToSdrTonemap && !hdrLutPath.isNullOrBlank()) {
                 val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(hdrLutPath)
                 return ColorAndHdrPlan(
                     mergeIntoScaleArgs = "in_color_matrix=bt2020nc:in_range=$inRange",
-                    tonemapFilter = "format=rgb24,lut3d=file='$escapedLut':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                    tonemapFilter = "format=rgb48le,lut3d=file='$escapedLut':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                     ffmpegColorArgs = bt709FfArgs,
                     x264ColorParams = bt709X264Params,
                     x265ColorParams = bt709X265Params
@@ -2332,7 +2332,7 @@ object FfmpegMath {
                 val escapedLut = SubtitleParser.escapeForFfmpegFilterPath(hdrLutPath)
                 return ColorAndHdrPlan(
                     mergeIntoScaleArgs = "in_color_matrix=bt2020nc:in_range=$inRange",
-                    tonemapFilter = "format=rgb24,lut3d=file='$escapedLut':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                    tonemapFilter = "format=rgb48le,lut3d=file='$escapedLut':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                     ffmpegColorArgs = bt709FfArgs,
                     x264ColorParams = bt709X264Params,
                     x265ColorParams = bt709X265Params
