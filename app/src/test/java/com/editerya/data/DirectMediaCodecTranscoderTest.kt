@@ -341,6 +341,34 @@ class DirectMediaCodecTranscoderTest {
         val totalProjected = controller.totalEncodedVideoBytes + controller.measuredAudioBytes + controller.muxOverheadBytes
         assertTrue("Must stay strictly <= 10 MB under IDR spikes (got $totalProjected)", totalProjected <= 10_000_000L)
         assertTrue("Must retain high budget utilization (>= 85%, got $totalProjected)", totalProjected >= 8_500_000L)
-        assertTrue("1.0s window + 7% delta must avoid HAL thrashing (updates=$updates)", updates in 1..14)
+        assertTrue("2.0s window + 8% delta must avoid HAL thrashing (updates=$updates)", updates in 1..10)
+    }
+
+    @Test
+    fun singlePassClosedLoopAbrHitsTargetMbSmoothlyWithoutPass1Scan() {
+        val controller = HardwareTwoPassRateController(
+            strictTargetBytes = 10_000_000L,
+            measuredAudioBytes = 384_000L,
+            effectiveDurationSec = 24.0,
+            bucketComplexity = null
+        )
+        val fps = 30
+        val totalFrames = 24 * fps
+        var currentBps = controller.initialBitrateBps()
+        var updates = 0
+        for (f in 0 until totalFrames) {
+            val ptsUs = (f * 1_000_000L) / fps
+            val isKey = (f % (5 * fps) == 0)
+            val baseFrame = (currentBps * 1.25) / (8.0 * fps)
+            val frameBytes = (baseFrame * if (isKey) 4.5 else 0.95).toInt().coerceAtLeast(100)
+            controller.onEncodedFrame(ptsUs, frameBytes, isKeyFrame = isKey)?.let { updated ->
+                currentBps = updated
+                updates++
+            }
+        }
+        val totalProjected = controller.totalEncodedVideoBytes + controller.measuredAudioBytes + controller.muxOverheadBytes
+        assertTrue("Single-pass ABR must stay <= 10 MB (got $totalProjected)", totalProjected <= 10_000_000L)
+        assertTrue("Single-pass ABR must retain >= 85% budget utilization (got $totalProjected)", totalProjected >= 8_500_000L)
+        assertTrue("Single-pass ABR must emit <= 8 smooth updates (got $updates)", updates in 1..8)
     }
 }

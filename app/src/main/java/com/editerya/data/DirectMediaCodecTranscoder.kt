@@ -274,9 +274,9 @@ internal class HardwareTwoPassRateController(
         }
         plannedCumBytesAtStart[totalBuckets] = targetVideoBytes.toDouble()
 
-        // Start calmly (0.86x of weighted opening rate) so hardware VBR never burns the reservoir
-        // in t=0..2s; closed-loop feedback quickly calibrates to the exact chip gain.
-        val openingBps = (avgTargetVideoBps * weights[0] * 0.86).roundToInt()
+        // Start near full target rate (0.94x) so opening scenes stay sharp while leaving headroom
+        // for hardware VBR calibration over the 2-second closed-loop control windows.
+        val openingBps = (avgTargetVideoBps * weights[0] * 0.94).roundToInt()
         lastRequestedBps = openingBps.coerceIn(
             minBitrateBps.coerceAtLeast(48_000),
             maxBitrateBps.coerceAtLeast(minBitrateBps.coerceAtLeast(48_000))
@@ -342,17 +342,17 @@ internal class HardwareTwoPassRateController(
             return null
         }
         val windowUs = safePts - lastUpdatePtsUs
-        if (windowUs < 1_000_000L) return null
+        if (windowUs < 2_000_000L) return null
 
         val windowSec = (windowUs / 1_000_000.0).coerceAtLeast(0.25)
         val expectedWindowBytes = ((lastRequestedBps.toDouble() * windowSec) / 8.0).coerceAtLeast(1_024.0)
         if (windowKeyFrameCount == 0 && windowNonKeyBytes > 0L) {
             val instantGain = (windowNonKeyBytes.toDouble() / expectedWindowBytes).coerceIn(0.65, 1.80)
-            emaGain = (0.75 * emaGain + 0.25 * instantGain).coerceIn(0.75, 1.65)
+            emaGain = (0.72 * emaGain + 0.28 * instantGain).coerceIn(0.75, 1.65)
         } else if (windowEncodedBytes > 0L) {
             // Damped update on IDR-containing windows so periodic keyframes never spike emaGain
-            val instantGain = ((windowEncodedBytes.toDouble() * 0.85) / expectedWindowBytes).coerceIn(0.70, 1.45)
-            emaGain = (0.88 * emaGain + 0.12 * instantGain).coerceIn(0.75, 1.65)
+            val instantGain = ((windowEncodedBytes.toDouble() * 0.90) / expectedWindowBytes).coerceIn(0.70, 1.55)
+            emaGain = (0.80 * emaGain + 0.20 * instantGain).coerceIn(0.75, 1.65)
         }
 
         lastUpdatePtsUs = safePts
@@ -366,8 +366,8 @@ internal class HardwareTwoPassRateController(
         val remainingBucketWeight = (remainingWeightFrom[s] - frac * weights[s]).coerceAtLeast(0.25)
 
         val remainingBytes = (targetVideoBytes - totalEncodedVideoBytes).toDouble()
-        val lowerClamp = maxOf(minBitrateBps, (avgTargetVideoBps * 0.25).roundToInt()).coerceAtLeast(48_000)
-        val upperClamp = minOf(maxBitrateBps, (avgTargetVideoBps * 1.55).roundToInt()).coerceAtLeast(lowerClamp)
+        val lowerClamp = maxOf(minBitrateBps, (avgTargetVideoBps * 0.28).roundToInt()).coerceAtLeast(48_000)
+        val upperClamp = minOf(maxBitrateBps, (avgTargetVideoBps * 1.50).roundToInt()).coerceAtLeast(lowerClamp)
 
         if (remainingBytes <= 0.0) {
             val emergency = minBitrateBps.coerceAtLeast(48_000)
@@ -390,7 +390,7 @@ internal class HardwareTwoPassRateController(
         val endGain = if (progressFrac > 0.75) 1.30 else 1.0
         val brakeFactor = when {
             aheadRatio > 0.05 -> (1.0 - ((aheadRatio - 0.03) * 1.35 * endGain).coerceAtMost(0.45)).coerceAtLeast(0.55)
-            aheadRatio < -0.05 -> (1.0 + ((-aheadRatio - 0.05) * 0.70).coerceAtMost(0.22))
+            aheadRatio < -0.05 -> (1.0 + ((-aheadRatio - 0.05) * 0.65).coerceAtMost(0.20))
             else -> 1.0
         }
 
@@ -398,13 +398,24 @@ internal class HardwareTwoPassRateController(
         val hardCapBps = ((maxAllowedVideoBytes - totalEncodedVideoBytes).coerceAtLeast(0L).toDouble() * 8.0 /
             remainingBucketWeight * weights[s] / emaGain).coerceAtLeast(minBitrateBps.toDouble())
 
-        val compensatedBps = ((idealActualBps * brakeFactor) / emaGain)
+        var compensatedBps = ((idealActualBps * brakeFactor) / emaGain)
             .coerceAtMost(hardCapBps)
             .roundToInt()
             .coerceIn(lowerClamp, upperClamp)
 
+        // Smooth step clamp (+/-22% per 2s window) so hardware VBR rate controllers never suffer
+        // jarring quality drops or VBV resets unless hardCapBps requires steeper braking.
+        val maxStepUp = (lastRequestedBps * 1.22).roundToInt()
+        val maxStepDown = (lastRequestedBps * 0.78).roundToInt()
+        if (compensatedBps > maxStepUp) {
+            compensatedBps = maxStepUp
+        } else if (compensatedBps < maxStepDown && compensatedBps > hardCapBps * 1.05) {
+            compensatedBps = maxStepDown
+        }
+        compensatedBps = compensatedBps.coerceIn(lowerClamp, upperClamp)
+
         val relDelta = abs(compensatedBps - lastRequestedBps).toDouble() / lastRequestedBps.coerceAtLeast(1).toDouble()
-        if (relDelta >= 0.07) {
+        if (relDelta >= 0.08) {
             lastRequestedBps = compensatedBps
             return compensatedBps
         }
@@ -1146,40 +1157,16 @@ internal object DirectMediaCodecTranscoder {
                     else -> ((request.audioBitrateBps.coerceAtLeast(32_000).toDouble() *
                         request.effectiveDurationSec) / 8.0).toLong()
                 }
-                val pass1Profile = if (request.effectiveDurationSec >= 4.0) {
-                    runHardwarePass1ComplexityScan(
-                        context = context,
-                        sourceUri = request.sourceUri,
-                        encW = encW,
-                        encH = encH,
-                        sourceFps = safeFps,
-                        clipStartUs = clipStartUs,
-                        clipEndUs = clipEndUs,
-                        effectiveDurationSec = request.effectiveDurationSec,
-                        startUptimeMs = startUptimeMs,
-                        cancelFlag = cancelFlag,
-                        onProgress = onProgress
-                    )
-                } else null
-                if (cancelFlag.get()) {
-                    return Media3TurboResult(
-                        success = false,
-                        cancelled = true,
-                        elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
-                    )
-                }
-                if (pass1Profile != null) {
-                    ranPass1 = true
-                    // Brief pause so Codec2 HAL finishes reclaiming Pass 1 decoder/encoder slots
-                    runCatching { Thread.sleep(100L) }
-                }
+                // Fast single-pass closed-loop hardware ABR: skip full-video Pass 1 re-decoding
+                // (which decoded every 4K/1080p frame twice and halved MediaCodec throughput) and let
+                // native hardware VBR + our smooth 2-second closed-loop controller govern target MB.
                 HardwareTwoPassRateController(
                     strictTargetBytes = request.targetSizeBytes,
                     measuredAudioBytes = measuredAudioBytes,
                     effectiveDurationSec = request.effectiveDurationSec,
-                    bucketComplexity = pass1Profile?.bucketComplexity,
-                    sceneCutSeconds = pass1Profile?.sceneCutSeconds ?: emptySet(),
-                    sceneCutPtsUs = pass1Profile?.sceneCutPtsUs ?: LongArray(0),
+                    bucketComplexity = null,
+                    sceneCutSeconds = emptySet(),
+                    sceneCutPtsUs = LongArray(0),
                     minBitrateBps = request.minEncoderBitrateBps,
                     maxBitrateBps = request.maxEncoderBitrateBps
                 )
@@ -1464,35 +1451,36 @@ internal object DirectMediaCodecTranscoder {
             }
 
             while (!encoderDone && !cancelFlag.get()) {
-                // Feed compressed video packets to hardware decoder
-                if (!inputDone) {
-                    val inBufIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (inBufIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inBufIdx)
-                        if (inBuf != null) {
-                            val sampleSize = vExt.readSampleData(inBuf, 0)
-                            val samplePts = vExt.sampleTime
-                            if (sampleSize < 0 || (clipEndUs != null && samplePts > clipEndUs + 500_000L)) {
-                                decoder.queueInputBuffer(
-                                    inBufIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                inputDone = true
-                            } else {
-                                val flags = mapExtractorFlagsToCodecFlags(vExt.sampleFlags)
-                                decoder.queueInputBuffer(inBufIdx, 0, sampleSize, samplePts.coerceAtLeast(0L), flags)
-                                vExt.advance()
-                            }
+                // Keep hardware decoder input queue saturated without 10ms polling stalls
+                var fedPackets = 0
+                while (!inputDone && fedPackets < 4 && !cancelFlag.get()) {
+                    val inBufIdx = decoder.dequeueInputBuffer(0L)
+                    if (inBufIdx < 0) break
+                    val inBuf = decoder.getInputBuffer(inBufIdx)
+                    if (inBuf != null) {
+                        val sampleSize = vExt.readSampleData(inBuf, 0)
+                        val samplePts = vExt.sampleTime
+                        if (sampleSize < 0 || (clipEndUs != null && samplePts > clipEndUs + 500_000L)) {
+                            decoder.queueInputBuffer(
+                                inBufIdx,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            inputDone = true
+                        } else {
+                            val flags = mapExtractorFlagsToCodecFlags(vExt.sampleFlags)
+                            decoder.queueInputBuffer(inBufIdx, 0, sampleSize, samplePts.coerceAtLeast(0L), flags)
+                            vExt.advance()
                         }
                     }
+                    fedPackets++
                 }
 
-                // Drain hardware decoder -> GPU Surface -> hardware encoder
+                // Drain hardware decoder -> GPU Surface -> hardware encoder (short 2ms poll avoids pipeline idle)
                 if (!decoderDone) {
-                    val decStatus = decoder.dequeueOutputBuffer(decBufferInfo, TIMEOUT_US)
+                    val decStatus = decoder.dequeueOutputBuffer(decBufferInfo, 2_000L)
                     if (decStatus >= 0) {
                         val isEos = (decBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val rawPtsUs = decBufferInfo.presentationTimeUs
@@ -2140,17 +2128,24 @@ internal object DirectMediaCodecTranscoder {
                 add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, null, 0, false))
             }
             if (preferredProfileLevel != null) {
-                if (h264QualityPlan != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.preferredMaxBFrames, true, true))
-                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.preferredMaxBFrames, true, false))
-                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.fallbackMaxBFrames, true, false))
+                if (isTwoPassAbrControlled) {
+                    // Closed-loop ABR fast path: use AVCProfileHigh + clean hardware VBR without
+                    // maxComplexity/B-frame latency stalls or tight QP clamps fighting PARAMETER_KEY_VIDEO_BITRATE.
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
+                    add(SdrAttempt(null, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
+                } else {
+                    if (h264QualityPlan != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.preferredMaxBFrames, true, true))
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.preferredMaxBFrames, true, false))
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, h264QualityPlan.fallbackMaxBFrames, true, false))
+                    }
+                    if (h264QualityPlan != null) {
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, true))
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, false))
+                    }
+                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
+                    add(SdrAttempt(null, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
                 }
-                if (h264QualityPlan != null) {
-                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, true))
-                    add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, false))
-                }
-                add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
-                add(SdrAttempt(null, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
             }
             add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, null, null, 0, false))
             add(SdrAttempt(null, null, null, 0, false))
@@ -2842,6 +2837,9 @@ internal object DirectMediaCodecTranscoder {
                     wantsStudioColorShader -> {
                         val glExts = runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
                         val hasYuvTarget = glExts.contains("GL_EXT_YUV_target")
+                        val needsRawYuvForHdrOrGamut = shaderColorMode == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709 ||
+                            shaderColorMode == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709 ||
+                            shaderColorMode == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
                         if (hasYuvTarget) {
                             runCatching {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3).also {
@@ -2851,13 +2849,25 @@ internal object DirectMediaCodecTranscoder {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT).also {
                                     usesYuvSampler = true
                                 }
-                            }.getOrElse {
+                            }.getOrElse { err ->
+                                if (needsRawYuvForHdrOrGamut) {
+                                    // NEVER apply HDR PQ/HLG/BT.2020 shader on top of samplerExternalOES
+                                    // (driver already tone-maps/converts OES RGB -> causes severe double tone-mapping).
+                                    throw UnsupportedOperationException(
+                                        "GL_EXT_YUV_target compile/link failed; delegating HDR->SDR to Media3 OpenGL",
+                                        err
+                                    )
+                                }
                                 usesYuvSampler = false
-                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
                             }
+                        } else if (needsRawYuvForHdrOrGamut) {
+                            throw UnsupportedOperationException(
+                                "GL_EXT_YUV_target unavailable; delegating HDR->SDR to Media3 OpenGL"
+                            )
                         } else {
                             usesYuvSampler = false
-                            createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
+                            createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
                         }
                     }
                     use10BitEgl -> {
@@ -2991,8 +3001,9 @@ internal object DirectMediaCodecTranscoder {
                 }
                 GLES20.glUniformMatrix3fv(yuvMatrixHandle, 1, false, matrix, 0)
                 if (yuvOffsetHandle >= 0) {
-                    val yOff = if (activeFullRange) 0.0f else 0.0625f
-                    GLES20.glUniform3f(yuvOffsetHandle, yOff, 0.5f, 0.5f)
+                    val yOff = if (activeFullRange) 0.0f else (64.0f / 1023.0f)
+                    val uvOff = 512.0f / 1023.0f
+                    GLES20.glUniform3f(yuvOffsetHandle, yOff, uvOff, uvOff)
                 }
             }
             if (colorModeHandle >= 0) {

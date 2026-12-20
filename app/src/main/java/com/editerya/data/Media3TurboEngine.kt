@@ -3167,9 +3167,9 @@ object Media3TurboEngine {
                 uniform sampler2D uTexSampler;
                 varying vec2 vTexSamplingCoord;
 
-                float bt709Oetf(float v) {
+                float srgbDisplayOetf(float v) {
                     float c = clamp(v, 0.0, 1.0);
-                    return (c < 0.018) ? (4.5 * c) : (1.099 * pow(c, 0.45) - 0.099);
+                    return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
                 }
 
                 void main() {
@@ -3177,11 +3177,11 @@ object Media3TurboEngine {
                     vec3 lin = pow(max(src.rgb, vec3(0.0)), vec3(2.2));
                     float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
                     if (y > 1e-6) {
-                        float yc = pow(clamp(y, 0.0, 1.0), 1.08);
-                        float yOut = (2.15 * yc) / (1.0 + 1.15 * yc);
+                        float yc = pow(clamp(y, 0.0, 1.0), 1.04);
+                        float yOut = (1.85 * yc) / (1.0 + 0.85 * yc);
                         vec3 scaled = lin * (yOut / y);
                         float y2 = dot(scaled, vec3(0.2126, 0.7152, 0.0722));
-                        vec3 sat = vec3(y2) + (scaled - vec3(y2)) * 1.14;
+                        vec3 sat = vec3(y2) + (scaled - vec3(y2)) * 1.12;
                         float peak = max(sat.r, max(sat.g, sat.b));
                         if (peak > 1.0) {
                             float t = clamp((peak - 0.90) / (peak - 0.90 + 0.15), 0.0, 1.0);
@@ -3191,7 +3191,7 @@ object Media3TurboEngine {
                         }
                         lin = clamp(sat, 0.0, 1.0);
                     }
-                    vec3 outSdr = vec3(bt709Oetf(lin.r), bt709Oetf(lin.g), bt709Oetf(lin.b));
+                    vec3 outSdr = vec3(srgbDisplayOetf(lin.r), srgbDisplayOetf(lin.g), srgbDisplayOetf(lin.b));
                     gl_FragColor = vec4(outSdr, src.a);
                 }
             """

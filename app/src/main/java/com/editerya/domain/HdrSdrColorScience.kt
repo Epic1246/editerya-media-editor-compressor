@@ -209,6 +209,19 @@ object HdrSdrColorScience {
         }
     }
 
+    /**
+     * Display-referred sRGB / BT.1886 (~2.2–2.4 gamma) OETF for mobile OLED/LCD SDR playback.
+     * Prevents the milky shadow lift caused by encoding linear light with camera-referred BT.709 0.45.
+     */
+    fun srgbDisplayOetfChannel(linear: Double): Double {
+        val c = linear.coerceIn(0.0, 1.0)
+        return if (c <= 0.0031308) {
+            12.92 * c
+        } else {
+            1.055 * c.pow(1.0 / 2.4) - 0.055
+        }
+    }
+
     fun bt709EotfChannel(electrical: Double): Double {
         val e = electrical.coerceIn(0.0, 1.0)
         return if (e < 0.081) {
@@ -287,7 +300,7 @@ object HdrSdrColorScience {
         }
 
         val y2020 = rNits * Y2020_R + gNits * Y2020_G + bNits * Y2020_B
-        val metric = 0.50 * y2020 + 0.50 * m2020
+        val metric = 0.75 * y2020 + 0.25 * m2020
         val metricOut = bt2390EetfNormalized(metric, peakNits, SDR_REFERENCE_WHITE_NITS)
         val scale = metricOut / metric
         val tmR = rNits * scale
@@ -330,17 +343,17 @@ object HdrSdrColorScience {
             b7 = sb + (1.0 - sb) * blend
         }
 
-        // Step 3: Stevens/Hunt perceptual contrast & saturation compensation for HDR->SDR
+        // Step 3: Calibrated perceptual contrast & saturation compensation for display-referred SDR
         val y7c = (r7 * Y709_R + g7 * Y709_G + b7 * Y709_B).coerceIn(0.0, 1.0)
         if (y7c > 1e-6) {
-            val yPow = y7c.pow(1.08)
-            val yBoost = ((yPow * 1.10) / (1.0 + 0.10 * yPow)).coerceIn(0.0, 1.0)
+            val yPow = y7c.pow(1.04)
+            val yBoost = ((yPow * 1.06) / (1.0 + 0.06 * yPow)).coerceIn(0.0, 1.0)
             val lr = yBoost / y7c
             r7 *= lr
             g7 *= lr
             b7 *= lr
 
-            val sat = 1.18
+            val sat = 1.12
             r7 = max(0.0, yBoost + (r7 - yBoost) * sat)
             g7 = max(0.0, yBoost + (g7 - yBoost) * sat)
             b7 = max(0.0, yBoost + (b7 - yBoost) * sat)
@@ -354,9 +367,9 @@ object HdrSdrColorScience {
             }
         }
 
-        outRgb[0] = bt709OetfChannel(r7)
-        outRgb[1] = bt709OetfChannel(g7)
-        outRgb[2] = bt709OetfChannel(b7)
+        outRgb[0] = srgbDisplayOetfChannel(r7)
+        outRgb[1] = srgbDisplayOetfChannel(g7)
+        outRgb[2] = srgbDisplayOetfChannel(b7)
     }
 
     /**
@@ -390,9 +403,9 @@ object HdrSdrColorScience {
             g7 *= invHi
             b7 *= invHi
         }
-        outRgb[0] = bt709OetfChannel(r7)
-        outRgb[1] = bt709OetfChannel(g7)
-        outRgb[2] = bt709OetfChannel(b7)
+        outRgb[0] = srgbDisplayOetfChannel(r7)
+        outRgb[1] = srgbDisplayOetfChannel(g7)
+        outRgb[2] = srgbDisplayOetfChannel(b7)
     }
 
     /**
@@ -616,6 +629,15 @@ object HdrSdrColorScience {
             return vec3(bt709OetfScalar(lin.r), bt709OetfScalar(lin.g), bt709OetfScalar(lin.b));
         }
 
+        float srgbDisplayOetfScalar(float l) {
+            float v = clamp(l, 0.0, 1.0);
+            return (v <= 0.0031308) ? (12.92 * v) : (1.055 * pow(v, 1.0 / 2.4) - 0.055);
+        }
+
+        vec3 srgbDisplayOetfRgb(vec3 lin) {
+            return vec3(srgbDisplayOetfScalar(lin.r), srgbDisplayOetfScalar(lin.g), srgbDisplayOetfScalar(lin.b));
+        }
+
         float bt2390Normalized(float valNits, float peakNits) {
             if (valNits <= 1e-5) return 0.0;
             float safePeak = max(peakNits, SDR_WHITE_NITS + 50.0);
@@ -671,7 +693,7 @@ object HdrSdrColorScience {
                 if (hi > 1.0) {
                     c7 /= hi;
                 }
-                return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
+                return applyTriangularDither(srgbDisplayOetfRgb(c7), ditherStrength);
             }
 
             // HDR PQ (mode == 1) or HLG (mode == 2) -> Studio BT.2390-9 SDR
@@ -681,7 +703,7 @@ object HdrSdrColorScience {
                 return vec3(0.0);
             }
             float y2020 = dot(rgbNits, LUMA_2020);
-            float metric = 0.50 * y2020 + 0.50 * m2020;
+            float metric = 0.75 * y2020 + 0.25 * m2020;
             float metricOut = bt2390Normalized(metric, peakNits);
             vec3 tm = rgbNits * (metricOut / max(metric, 1e-5));
 
@@ -707,20 +729,20 @@ object HdrSdrColorScience {
                 c7 = mix(sc, vec3(1.0), desatT * ySc);
             }
 
-            // Step 3: Stevens/Hunt perceptual contrast & saturation compensation
+            // Step 3: Calibrated perceptual contrast & saturation compensation for display-referred SDR
             float y7c = clamp(dot(c7, LUMA_709), 0.0, 1.0);
             if (y7c > 1e-5) {
-                float yPow = pow(y7c, 1.08);
-                float yBoost = clamp((yPow * 1.10) / (1.0 + 0.10 * yPow), 0.0, 1.0);
+                float yPow = pow(y7c, 1.04);
+                float yBoost = clamp((yPow * 1.06) / (1.0 + 0.06 * yPow), 0.0, 1.0);
                 c7 *= (yBoost / y7c);
-                c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.18);
+                c7 = max(vec3(0.0), vec3(yBoost) + (c7 - vec3(yBoost)) * 1.12);
                 float hi2 = max(c7.r, max(c7.g, c7.b));
                 if (hi2 > 1.0) {
                     c7 /= hi2;
                 }
             }
 
-            return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
+            return applyTriangularDither(srgbDisplayOetfRgb(c7), ditherStrength);
         }
     """
 

@@ -234,6 +234,9 @@ class HdrSdrColorScienceTest {
         assertEquals(1.0f, fb, 1e-4f)
 
         assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("mode == 0 || mode == 4"))
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("srgbDisplayOetfRgb"))
+        assertEquals(0.0, HdrSdrColorScience.srgbDisplayOetfChannel(0.0), 1e-6)
+        assertEquals(1.0, HdrSdrColorScience.srgbDisplayOetfChannel(1.0), 1e-5)
     }
 
     @Test

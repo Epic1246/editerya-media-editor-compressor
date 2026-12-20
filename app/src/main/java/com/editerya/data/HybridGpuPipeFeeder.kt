@@ -636,24 +636,24 @@ object HybridGpuPipeFeeder {
                     "eglMakeCurrent failed"
                 }
 
-                // 2. Compile Pass A (Studio BT.2390 HDR -> BT.709 SDR) & Pass B (RGB -> BT.709 Limited NV12)
+                // 2. Compile Pass A (Studio BT.2390 HDR -> BT.709 SDR) & Pass B (RGB -> BT.709 Limited NV12).
+                // STRICT COLOR INVARIANT: Require raw YUV sampling via GL_EXT_YUV_target; NEVER fall back
+                // to samplerExternalOES (where Adreno/Mali drivers already convert/tone-map HDR -> 8-bit RGB,
+                // causing severe double tone-mapping). Failing cleanly here triggers Katman 2 16-bit CPU LUT.
                 val glExts = runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
-                hdrProgram = if (glExts.contains("GL_EXT_YUV_target")) {
-                    runCatching {
-                        createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3).also {
-                            usesYuvSampler = true
-                        }
-                    }.recoverCatching {
-                        createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3_ALT).also {
-                            usesYuvSampler = true
-                        }
-                    }.getOrElse {
-                        usesYuvSampler = false
-                        createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_OES_ES3)
+                require(glExts.contains("GL_EXT_YUV_target")) {
+                    "GL_EXT_YUV_target unavailable; falling back to 16-bit CPU LUT to prevent OES double tone-mapping"
+                }
+                hdrProgram = runCatching {
+                    createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3).also {
+                        usesYuvSampler = true
                     }
-                } else {
-                    usesYuvSampler = false
-                    createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_OES_ES3)
+                }.recoverCatching {
+                    createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3_ALT).also {
+                        usesYuvSampler = true
+                    }
+                }.getOrElse { err ->
+                    throw IllegalStateException("GL_EXT_YUV_target shader compile/link failed; falling back to 16-bit CPU LUT", err)
                 }
                 hdrPosHandle = GLES20.glGetAttribLocation(hdrProgram, "aPosition")
                 hdrTexHandle = GLES20.glGetAttribLocation(hdrProgram, "aTextureCoord")
@@ -813,8 +813,9 @@ object HybridGpuPipeFeeder {
                 }
                 GLES20.glUniformMatrix3fv(hdrYuvMatrixHandle, 1, false, matrix, 0)
                 if (hdrYuvOffsetHandle >= 0) {
-                    val yOff = if (activeFullRange) 0.0f else 0.0625f
-                    GLES20.glUniform3f(hdrYuvOffsetHandle, yOff, 0.5f, 0.5f)
+                    val yOff = if (activeFullRange) 0.0f else (64.0f / 1023.0f)
+                    val uvOff = 512.0f / 1023.0f
+                    GLES20.glUniform3f(hdrYuvOffsetHandle, yOff, uvOff, uvOff)
                 }
             }
             if (hdrColorModeHandle >= 0) GLES20.glUniform1i(hdrColorModeHandle, activeColorModeInt)
