@@ -294,6 +294,8 @@ fun FpsAndResolutionSection(
     recommendedTargetLabel: String? = null,
     recommendationSatisfied: Boolean? = null,
     warn4kH264HwLimit: Boolean = false,
+    hwLimitResLabel: String = "4K",
+    hwLimitStepDownResolution: ResolutionOption? = ResolutionOption.P1080,
     onSwitchToH265: (() -> Unit)? = null
 ) {
     val strings = LocalAppStrings.current
@@ -410,7 +412,7 @@ fun FpsAndResolutionSection(
                                 .size(16.dp)
                         )
                         Text(
-                            text = strings.warn4kH264HwLimitText(calculatedVideoBitrateKbps),
+                            text = strings.warn4kH264HwLimitText(hwLimitResLabel, calculatedVideoBitrateKbps),
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                             color = MaterialTheme.colorScheme.error
                         )
@@ -432,18 +434,26 @@ fun FpsAndResolutionSection(
                                 )
                             }
                         }
-                        Surface(
-                            onClick = { onSelectResolution(ResolutionOption.P1080) },
-                            shape = MaterialTheme.shapes.extraSmall,
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
-                        ) {
-                            Text(
-                                text = strings.switchTo1080pAction,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
+                        if (hwLimitStepDownResolution != null) {
+                            val stepLabel = when (hwLimitStepDownResolution) {
+                                ResolutionOption.P1080 -> "1080p"
+                                ResolutionOption.P720 -> "720p"
+                                ResolutionOption.P480 -> "480p"
+                                else -> hwLimitStepDownResolution.label
+                            }
+                            Surface(
+                                onClick = { onSelectResolution(hwLimitStepDownResolution) },
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
+                            ) {
+                                Text(
+                                    text = strings.switchToResAction(stepLabel),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
                 }

@@ -240,9 +240,9 @@ interface AppStrings {
     val recommendSmartTargetText: (vkbps: Int, target: String) -> String
     val recommendSmartTargetAppliedText: (vkbps: Int, target: String) -> String
     val recommendLowerResFpsText: (vkbps: Int, recommendedTarget: String) -> String
-    val warn4kH264HwLimitText: (vkbps: Int) -> String
+    val warn4kH264HwLimitText: (resLabel: String, vkbps: Int) -> String
     val switchToH265Action: String
-    val switchTo1080pAction: String
+    val switchToResAction: (resLabel: String) -> String
     val fpsOriginalLabel: String
     val fpsKeepSub: String
     val targetResolutionLabel: String
@@ -886,9 +886,9 @@ object TurkishStrings : AppStrings {
     override val recommendSmartTargetText: (Int, String) -> String = { vkbps, target -> "Bu bit hızında (${vkbps}k) daha net görüntü için $target tavsiye edilir." }
     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Bit hızına (${vkbps}k) göre daha net görüntü adına $target otomatik seçildi." }
     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Bu çözünürlük/FPS için video bit hızı düşük (${vkbps}k). Daha net görüntü için $rec tavsiye edilir." }
-    override val warn4kH264HwLimitText: (Int) -> String = { vkbps -> "4K H.264 bu bit hızında (${vkbps}k) donanım sıkıştırma sınırına takılıp 5. sn sonrası bulanıklaşabilir. Net görüntü için H.265 veya 1080p önerilir." }
+    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) donanım sıkıştırma sınırına takılıp bulanıklaşabilir. Net görüntü için H.265 veya daha düşük çözünürlük önerilir." }
     override val switchToH265Action = "H.265'e Geç"
-    override val switchTo1080pAction = "1080p Seç"
+    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel Seç" }
     override val fpsOriginalLabel = "Orijinal FPS"
     override val fpsKeepSub = "Koru"
     override val targetResolutionLabel = "Hedef Çözünürlük"
@@ -1590,9 +1590,9 @@ object EnglishStrings : AppStrings {
     override val recommendSmartTargetText: (Int, String) -> String = { vkbps, target -> "For cleaner sharpness at ${vkbps}k, $target is recommended." }
     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Auto-selected $target for cleaner sharpness at ${vkbps}k." }
     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Video bitrate is low for this resolution/FPS (${vkbps}k). $rec is recommended for cleaner sharpness." }
-    override val warn4kH264HwLimitText: (Int) -> String = { vkbps -> "4K H.264 at ${vkbps}k hits the hardware macroblock floor and may blur after 5s. Switch to H.265 or 1080p for sharp results." }
+    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the hardware macroblock floor and may blur after 5s. Switch to H.265 or a lower resolution for sharp results." }
     override val switchToH265Action = "Switch to H.265"
-    override val switchTo1080pAction = "Use 1080p"
+    override val switchToResAction: (String) -> String = { resLabel -> "Use $resLabel" }
     override val fpsOriginalLabel = "Original FPS"
     override val fpsKeepSub = "Keep"
     override val targetResolutionLabel = "Target Resolution"

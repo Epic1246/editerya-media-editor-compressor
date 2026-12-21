@@ -454,6 +454,19 @@ fun ModeConfigScreen(
                             sourceFps = media.fps,
                             videoBitrateKbps = effectiveVkbps,
                             codec = config.codec,
+                            sampleAspectRatio = media.sampleAspectRatio,
+                            durationSec = dur
+                        )
+                        val hwLimitResLabel = FfmpegMath.formatEffectiveResolutionBadge(
+                            width = media.width,
+                            height = media.height,
+                            resolution = config.resolution,
+                            sampleAspectRatio = media.sampleAspectRatio
+                        )
+                        val hwLimitStepDown = FfmpegMath.resolveHardwareH264SafeStepDown(
+                            width = media.width,
+                            height = media.height,
+                            resolution = config.resolution,
                             sampleAspectRatio = media.sampleAspectRatio
                         )
 
@@ -468,6 +481,8 @@ fun ModeConfigScreen(
                             recommendedTargetLabel = recommendedLabel,
                             recommendationSatisfied = recSatisfied,
                             warn4kH264HwLimit = warn4kH264Limit,
+                            hwLimitResLabel = hwLimitResLabel,
+                            hwLimitStepDownResolution = hwLimitStepDown,
                             onSwitchToH265 = { viewModel.updateCodec(com.editerya.domain.VideoCodecOption.H265) }
                         )
                     }

@@ -146,13 +146,30 @@ object FfmpegMath {
         )
     }
 
-    const val HARDWARE_H264_LOW_BPP_THRESHOLD = 0.018
-
     /**
-     * Returns true when a high-resolution (>1080p, e.g. 4K) H.264 target-size encode falls below
-     * the hardware H.264 16x16 macroblock quality floor ([HARDWARE_H264_LOW_BPP_THRESHOLD]),
-     * where single-pass mobile hardware encoders pin P-frames at QP 49-51 after the first GOP.
+     * Physical hardware H.264 16x16 macroblock quality floor model:
+     * - Mobile single-pass hardware H.264 encoders (1 ref, 0 B-frames) hit QP 49-51 macroblock
+     *   collapse after the first GOP (>5.5s) when effective hardware bits per 16x16 macroblock
+     *   drop below ~2.4 bits/MB (<=1080p), ~2.8 bits/MB (2K/1440p), or ~3.6 bits/MB (4K).
+     * - Frame-rate load scales sub-linearly as `(fps / 30)^0.70` to reflect 60 FPS temporal
+     *   redundancy without firing false alarms on healthy 1080p/2K/4K encodes.
      */
+    fun computeHardwareH264BitsPerMacroblock(
+        width: Int,
+        height: Int,
+        fps: Double,
+        videoBitrateKbps: Int,
+        hwMarginFactor: Double = 0.86
+    ): Double {
+        val mbW = (width.coerceAtLeast(16) + 15) / 16
+        val mbH = (height.coerceAtLeast(16) + 15) / 16
+        val mbsPerFrame = mbW.toDouble() * mbH.toDouble()
+        val safeFps = fps.coerceIn(15.0, 120.0)
+        val effFps = 30.0 * Math.pow(safeFps / 30.0, 0.70)
+        val hwBps = videoBitrateKbps.coerceAtLeast(1).toDouble() * 1000.0 * hwMarginFactor
+        return hwBps / (mbsPerFrame * effFps).coerceAtLeast(1.0)
+    }
+
     fun shouldWarnHardwareH264LowBpp(
         width: Int?,
         height: Int?,
@@ -161,17 +178,61 @@ object FfmpegMath {
         sourceFps: Double?,
         videoBitrateKbps: Int?,
         codec: VideoCodecOption,
-        sampleAspectRatio: Double? = null
+        sampleAspectRatio: Double? = null,
+        durationSec: Double? = null
     ): Boolean {
         if (codec != VideoCodecOption.H264 || width == null || height == null || videoBitrateKbps == null || videoBitrateKbps <= 0) {
             return false
         }
+        // Clips <= 5.5s stay within a single 5s GOP and never suffer post-5s IDR collapse
+        if (durationSec != null && durationSec <= 5.5) return false
+
         val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
-        if (minOf(outW, outH) <= 1080) return false
         val rawFps = (sourceFps ?: 30.0).coerceIn(15.0, 120.0)
         val effFps = if (fpsOption == FpsOption.FPS_30) minOf(rawFps, 30.0) else rawFps
-        val bpp = (videoBitrateKbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
-        return bpp < HARDWARE_H264_LOW_BPP_THRESHOLD
+        val mbW = (outW.coerceAtLeast(16) + 15) / 16
+        val mbH = (outH.coerceAtLeast(16) + 15) / 16
+        val mbsPerFrame = mbW.toDouble() * mbH.toDouble()
+        // Smooth threshold from 2.4 bits/MB (<=1080p = 8,160 MBs) up to 3.6 bits/MB (4K = 32,400 MBs)
+        val resFactor = ((mbsPerFrame - 8_160.0) / (32_400.0 - 8_160.0)).coerceIn(0.0, 1.0)
+        val collapseThreshold = 2.4 + 1.2 * resFactor
+        val bitsPerMb = computeHardwareH264BitsPerMacroblock(outW, outH, effFps, videoBitrateKbps)
+        return bitsPerMb < collapseThreshold
+    }
+
+    fun resolveHardwareH264SafeStepDown(
+        width: Int?,
+        height: Int?,
+        resolution: ResolutionOption,
+        sampleAspectRatio: Double? = null
+    ): ResolutionOption? {
+        if (width == null || height == null) return ResolutionOption.P1080
+        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
+        val shortSide = minOf(outW, outH)
+        return when {
+            shortSide > 1080 -> ResolutionOption.P1080
+            shortSide > 720 -> ResolutionOption.P720
+            shortSide > 480 -> ResolutionOption.P480
+            else -> null
+        }
+    }
+
+    fun formatEffectiveResolutionBadge(
+        width: Int?,
+        height: Int?,
+        resolution: ResolutionOption,
+        sampleAspectRatio: Double? = null
+    ): String {
+        if (width == null || height == null) return "HD"
+        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
+        val shortSide = minOf(outW, outH)
+        return when {
+            shortSide >= 2000 -> "4K"
+            shortSide >= 1300 -> "2K"
+            shortSide >= 960 -> "1080p"
+            shortSide >= 640 -> "720p"
+            else -> "${shortSide}p"
+        }
     }
 
     internal fun recommendTargetSizeFpsAndResolutionForBitrate(

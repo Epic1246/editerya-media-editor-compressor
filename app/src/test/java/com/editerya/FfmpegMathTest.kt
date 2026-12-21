@@ -2155,16 +2155,56 @@ class FfmpegMathTest {
                 codec = VideoCodecOption.H265
             )
         )
-        // 4K 30fps H.264 @ 6200 kbps (bpp ~0.025 >= 0.018) -> clean
+        // 4K 30fps H.264 @ 4800-6200 kbps -> clean (no false alarm)
         assertFalse(
             FfmpegMath.shouldWarnHardwareH264LowBpp(
                 width = 3840, height = 2160,
                 resolution = ResolutionOption.ORIGINAL,
                 fpsOption = FpsOption.ORIGINAL,
                 sourceFps = 30.0,
-                videoBitrateKbps = 6200,
-                codec = VideoCodecOption.H264
+                videoBitrateKbps = 4800,
+                codec = VideoCodecOption.H264,
+                durationSec = 24.0
             )
         )
+        // Very tight 3-min 1080p 30fps @ 350 kbps (1.23 bits/MB < 2.4) -> must warn!
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 350,
+                codec = VideoCodecOption.H264,
+                durationSec = 180.0
+            )
+        )
+        // Healthy 90s 1080p 30fps @ 750 kbps (2.63 bits/MB >= 2.4) -> clean (no false alarm)
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 750,
+                codec = VideoCodecOption.H264,
+                durationSec = 90.0
+            )
+        )
+        // Short <= 5s clip stays inside a single GOP -> never warns
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 2900,
+                codec = VideoCodecOption.H264,
+                durationSec = 4.5
+            )
+        )
+        assertEquals(ResolutionOption.P1080, FfmpegMath.resolveHardwareH264SafeStepDown(3840, 2160, ResolutionOption.ORIGINAL))
+        assertEquals(ResolutionOption.P720, FfmpegMath.resolveHardwareH264SafeStepDown(1920, 1080, ResolutionOption.ORIGINAL))
+        assertEquals(ResolutionOption.P480, FfmpegMath.resolveHardwareH264SafeStepDown(1280, 720, ResolutionOption.ORIGINAL))
     }
 }
