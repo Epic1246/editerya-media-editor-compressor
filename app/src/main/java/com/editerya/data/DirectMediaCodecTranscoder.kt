@@ -2136,10 +2136,13 @@ internal object DirectMediaCodecTranscoder {
             }
             if (preferredProfileLevel != null) {
                 if (isTwoPassAbrControlled) {
-                    // Closed-loop ABR fast path: keep bFrames=0 and omit KEY_COMPLEXITY for full
-                    // VPU speed, while applying unified BPP-calibrated QP bounds (initialQp + qpMin + qpIMax)
-                    // so low-BPP encodes (e.g. 4K or long clips) never blow the opening 5s reservoir
-                    // or collapse the 2nd IDR keyframe to QP=51.
+                    // Closed-loop ABR fast path: omit KEY_COMPLEXITY for full VPU speed, try 1 B-frame
+                    // on API 29+ (cuts inter-frame bits by ~25-35% so 4K P-frames escape QP=49) with
+                    // clean 0-B-frame fallback, while keeping unified BPP-calibrated QP guards active.
+                    if (h264QualityPlan != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 1, true, true))
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 1, true, false))
+                    }
                     if (h264QualityPlan != null) {
                         add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, true))
                         add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, false))

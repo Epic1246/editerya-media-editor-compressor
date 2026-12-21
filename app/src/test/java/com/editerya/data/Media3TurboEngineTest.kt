@@ -759,7 +759,7 @@ class Media3TurboEngineTest {
         assertEquals(1, qPlan4k.fallbackMaxBFrames)
         assertEquals(2, qPlan4k.complexity)
         assertEquals(33, qPlan4k.qpIMin)
-        assertEquals(44, qPlan4k.qpIMax)
+        assertEquals(39, qPlan4k.qpIMax)
         assertEquals(35, qPlan4k.qpPMin)
         assertEquals(50, qPlan4k.qpPMax)
         assertEquals(36, qPlan4k.initialQpI)
@@ -791,7 +791,7 @@ class Media3TurboEngineTest {
             maxComplexity = 2
         )!!
         assertEquals(34, qPlanLong4k.qpIMin)
-        assertEquals(46, qPlanLong4k.qpIMax)
+        assertEquals(42, qPlanLong4k.qpIMax)
         assertEquals(36, qPlanLong4k.qpPMin)
         assertEquals(51, qPlanLong4k.qpPMax)
         assertEquals(51, qPlanLong4k.qpBMax)
@@ -810,10 +810,10 @@ class Media3TurboEngineTest {
         )
         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_MAX_B_FRAMES))
         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_COMPLEXITY))
-        assertEquals(44, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(39, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
         assertEquals(50, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
         assertEquals(51, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
-        assertEquals(44, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
+        assertEquals(39, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
         assertEquals(36, fmtWithB.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
 
         // When B-frames fall back to 0, B-frame QP keys are omitted while I/P QP bounds stay active
@@ -826,7 +826,7 @@ class Media3TurboEngineTest {
         )
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
-        assertEquals(44, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(39, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
 
         // Fast closed-loop ABR mode applies BPP-calibrated QP guards without KEY_COMPLEXITY or B-frames
         val fmtFastQp = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
@@ -840,7 +840,7 @@ class Media3TurboEngineTest {
         )
         assertFalse(fmtFastQp.containsKey(android.media.MediaFormat.KEY_COMPLEXITY))
         assertFalse(fmtFastQp.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
-        assertEquals(44, fmtFastQp.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(39, fmtFastQp.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
         assertEquals(36, fmtFastQp.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
 
         // H.265 returns null (left completely untouched)
