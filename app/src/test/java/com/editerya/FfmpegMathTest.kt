@@ -2108,4 +2108,63 @@ class FfmpegMathTest {
         assertTrue(hlgX265.contains("transfer=arib-std-b67"))
         assertFalse("HLG 10-bit must not emit PQ hdr10=1", hlgX265.contains("hdr10=1"))
     }
+
+    @Test
+    fun hardwareH264LowBppGuardFlags4kLowBitrateAndAllows1080p2kAndH265() {
+        // 4K 30fps H.264 @ 2900 kbps (bpp ~0.0117 < 0.018) -> must warn
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 2900,
+                codec = VideoCodecOption.H264
+            )
+        )
+        // 2K (1440p) 30fps H.264 @ 2900 kbps (bpp ~0.026 >= 0.018) -> clean
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 2560, height = 1440,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 2900,
+                codec = VideoCodecOption.H264
+            )
+        )
+        // 1080p 30fps H.264 @ 2900 kbps -> clean
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.P1080,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 2900,
+                codec = VideoCodecOption.H264
+            )
+        )
+        // 4K 30fps H.265 @ 2900 kbps -> clean (HEVC 64x64 CTUs handle 4K cleanly)
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 2900,
+                codec = VideoCodecOption.H265
+            )
+        )
+        // 4K 30fps H.264 @ 6200 kbps (bpp ~0.025 >= 0.018) -> clean
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 6200,
+                codec = VideoCodecOption.H264
+            )
+        )
+    }
 }

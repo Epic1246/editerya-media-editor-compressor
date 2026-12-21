@@ -146,6 +146,34 @@ object FfmpegMath {
         )
     }
 
+    const val HARDWARE_H264_LOW_BPP_THRESHOLD = 0.018
+
+    /**
+     * Returns true when a high-resolution (>1080p, e.g. 4K) H.264 target-size encode falls below
+     * the hardware H.264 16x16 macroblock quality floor ([HARDWARE_H264_LOW_BPP_THRESHOLD]),
+     * where single-pass mobile hardware encoders pin P-frames at QP 49-51 after the first GOP.
+     */
+    fun shouldWarnHardwareH264LowBpp(
+        width: Int?,
+        height: Int?,
+        resolution: ResolutionOption,
+        fpsOption: FpsOption,
+        sourceFps: Double?,
+        videoBitrateKbps: Int?,
+        codec: VideoCodecOption,
+        sampleAspectRatio: Double? = null
+    ): Boolean {
+        if (codec != VideoCodecOption.H264 || width == null || height == null || videoBitrateKbps == null || videoBitrateKbps <= 0) {
+            return false
+        }
+        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
+        if (minOf(outW, outH) <= 1080) return false
+        val rawFps = (sourceFps ?: 30.0).coerceIn(15.0, 120.0)
+        val effFps = if (fpsOption == FpsOption.FPS_30) minOf(rawFps, 30.0) else rawFps
+        val bpp = (videoBitrateKbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
+        return bpp < HARDWARE_H264_LOW_BPP_THRESHOLD
+    }
+
     internal fun recommendTargetSizeFpsAndResolutionForBitrate(
         width: Int?,
         height: Int?,

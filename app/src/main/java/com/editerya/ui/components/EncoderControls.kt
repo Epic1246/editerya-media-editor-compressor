@@ -292,7 +292,9 @@ fun FpsAndResolutionSection(
     recommend30Fps720p: Boolean = false,
     calculatedVideoBitrateKbps: Int? = null,
     recommendedTargetLabel: String? = null,
-    recommendationSatisfied: Boolean? = null
+    recommendationSatisfied: Boolean? = null,
+    warn4kH264HwLimit: Boolean = false,
+    onSwitchToH265: (() -> Unit)? = null
 ) {
     val strings = LocalAppStrings.current
     val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
@@ -378,6 +380,72 @@ fun FpsAndResolutionSection(
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                         color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSecondaryContainer
                     )
+                }
+            }
+        }
+        if (warn4kH264HwLimit && calculatedVideoBitrateKbps != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .testTag("warn_4k_h264_hw_limit_banner"),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.42f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .size(16.dp)
+                        )
+                        Text(
+                            text = strings.warn4kH264HwLimitText(calculatedVideoBitrateKbps),
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (onSwitchToH265 != null) {
+                            Surface(
+                                onClick = onSwitchToH265,
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            ) {
+                                Text(
+                                    text = strings.switchToH265Action,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = { onSelectResolution(ResolutionOption.P1080) },
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = strings.switchTo1080pAction,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

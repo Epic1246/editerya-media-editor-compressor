@@ -446,6 +446,17 @@ fun ModeConfigScreen(
                             recommendedRes = recRes
                         )
 
+                        val warn4kH264Limit = FfmpegMath.shouldWarnHardwareH264LowBpp(
+                            width = media.width,
+                            height = media.height,
+                            resolution = config.resolution,
+                            fpsOption = config.fps,
+                            sourceFps = media.fps,
+                            videoBitrateKbps = effectiveVkbps,
+                            codec = config.codec,
+                            sampleAspectRatio = media.sampleAspectRatio
+                        )
+
                         FpsAndResolutionSection(
                             media = media,
                             selectedFps = config.fps,
@@ -455,7 +466,9 @@ fun ModeConfigScreen(
                             recommend30Fps720p = shouldRecommend,
                             calculatedVideoBitrateKbps = effectiveVkbps,
                             recommendedTargetLabel = recommendedLabel,
-                            recommendationSatisfied = recSatisfied
+                            recommendationSatisfied = recSatisfied,
+                            warn4kH264HwLimit = warn4kH264Limit,
+                            onSwitchToH265 = { viewModel.updateCodec(VideoCodecOption.H265) }
                         )
                     }
                     if (media.hasAudio) {
