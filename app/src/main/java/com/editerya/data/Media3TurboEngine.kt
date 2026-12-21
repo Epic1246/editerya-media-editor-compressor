@@ -547,15 +547,18 @@ object Media3TurboEngine {
         plan: HardwareH264QualityPlan?,
         requestedBFrames: Int,
         includeComplexityAndQp: Boolean,
-        supportedVendorParams: Set<String> = emptySet()
+        supportedVendorParams: Set<String> = emptySet(),
+        includeComplexity: Boolean = includeComplexityAndQp
     ) {
         if (plan == null) return
         if (requestedBFrames > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, requestedBFrames)
         }
         if (!includeComplexityAndQp) return
-        plan.complexity?.let { comp ->
-            format.setInteger(MediaFormat.KEY_COMPLEXITY, comp)
+        if (includeComplexity) {
+            plan.complexity?.let { comp ->
+                format.setInteger(MediaFormat.KEY_COMPLEXITY, comp)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             plan.qpIMin?.let { format.setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, it) }

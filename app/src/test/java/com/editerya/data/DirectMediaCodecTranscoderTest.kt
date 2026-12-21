@@ -371,4 +371,39 @@ class DirectMediaCodecTranscoderTest {
         assertTrue("Single-pass ABR must retain >= 85% budget utilization (got $totalProjected)", totalProjected >= 8_500_000L)
         assertTrue("Single-pass ABR must emit <= 8 smooth updates (got $updates)", updates in 1..8)
     }
+
+    @Test
+    fun singlePassClosedLoopAbrPreventsLowBppOpeningIdrStarvationCollapse() {
+        val controller = HardwareTwoPassRateController(
+            strictTargetBytes = 10_000_000L,
+            measuredAudioBytes = 384_000L,
+            effectiveDurationSec = 24.0,
+            bucketComplexity = null
+        )
+        val fps = 30
+        val totalFrames = 24 * fps
+        var currentBps = controller.initialBitrateBps()
+        var minRequestedBps = currentBps
+        var updates = 0
+        for (f in 0 until totalFrames) {
+            val ptsUs = (f * 1_000_000L) / fps
+            val isKey = (f % (5 * fps) == 0)
+            // Simulate heavy 4K 8x opening/periodic IDR spikes on +35% hot VBR
+            val baseFrame = (currentBps * 1.35) / (8.0 * fps)
+            val frameBytes = (baseFrame * if (isKey) 8.0 else 0.95).toInt().coerceAtLeast(100)
+            controller.onEncodedFrame(ptsUs, frameBytes, isKeyFrame = isKey)?.let { updated ->
+                currentBps = updated
+                minRequestedBps = minOf(minRequestedBps, updated)
+                updates++
+            }
+        }
+        val totalProjected = controller.totalEncodedVideoBytes + controller.measuredAudioBytes + controller.muxOverheadBytes
+        assertTrue("Low-BPP 4K ABR must stay <= 10 MB (got $totalProjected)", totalProjected <= 10_000_000L)
+        assertTrue("Low-BPP 4K ABR must keep >= 85% budget usage (got $totalProjected)", totalProjected >= 8_500_000L)
+        assertTrue(
+            "Low-BPP 4K ABR must never starve below 50% avg bitrate (min=$minRequestedBps, avg=${controller.avgTargetVideoBps})",
+            minRequestedBps >= (controller.avgTargetVideoBps * 0.49).toInt()
+        )
+        assertTrue("Low-BPP 4K ABR must emit <= 8 smooth updates (got $updates)", updates in 1..8)
+    }
 }

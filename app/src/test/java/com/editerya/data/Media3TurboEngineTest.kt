@@ -828,6 +828,21 @@ class Media3TurboEngineTest {
         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
         assertEquals(44, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
 
+        // Fast closed-loop ABR mode applies BPP-calibrated QP guards without KEY_COMPLEXITY or B-frames
+        val fmtFastQp = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
+        Media3TurboEngine.applyH264QualityToMediaFormat(
+            format = fmtFastQp,
+            plan = qPlan4k,
+            requestedBFrames = 0,
+            includeComplexityAndQp = true,
+            supportedVendorParams = setOf("vendor.qti-ext-enc-initial-qp.qp-i-enable"),
+            includeComplexity = false
+        )
+        assertFalse(fmtFastQp.containsKey(android.media.MediaFormat.KEY_COMPLEXITY))
+        assertFalse(fmtFastQp.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
+        assertEquals(44, fmtFastQp.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+        assertEquals(36, fmtFastQp.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
+
         // H.265 returns null (left completely untouched)
         assertEquals(
             null,

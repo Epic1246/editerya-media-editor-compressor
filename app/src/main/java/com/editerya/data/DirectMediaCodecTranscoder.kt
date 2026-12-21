@@ -349,10 +349,10 @@ internal class HardwareTwoPassRateController(
         if (windowKeyFrameCount == 0 && windowNonKeyBytes > 0L) {
             val instantGain = (windowNonKeyBytes.toDouble() / expectedWindowBytes).coerceIn(0.65, 1.80)
             emaGain = (0.72 * emaGain + 0.28 * instantGain).coerceIn(0.75, 1.65)
-        } else if (windowEncodedBytes > 0L) {
-            // Damped update on IDR-containing windows so periodic keyframes never spike emaGain
-            val instantGain = ((windowEncodedBytes.toDouble() * 0.90) / expectedWindowBytes).coerceIn(0.70, 1.55)
-            emaGain = (0.80 * emaGain + 0.20 * instantGain).coerceIn(0.75, 1.65)
+        } else if (windowNonKeyBytes > 0L) {
+            // Exclude periodic IDR keyframe spikes from inflating emaGain (especially large 4K opening IDRs)
+            val instantGain = ((windowNonKeyBytes.toDouble() * 1.05) / expectedWindowBytes).coerceIn(0.70, 1.50)
+            emaGain = (0.84 * emaGain + 0.16 * instantGain).coerceIn(0.75, 1.65)
         }
 
         lastUpdatePtsUs = safePts
@@ -366,8 +366,9 @@ internal class HardwareTwoPassRateController(
         val remainingBucketWeight = (remainingWeightFrom[s] - frac * weights[s]).coerceAtLeast(0.25)
 
         val remainingBytes = (targetVideoBytes - totalEncodedVideoBytes).toDouble()
-        val lowerClamp = maxOf(minBitrateBps, (avgTargetVideoBps * 0.28).roundToInt()).coerceAtLeast(48_000)
-        val upperClamp = minOf(maxBitrateBps, (avgTargetVideoBps * 1.50).roundToInt()).coerceAtLeast(lowerClamp)
+        // Never starve hardware VBR below 50% of planned average bitrate (prevents 4K / low-BPP QP=51 collapse)
+        val lowerClamp = maxOf(minBitrateBps, (avgTargetVideoBps * 0.50).roundToInt()).coerceAtLeast(48_000)
+        val upperClamp = minOf(maxBitrateBps, (avgTargetVideoBps * 1.45).roundToInt()).coerceAtLeast(lowerClamp)
 
         if (remainingBytes <= 0.0) {
             val emergency = minBitrateBps.coerceAtLeast(48_000)
@@ -384,12 +385,17 @@ internal class HardwareTwoPassRateController(
         val aheadDenom = maxOf(cumPlanned, targetVideoBytes.toDouble() * 0.14).coerceAtLeast(32_000.0)
         val aheadRatio = aheadBytes / aheadDenom
 
-        // Progressive anti-overshoot brake (avoids double-braking right after IDR keyframes
-        // while tightening smoothly in the final 25% of the video)
+        // Progressive anti-overshoot brake: damped during opening GOP (<4.5s) so a natural large
+        // opening IDR never triggers a panic bitrate crash right before the 2nd IDR at t=5s.
         val progressFrac = (secDouble / effectiveDurationSec.coerceAtLeast(0.5)).coerceIn(0.0, 1.0)
-        val endGain = if (progressFrac > 0.75) 1.30 else 1.0
+        val openingDamp = if (secDouble < 4.5) 0.50 else 1.0
+        val endGain = if (progressFrac > 0.75) 1.25 else 1.0
         val brakeFactor = when {
-            aheadRatio > 0.05 -> (1.0 - ((aheadRatio - 0.03) * 1.35 * endGain).coerceAtMost(0.45)).coerceAtLeast(0.55)
+            aheadRatio > 0.05 -> {
+                val maxDrop = if (secDouble < 4.5) 0.20 else 0.40
+                (1.0 - ((aheadRatio - 0.03) * 1.25 * endGain * openingDamp).coerceAtMost(maxDrop))
+                    .coerceAtLeast(1.0 - maxDrop)
+            }
             aheadRatio < -0.05 -> (1.0 + ((-aheadRatio - 0.05) * 0.65).coerceAtMost(0.20))
             else -> 1.0
         }
@@ -2048,7 +2054,8 @@ internal object DirectMediaCodecTranscoder {
                         plan = h264QualityPlan,
                         requestedBFrames = if (profile != null) bFrames else 0,
                         includeComplexityAndQp = includeQualityExtras,
-                        supportedVendorParams = supportedVendorParams
+                        supportedVendorParams = supportedVendorParams,
+                        includeComplexity = includeQualityExtras && !isTwoPassAbrControlled
                     )
                 }
             }
@@ -2129,8 +2136,14 @@ internal object DirectMediaCodecTranscoder {
             }
             if (preferredProfileLevel != null) {
                 if (isTwoPassAbrControlled) {
-                    // Closed-loop ABR fast path: use AVCProfileHigh + clean hardware VBR without
-                    // maxComplexity/B-frame latency stalls or tight QP clamps fighting PARAMETER_KEY_VIDEO_BITRATE.
+                    // Closed-loop ABR fast path: keep bFrames=0 and omit KEY_COMPLEXITY for full
+                    // VPU speed, while applying unified BPP-calibrated QP bounds (initialQp + qpMin + qpIMax)
+                    // so low-BPP encodes (e.g. 4K or long clips) never blow the opening 5s reservoir
+                    // or collapse the 2nd IDR keyframe to QP=51.
+                    if (h264QualityPlan != null) {
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, true))
+                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, false))
+                    }
                     add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
                     add(SdrAttempt(null, preferredProfileLevel.first, preferredProfileLevel.second, 0, false))
                 } else {
