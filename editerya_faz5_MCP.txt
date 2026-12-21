@@ -1,0 +1,115 @@
+diff --git a/app/src/main/java/com/editerya/data/DirectMediaCodecTranscoder.kt b/app/src/main/java/com/editerya/data/DirectMediaCodecTranscoder.kt
+index fc4aa3b..346e3fb 100644
+--- a/app/src/main/java/com/editerya/data/DirectMediaCodecTranscoder.kt
++++ b/app/src/main/java/com/editerya/data/DirectMediaCodecTranscoder.kt
+@@ -2136,10 +2136,13 @@ internal object DirectMediaCodecTranscoder {
+             }
+             if (preferredProfileLevel != null) {
+                 if (isTwoPassAbrControlled) {
+-                    // Closed-loop ABR fast path: keep bFrames=0 and omit KEY_COMPLEXITY for full
+-                    // VPU speed, while applying unified BPP-calibrated QP bounds (initialQp + qpMin + qpIMax)
+-                    // so low-BPP encodes (e.g. 4K or long clips) never blow the opening 5s reservoir
+-                    // or collapse the 2nd IDR keyframe to QP=51.
++                    // Closed-loop ABR fast path: omit KEY_COMPLEXITY for full VPU speed, try 1 B-frame
++                    // on API 29+ (cuts inter-frame bits by ~25-35% so 4K P-frames escape QP=49) with
++                    // clean 0-B-frame fallback, while keeping unified BPP-calibrated QP guards active.
++                    if (h264QualityPlan != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 1, true, true))
++                        add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 1, true, false))
++                    }
+                     if (h264QualityPlan != null) {
+                         add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, true))
+                         add(SdrAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, preferredProfileLevel.first, preferredProfileLevel.second, 0, true, false))
+diff --git a/app/src/main/java/com/editerya/data/Media3TurboEngine.kt b/app/src/main/java/com/editerya/data/Media3TurboEngine.kt
+index 98c8e09..07263fa 100644
+--- a/app/src/main/java/com/editerya/data/Media3TurboEngine.kt
++++ b/app/src/main/java/com/editerya/data/Media3TurboEngine.kt
+@@ -466,7 +466,7 @@ object Media3TurboEngine {
+                 fallbackMaxBFrames = 1,
+                 complexity = maxComplexity,
+                 qpIMin = 26,
+-                qpIMax = 42,
++                qpIMax = 37,
+                 qpPMin = 28,
+                 qpPMax = 47,
+                 qpBMin = 30,
+@@ -481,7 +481,7 @@ object Media3TurboEngine {
+                 fallbackMaxBFrames = 1,
+                 complexity = maxComplexity,
+                 qpIMin = 30,
+-                qpIMax = 44,
++                qpIMax = 38,
+                 qpPMin = 32,
+                 qpPMax = 49,
+                 qpBMin = 34,
+@@ -499,7 +499,7 @@ object Media3TurboEngine {
+                 fallbackMaxBFrames = 1,
+                 complexity = maxComplexity,
+                 qpIMin = 33,
+-                qpIMax = 44,
++                qpIMax = 39,
+                 qpPMin = 35,
+                 qpPMax = 50,
+                 qpBMin = 37,
+@@ -516,7 +516,7 @@ object Media3TurboEngine {
+                 fallbackMaxBFrames = 1,
+                 complexity = maxComplexity,
+                 qpIMin = 34,
+-                qpIMax = 46,
++                qpIMax = 42,
+                 qpPMin = 36,
+                 qpPMax = 51,
+                 qpBMin = 38,
+diff --git a/app/src/test/java/com/editerya/data/Media3TurboEngineTest.kt b/app/src/test/java/com/editerya/data/Media3TurboEngineTest.kt
+index 0fb72b7..5f3274d 100644
+--- a/app/src/test/java/com/editerya/data/Media3TurboEngineTest.kt
++++ b/app/src/test/java/com/editerya/data/Media3TurboEngineTest.kt
+@@ -759,7 +759,7 @@ class Media3TurboEngineTest {
+         assertEquals(1, qPlan4k.fallbackMaxBFrames)
+         assertEquals(2, qPlan4k.complexity)
+         assertEquals(33, qPlan4k.qpIMin)
+-        assertEquals(44, qPlan4k.qpIMax)
++        assertEquals(39, qPlan4k.qpIMax)
+         assertEquals(35, qPlan4k.qpPMin)
+         assertEquals(50, qPlan4k.qpPMax)
+         assertEquals(36, qPlan4k.initialQpI)
+@@ -791,7 +791,7 @@ class Media3TurboEngineTest {
+             maxComplexity = 2
+         )!!
+         assertEquals(34, qPlanLong4k.qpIMin)
+-        assertEquals(46, qPlanLong4k.qpIMax)
++        assertEquals(42, qPlanLong4k.qpIMax)
+         assertEquals(36, qPlanLong4k.qpPMin)
+         assertEquals(51, qPlanLong4k.qpPMax)
+         assertEquals(51, qPlanLong4k.qpBMax)
+@@ -810,10 +810,10 @@ class Media3TurboEngineTest {
+         )
+         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_MAX_B_FRAMES))
+         assertEquals(2, fmtWithB.getInteger(android.media.MediaFormat.KEY_COMPLEXITY))
+-        assertEquals(44, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
++        assertEquals(39, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+         assertEquals(50, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_P_MAX))
+         assertEquals(51, fmtWithB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
+-        assertEquals(44, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
++        assertEquals(39, fmtWithB.getInteger("vendor.qti-ext-enc-qp-range.qp-i-max"))
+         assertEquals(36, fmtWithB.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
+ 
+         // When B-frames fall back to 0, B-frame QP keys are omitted while I/P QP bounds stay active
+@@ -826,7 +826,7 @@ class Media3TurboEngineTest {
+         )
+         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
+         assertFalse(fmtNoB.containsKey(android.media.MediaFormat.KEY_VIDEO_QP_B_MAX))
+-        assertEquals(44, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
++        assertEquals(39, fmtNoB.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+ 
+         // Fast closed-loop ABR mode applies BPP-calibrated QP guards without KEY_COMPLEXITY or B-frames
+         val fmtFastQp = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 3840, 2160)
+@@ -840,7 +840,7 @@ class Media3TurboEngineTest {
+         )
+         assertFalse(fmtFastQp.containsKey(android.media.MediaFormat.KEY_COMPLEXITY))
+         assertFalse(fmtFastQp.containsKey(android.media.MediaFormat.KEY_MAX_B_FRAMES))
+-        assertEquals(44, fmtFastQp.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
++        assertEquals(39, fmtFastQp.getInteger(android.media.MediaFormat.KEY_VIDEO_QP_I_MAX))
+         assertEquals(36, fmtFastQp.getInteger("vendor.qti-ext-enc-initial-qp.qp-i"))
+ 
+         // H.265 returns null (left completely untouched)
