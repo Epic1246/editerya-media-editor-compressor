@@ -1,0 +1,330 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 806506c..5a0ec77 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,7 +4,7 @@
+ - **Single-Pass High-Speed MediaCodec ABR, 10-Bit → 8-Bit Display-Gamma Color & 4K H.264 Guard (`DirectMediaCodecTranscoder`, `Media3TurboEngine`, `HdrSdrColorScience`, `HybridGpuPipeFeeder`, `FfmpegMath`, `ModeConfigScreen`, `EncoderControls`):**
+   - Replaced the slow full-video Pass 1 hardware re-decode scan with a fast **single-pass closed-loop ABR** loop (non-blocking `0 ms` decoder input saturation, `2 ms` output polling, `includeComplexity = false`, `bFrames = 0` for zero Media3 fallback, smooth `2.0 s` / `8%` deadband / `±22%` step-clamped updates, `0.50×` bitrate floor, opening-GOP `< 4.5 s` brake damping, and IDR-excluded `emaGain`).
+   - Eliminated silent `samplerExternalOES` double tone-mapping in both `DirectMediaCodecTranscoder` and `HybridGpuPipeFeeder` (strictly requiring raw `GL_EXT_YUV_target` with exact 10-bit P010 limited offsets `64/1023` & `512/1023`, falling back cleanly to 16-bit `rgb48le` `.cube` LUT in FFmpeg or Media3 OpenGL when unsupported) and upgraded `HdrSdrColorScience` (Kotlin `.cube` LUT + GLSL) to display-referred **sRGB / BT.1886 OETF** with `0.75 * Y + 0.25 * maxRGB` luma-preserving tone-mapping.
+-  - Added `FfmpegMath.shouldWarnHardwareH264LowBpp` (`> 1080p` H.264 `< 0.018 bpp`) with an inline warning banner and 1-tap **"H.265'e Geç"** / **"1080p Seç"** actions inside `FpsAndResolutionSection` when tight 4K H.264 targets hit the hardware `16×16` macroblock `QP 49–51` floor.
++  - Added a physical `16×16` macroblock floor detector (`FfmpegMath.shouldWarnHardwareH264LowBpp`: `2.4–3.6 bits/MB` across `720p..4K` with `(fps/30)^0.70` temporal scaling and `> 5.5 s` GOP guard) with an inline warning banner and 1-tap **"H.265'e Geç"** + dynamic step-down (**1080p / 720p / 480p**) actions inside `FpsAndResolutionSection`.
+ - **Specialist-Priority Qwen3-First `AUTO` ASR Routing (`AiSubtitlePlanner`, `RemoteAiSubtitleService`):**
+   - Reordered `AUTO_ALL` probing to run **Qwen3-ASR 0.6B first** across 5 timeline-stratified clips (`resolveSpecialistAutoRouteFromQwenProbe`), ensuring that if **any** probed clip contains Asian/MENA specialist speech (`ja/ko/zh/yue/ar/fa/hi/id/ms/vi/th`) or Turkish (`tr` tag or Turkish words/diacritics), routing immediately picks **`Qwen3-ASR`** or **`Balbal-v2-Manas`** even when the video also includes English words or intros (leaving per-utterance auto language active on bilingual clips so both English and Japanese/Asian utterances transcribe accurately). Parakeet Ultra is selected only when zero Asian/MENA or Turkish speech is detected.
+ - **Subtitle Studio Start Guard & Auto-Scroll to Model Download Bar (`ModeConfigScreen`, `AiSubtitleStudioCard`):**
+diff --git a/app/src/main/java/com/editerya/domain/AppLocalization.kt b/app/src/main/java/com/editerya/domain/AppLocalization.kt
+index 909b8ce..e5604ad 100644
+--- a/app/src/main/java/com/editerya/domain/AppLocalization.kt
++++ b/app/src/main/java/com/editerya/domain/AppLocalization.kt
+@@ -240,9 +240,9 @@ interface AppStrings {
+     val recommendSmartTargetText: (vkbps: Int, target: String) -> String
+     val recommendSmartTargetAppliedText: (vkbps: Int, target: String) -> String
+     val recommendLowerResFpsText: (vkbps: Int, recommendedTarget: String) -> String
+-    val warn4kH264HwLimitText: (vkbps: Int) -> String
++    val warn4kH264HwLimitText: (resLabel: String, vkbps: Int) -> String
+     val switchToH265Action: String
+-    val switchTo1080pAction: String
++    val switchToResAction: (resLabel: String) -> String
+     val fpsOriginalLabel: String
+     val fpsKeepSub: String
+     val targetResolutionLabel: String
+@@ -886,9 +886,9 @@ object TurkishStrings : AppStrings {
+     override val recommendSmartTargetText: (Int, String) -> String = { vkbps, target -> "Bu bit hızında (${vkbps}k) daha net görüntü için $target tavsiye edilir." }
+     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Bit hızına (${vkbps}k) göre daha net görüntü adına $target otomatik seçildi." }
+     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Bu çözünürlük/FPS için video bit hızı düşük (${vkbps}k). Daha net görüntü için $rec tavsiye edilir." }
+-    override val warn4kH264HwLimitText: (Int) -> String = { vkbps -> "4K H.264 bu bit hızında (${vkbps}k) donanım sıkıştırma sınırına takılıp 5. sn sonrası bulanıklaşabilir. Net görüntü için H.265 veya 1080p önerilir." }
++    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) donanım sıkıştırma sınırına takılıp bulanıklaşabilir. Net görüntü için H.265 veya daha düşük çözünürlük önerilir." }
+     override val switchToH265Action = "H.265'e Geç"
+-    override val switchTo1080pAction = "1080p Seç"
++    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel Seç" }
+     override val fpsOriginalLabel = "Orijinal FPS"
+     override val fpsKeepSub = "Koru"
+     override val targetResolutionLabel = "Hedef Çözünürlük"
+@@ -1590,9 +1590,9 @@ object EnglishStrings : AppStrings {
+     override val recommendSmartTargetText: (Int, String) -> String = { vkbps, target -> "For cleaner sharpness at ${vkbps}k, $target is recommended." }
+     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Auto-selected $target for cleaner sharpness at ${vkbps}k." }
+     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Video bitrate is low for this resolution/FPS (${vkbps}k). $rec is recommended for cleaner sharpness." }
+-    override val warn4kH264HwLimitText: (Int) -> String = { vkbps -> "4K H.264 at ${vkbps}k hits the hardware macroblock floor and may blur after 5s. Switch to H.265 or 1080p for sharp results." }
++    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the hardware macroblock floor and may blur after 5s. Switch to H.265 or a lower resolution for sharp results." }
+     override val switchToH265Action = "Switch to H.265"
+-    override val switchTo1080pAction = "Use 1080p"
++    override val switchToResAction: (String) -> String = { resLabel -> "Use $resLabel" }
+     override val fpsOriginalLabel = "Original FPS"
+     override val fpsKeepSub = "Keep"
+     override val targetResolutionLabel = "Target Resolution"
+diff --git a/app/src/main/java/com/editerya/domain/FfmpegMath.kt b/app/src/main/java/com/editerya/domain/FfmpegMath.kt
+index 9e6fbf2..303369f 100644
+--- a/app/src/main/java/com/editerya/domain/FfmpegMath.kt
++++ b/app/src/main/java/com/editerya/domain/FfmpegMath.kt
+@@ -146,13 +146,30 @@ object FfmpegMath {
+         )
+     }
+ 
+-    const val HARDWARE_H264_LOW_BPP_THRESHOLD = 0.018
+-
+     /**
+-     * Returns true when a high-resolution (>1080p, e.g. 4K) H.264 target-size encode falls below
+-     * the hardware H.264 16x16 macroblock quality floor ([HARDWARE_H264_LOW_BPP_THRESHOLD]),
+-     * where single-pass mobile hardware encoders pin P-frames at QP 49-51 after the first GOP.
++     * Physical hardware H.264 16x16 macroblock quality floor model:
++     * - Mobile single-pass hardware H.264 encoders (1 ref, 0 B-frames) hit QP 49-51 macroblock
++     *   collapse after the first GOP (>5.5s) when effective hardware bits per 16x16 macroblock
++     *   drop below ~2.4 bits/MB (<=1080p), ~2.8 bits/MB (2K/1440p), or ~3.6 bits/MB (4K).
++     * - Frame-rate load scales sub-linearly as `(fps / 30)^0.70` to reflect 60 FPS temporal
++     *   redundancy without firing false alarms on healthy 1080p/2K/4K encodes.
+      */
++    fun computeHardwareH264BitsPerMacroblock(
++        width: Int,
++        height: Int,
++        fps: Double,
++        videoBitrateKbps: Int,
++        hwMarginFactor: Double = 0.86
++    ): Double {
++        val mbW = (width.coerceAtLeast(16) + 15) / 16
++        val mbH = (height.coerceAtLeast(16) + 15) / 16
++        val mbsPerFrame = mbW.toDouble() * mbH.toDouble()
++        val safeFps = fps.coerceIn(15.0, 120.0)
++        val effFps = 30.0 * Math.pow(safeFps / 30.0, 0.70)
++        val hwBps = videoBitrateKbps.coerceAtLeast(1).toDouble() * 1000.0 * hwMarginFactor
++        return hwBps / (mbsPerFrame * effFps).coerceAtLeast(1.0)
++    }
++
+     fun shouldWarnHardwareH264LowBpp(
+         width: Int?,
+         height: Int?,
+@@ -161,17 +178,61 @@ object FfmpegMath {
+         sourceFps: Double?,
+         videoBitrateKbps: Int?,
+         codec: VideoCodecOption,
+-        sampleAspectRatio: Double? = null
++        sampleAspectRatio: Double? = null,
++        durationSec: Double? = null
+     ): Boolean {
+         if (codec != VideoCodecOption.H264 || width == null || height == null || videoBitrateKbps == null || videoBitrateKbps <= 0) {
+             return false
+         }
++        // Clips <= 5.5s stay within a single 5s GOP and never suffer post-5s IDR collapse
++        if (durationSec != null && durationSec <= 5.5) return false
++
+         val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
+-        if (minOf(outW, outH) <= 1080) return false
+         val rawFps = (sourceFps ?: 30.0).coerceIn(15.0, 120.0)
+         val effFps = if (fpsOption == FpsOption.FPS_30) minOf(rawFps, 30.0) else rawFps
+-        val bpp = (videoBitrateKbps * 1000.0) / (outW.toDouble() * outH.toDouble() * effFps).coerceAtLeast(1.0)
+-        return bpp < HARDWARE_H264_LOW_BPP_THRESHOLD
++        val mbW = (outW.coerceAtLeast(16) + 15) / 16
++        val mbH = (outH.coerceAtLeast(16) + 15) / 16
++        val mbsPerFrame = mbW.toDouble() * mbH.toDouble()
++        // Smooth threshold from 2.4 bits/MB (<=1080p = 8,160 MBs) up to 3.6 bits/MB (4K = 32,400 MBs)
++        val resFactor = ((mbsPerFrame - 8_160.0) / (32_400.0 - 8_160.0)).coerceIn(0.0, 1.0)
++        val collapseThreshold = 2.4 + 1.2 * resFactor
++        val bitsPerMb = computeHardwareH264BitsPerMacroblock(outW, outH, effFps, videoBitrateKbps)
++        return bitsPerMb < collapseThreshold
++    }
++
++    fun resolveHardwareH264SafeStepDown(
++        width: Int?,
++        height: Int?,
++        resolution: ResolutionOption,
++        sampleAspectRatio: Double? = null
++    ): ResolutionOption? {
++        if (width == null || height == null) return ResolutionOption.P1080
++        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
++        val shortSide = minOf(outW, outH)
++        return when {
++            shortSide > 1080 -> ResolutionOption.P1080
++            shortSide > 720 -> ResolutionOption.P720
++            shortSide > 480 -> ResolutionOption.P480
++            else -> null
++        }
++    }
++
++    fun formatEffectiveResolutionBadge(
++        width: Int?,
++        height: Int?,
++        resolution: ResolutionOption,
++        sampleAspectRatio: Double? = null
++    ): String {
++        if (width == null || height == null) return "HD"
++        val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
++        val shortSide = minOf(outW, outH)
++        return when {
++            shortSide >= 2000 -> "4K"
++            shortSide >= 1300 -> "2K"
++            shortSide >= 960 -> "1080p"
++            shortSide >= 640 -> "720p"
++            else -> "${shortSide}p"
++        }
+     }
+ 
+     internal fun recommendTargetSizeFpsAndResolutionForBitrate(
+diff --git a/app/src/main/java/com/editerya/ui/components/EncoderControls.kt b/app/src/main/java/com/editerya/ui/components/EncoderControls.kt
+index 06f3c33..3303461 100644
+--- a/app/src/main/java/com/editerya/ui/components/EncoderControls.kt
++++ b/app/src/main/java/com/editerya/ui/components/EncoderControls.kt
+@@ -294,6 +294,8 @@ fun FpsAndResolutionSection(
+     recommendedTargetLabel: String? = null,
+     recommendationSatisfied: Boolean? = null,
+     warn4kH264HwLimit: Boolean = false,
++    hwLimitResLabel: String = "4K",
++    hwLimitStepDownResolution: ResolutionOption? = ResolutionOption.P1080,
+     onSwitchToH265: (() -> Unit)? = null
+ ) {
+     val strings = LocalAppStrings.current
+@@ -410,7 +412,7 @@ fun FpsAndResolutionSection(
+                                 .size(16.dp)
+                         )
+                         Text(
+-                            text = strings.warn4kH264HwLimitText(calculatedVideoBitrateKbps),
++                            text = strings.warn4kH264HwLimitText(hwLimitResLabel, calculatedVideoBitrateKbps),
+                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                             color = MaterialTheme.colorScheme.error
+                         )
+@@ -432,18 +434,26 @@ fun FpsAndResolutionSection(
+                                 )
+                             }
+                         }
+-                        Surface(
+-                            onClick = { onSelectResolution(ResolutionOption.P1080) },
+-                            shape = MaterialTheme.shapes.extraSmall,
+-                            color = MaterialTheme.colorScheme.surface,
+-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
+-                        ) {
+-                            Text(
+-                                text = strings.switchTo1080pAction,
+-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+-                                color = MaterialTheme.colorScheme.onSurface,
+-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+-                            )
++                        if (hwLimitStepDownResolution != null) {
++                            val stepLabel = when (hwLimitStepDownResolution) {
++                                ResolutionOption.P1080 -> "1080p"
++                                ResolutionOption.P720 -> "720p"
++                                ResolutionOption.P480 -> "480p"
++                                else -> hwLimitStepDownResolution.label
++                            }
++                            Surface(
++                                onClick = { onSelectResolution(hwLimitStepDownResolution) },
++                                shape = MaterialTheme.shapes.extraSmall,
++                                color = MaterialTheme.colorScheme.surface,
++                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
++                            ) {
++                                Text(
++                                    text = strings.switchToResAction(stepLabel),
++                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
++                                    color = MaterialTheme.colorScheme.onSurface,
++                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
++                                )
++                            }
+                         }
+                     }
+                 }
+diff --git a/app/src/main/java/com/editerya/ui/screens/ModeConfigScreen.kt b/app/src/main/java/com/editerya/ui/screens/ModeConfigScreen.kt
+index d0ebbc6..97105af 100644
+--- a/app/src/main/java/com/editerya/ui/screens/ModeConfigScreen.kt
++++ b/app/src/main/java/com/editerya/ui/screens/ModeConfigScreen.kt
+@@ -454,6 +454,19 @@ fun ModeConfigScreen(
+                             sourceFps = media.fps,
+                             videoBitrateKbps = effectiveVkbps,
+                             codec = config.codec,
++                            sampleAspectRatio = media.sampleAspectRatio,
++                            durationSec = dur
++                        )
++                        val hwLimitResLabel = FfmpegMath.formatEffectiveResolutionBadge(
++                            width = media.width,
++                            height = media.height,
++                            resolution = config.resolution,
++                            sampleAspectRatio = media.sampleAspectRatio
++                        )
++                        val hwLimitStepDown = FfmpegMath.resolveHardwareH264SafeStepDown(
++                            width = media.width,
++                            height = media.height,
++                            resolution = config.resolution,
+                             sampleAspectRatio = media.sampleAspectRatio
+                         )
+ 
+@@ -468,6 +481,8 @@ fun ModeConfigScreen(
+                             recommendedTargetLabel = recommendedLabel,
+                             recommendationSatisfied = recSatisfied,
+                             warn4kH264HwLimit = warn4kH264Limit,
++                            hwLimitResLabel = hwLimitResLabel,
++                            hwLimitStepDownResolution = hwLimitStepDown,
+                             onSwitchToH265 = { viewModel.updateCodec(com.editerya.domain.VideoCodecOption.H265) }
+                         )
+                     }
+diff --git a/app/src/test/java/com/editerya/FfmpegMathTest.kt b/app/src/test/java/com/editerya/FfmpegMathTest.kt
+index 261fe14..b6b96fa 100644
+--- a/app/src/test/java/com/editerya/FfmpegMathTest.kt
++++ b/app/src/test/java/com/editerya/FfmpegMathTest.kt
+@@ -2155,16 +2155,56 @@ class FfmpegMathTest {
+                 codec = VideoCodecOption.H265
+             )
+         )
+-        // 4K 30fps H.264 @ 6200 kbps (bpp ~0.025 >= 0.018) -> clean
++        // 4K 30fps H.264 @ 4800-6200 kbps -> clean (no false alarm)
+         assertFalse(
+             FfmpegMath.shouldWarnHardwareH264LowBpp(
+                 width = 3840, height = 2160,
+                 resolution = ResolutionOption.ORIGINAL,
+                 fpsOption = FpsOption.ORIGINAL,
+                 sourceFps = 30.0,
+-                videoBitrateKbps = 6200,
+-                codec = VideoCodecOption.H264
++                videoBitrateKbps = 4800,
++                codec = VideoCodecOption.H264,
++                durationSec = 24.0
++            )
++        )
++        // Very tight 3-min 1080p 30fps @ 350 kbps (1.23 bits/MB < 2.4) -> must warn!
++        assertTrue(
++            FfmpegMath.shouldWarnHardwareH264LowBpp(
++                width = 1920, height = 1080,
++                resolution = ResolutionOption.ORIGINAL,
++                fpsOption = FpsOption.ORIGINAL,
++                sourceFps = 30.0,
++                videoBitrateKbps = 350,
++                codec = VideoCodecOption.H264,
++                durationSec = 180.0
++            )
++        )
++        // Healthy 90s 1080p 30fps @ 750 kbps (2.63 bits/MB >= 2.4) -> clean (no false alarm)
++        assertFalse(
++            FfmpegMath.shouldWarnHardwareH264LowBpp(
++                width = 1920, height = 1080,
++                resolution = ResolutionOption.ORIGINAL,
++                fpsOption = FpsOption.ORIGINAL,
++                sourceFps = 30.0,
++                videoBitrateKbps = 750,
++                codec = VideoCodecOption.H264,
++                durationSec = 90.0
++            )
++        )
++        // Short <= 5s clip stays inside a single GOP -> never warns
++        assertFalse(
++            FfmpegMath.shouldWarnHardwareH264LowBpp(
++                width = 3840, height = 2160,
++                resolution = ResolutionOption.ORIGINAL,
++                fpsOption = FpsOption.ORIGINAL,
++                sourceFps = 30.0,
++                videoBitrateKbps = 2900,
++                codec = VideoCodecOption.H264,
++                durationSec = 4.5
+             )
+         )
++        assertEquals(ResolutionOption.P1080, FfmpegMath.resolveHardwareH264SafeStepDown(3840, 2160, ResolutionOption.ORIGINAL))
++        assertEquals(ResolutionOption.P720, FfmpegMath.resolveHardwareH264SafeStepDown(1920, 1080, ResolutionOption.ORIGINAL))
++        assertEquals(ResolutionOption.P480, FfmpegMath.resolveHardwareH264SafeStepDown(1280, 720, ResolutionOption.ORIGINAL))
+     }
+ }
+diff --git a/docs/turbo-mediacodec.md b/docs/turbo-mediacodec.md
+index 55f3091..48ba36e 100644
+--- a/docs/turbo-mediacodec.md
++++ b/docs/turbo-mediacodec.md
+@@ -23,7 +23,7 @@ Separating `:turbo` from both the UI process and `:encoder` prevents:
+      - Tiers 4–6 (`0.0085 ≤ bpp < 0.028`, e.g. 24s 4K → 10 MB): keeps calm `qpMin`/`initialQp` (`28..35` / `31..40`) so opening/easy scenes never blow the VBV reservoir, while relaxing upper QP ceilings (`qpPMax = 47..50`, `qpIMax = 42..44`, `qpBMax = 49..51`) so closed-loop rate control can always brake high-motion scenes without overshooting target MB.
+      - Tier 7 (`bpp < 0.0085`, extreme long-video starvation): leaves `qpPMax/BMax = 51` (uncapped) with `qpIMax = 46`.
+      H.265 and all CRF/Trim modes keep a 2-second GOP untouched.
+-   - **Fast Single-Pass Closed-Loop Hardware ABR (`HardwareTwoPassRateController`):** Non-Hardsub 8-bit **H.264 Target-Size** encodes route through `DirectMediaCodecTranscoder` as Tier 1 (with Tier 2 Media3 fallback on `DIRECT_MEDIACODEC_ERROR` / `DIRECT_EMPTY_OUTPUT`). To preserve full hardware speed (zero full-video Pass 1 re-decode overhead and non-blocking `0 ms` decoder input saturation + `2 ms` output polling), `DirectMediaCodecTranscoder` runs in a single pass with `bFrames = 0`, `KEY_COMPLEXITY` omitted (`includeComplexity = false`), and unified 7-tier BPP-calibrated QP bounds (`qpIMax = 42..46`, `initialQp`). `HardwareTwoPassRateController` regulates `PARAMETER_KEY_VIDEO_BITRATE` smoothly over `2.0 s` windows (`8%` deadband, `±22%` step clamp, `0.50×` floor, opening-GOP damping `< 4.5 s`, and IDR-excluded `emaGain`). For high-resolution (`>1080p`, e.g. 4K) H.264 jobs below `0.018 bpp` (`FfmpegMath.shouldWarnHardwareH264LowBpp`), where mobile hardware H.264 `16×16` macroblock overhead hits `QP 49–51`, `ModeConfigScreen` displays an inline warning with 1-tap **"Switch to H.265"** and **"Use 1080p"** actions. Non-MediaTek **H.265** retains `BITRATE_MODE_CBR` (`0.900` base margin) untouched.
++   - **Fast Single-Pass Closed-Loop Hardware ABR (`HardwareTwoPassRateController`):** Non-Hardsub 8-bit **H.264 Target-Size** encodes route through `DirectMediaCodecTranscoder` as Tier 1 (with Tier 2 Media3 fallback on `DIRECT_MEDIACODEC_ERROR` / `DIRECT_EMPTY_OUTPUT`). To preserve full hardware speed (zero full-video Pass 1 re-decode overhead and non-blocking `0 ms` decoder input saturation + `2 ms` output polling), `DirectMediaCodecTranscoder` runs in a single pass with `bFrames = 0`, `KEY_COMPLEXITY` omitted (`includeComplexity = false`), and unified 7-tier BPP-calibrated QP bounds (`qpIMax = 42..46`, `initialQp`). `HardwareTwoPassRateController` regulates `PARAMETER_KEY_VIDEO_BITRATE` smoothly over `2.0 s` windows (`8%` deadband, `±22%` step clamp, `0.50×` floor, opening-GOP damping `< 4.5 s`, and IDR-excluded `emaGain`). Using a physical `16×16` macroblock floor model (`FfmpegMath.shouldWarnHardwareH264LowBpp`: `(fps/30)^0.70` temporal scaling, `0.86` HW VBR margin, continuous `2.4–3.6 bits/MB` collapse threshold across `720p..4K` for clips `> 5.5 s`), `ModeConfigScreen` displays an inline warning with 1-tap **"Switch to H.265"** and dynamic resolution step-down (**1080p / 720p / 480p**) actions only when hardware H.264 would genuinely hit `QP 49–51`. Non-MediaTek **H.265** retains `BITRATE_MODE_CBR` (`0.900` base margin) untouched.
+    - **Strict `< 700 kbps` Recommendation & Live Bitrate Recalculation:** Video bitrate recalculates live whenever target MB, codec, audio bitrate, resolution, or FPS changes, while resolution/FPS downgrades are recommended or auto-applied **only** when calculated bitrate drops strictly below `700 kbps`.
+ 3. **`DirectMediaCodecTranscoder` (Studio ITU-R BT.2390-9 ES 3.0 GPU Shader — Tier 1 for 10-Bit/HDR → 8-Bit & H.264 Target-Size, Tier 2 Fallback):**
+    - Drives `MediaExtractor -> MediaCodec (decoder) -> OpenGL ES 3.0 Surface -> MediaCodec (encoder) -> MediaMuxer` directly.
