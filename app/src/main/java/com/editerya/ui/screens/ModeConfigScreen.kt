@@ -468,7 +468,7 @@ fun ModeConfigScreen(
                             recommendedTargetLabel = recommendedLabel,
                             recommendationSatisfied = recSatisfied,
                             warn4kH264HwLimit = warn4kH264Limit,
-                            onSwitchToH265 = { viewModel.updateCodec(VideoCodecOption.H265) }
+                            onSwitchToH265 = { viewModel.updateCodec(com.editerya.domain.VideoCodecOption.H265) }
                         )
                     }
                     if (media.hasAudio) {
