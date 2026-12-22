@@ -97,7 +97,7 @@ android {
     buildConfig = true
   }
   androidResources {
-    noCompress.addAll(listOf("ttf", "otf"))
+    noCompress.addAll(listOf("ttf", "otf", "mkv"))
   }
   testOptions {
     unitTests {

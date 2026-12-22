@@ -6,4 +6,5 @@
     <external-path name="downloads_editerya" path="Download/Editerya/" />
     <external-files-path name="app_external_files" path="." />
     <cache-path name="fflab_cache" path="." />
+    <files-path name="bundled_test_video" path="bundled_test_video/" />
 </paths>

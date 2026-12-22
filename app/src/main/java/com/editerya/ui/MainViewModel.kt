@@ -225,6 +225,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var keyframeScanJob: Job? = null
     private var subtitleLoadJob: Job? = null
     private var aiSubtitleGenJob: Job? = null
+    private var bundledVideoPreloadAttempted: Boolean = false
 
     val encodingState: StateFlow<EncodingState> = EncodingJobController.state
     val appLanguage: StateFlow<AppLanguage> = AppLanguageController.language
@@ -309,6 +310,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLanguagePreference(pref: LanguagePreference) {
         AppLanguageController.setPreference(appContext, pref)
         _uiState.update { it.copy(probeError = null, validationError = null) }
+    }
+
+    fun preloadBundledTestVideoIfNeeded() {
+        if (bundledVideoPreloadAttempted) return
+        if (_uiState.value.mediaInfo != null || _uiState.value.isProbing) return
+        if (EncodingJobController.state.value !is EncodingState.Idle) return
+        bundledVideoPreloadAttempted = true
+        viewModelScope.launch {
+            val videoFile = withContext(Dispatchers.IO) {
+                extractBundledTestVideoIfPresent()
+            } ?: return@launch
+            if (
+                _uiState.value.mediaInfo == null &&
+                !_uiState.value.isProbing &&
+                EncodingJobController.state.value is EncodingState.Idle
+            ) {
+                onMediaSelected(Uri.fromFile(videoFile), MediaPickSource.FILE_PICKER)
+            }
+        }
+    }
+
+    private fun extractBundledTestVideoIfPresent(): File? {
+        val assetDir = "bundled_test_video"
+        val preferredName = "El Camino - A Breaking Bad Movie 2019  (2160p NV 10bit Joy)_Kesit (1).mkv"
+        val entries = runCatching { appContext.assets.list(assetDir) }.getOrNull().orEmpty()
+        val assetName = when {
+            entries.contains(preferredName) -> preferredName
+            else -> entries.firstOrNull {
+                it.endsWith(".mkv", ignoreCase = true) || it.endsWith(".mp4", ignoreCase = true)
+            }
+        } ?: return null
+
+        val assetPath = "$assetDir/$assetName"
+        val outDir = File(appContext.filesDir, assetDir).apply { mkdirs() }
+        val target = File(outDir, assetName)
+        val expectedLength = runCatching {
+            appContext.assets.openFd(assetPath).use { it.length }
+        }.getOrDefault(-1L)
+
+        if (target.isFile && target.length() > 0L && (expectedLength <= 0L || target.length() == expectedLength)) {
+            return target
+        }
+
+        val tmp = File(outDir, "$assetName.tmp")
+        return runCatching {
+            appContext.assets.open(assetPath).use { input ->
+                tmp.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            target.takeIf { it.isFile && it.length() > 0L }
+        }.getOrElse {
+            runCatching { tmp.delete() }
+            null
+        }
     }
 
     fun onMediaSelected(uri: Uri, source: MediaPickSource? = null) {

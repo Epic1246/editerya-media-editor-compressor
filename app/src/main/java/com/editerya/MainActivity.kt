@@ -105,6 +105,8 @@ import com.editerya.domain.CompletedOutput
 import com.editerya.domain.CpuSimdProfile
 import com.editerya.domain.EncodingState
 import kotlinx.coroutines.CancellationException
+import androidx.core.content.FileProvider
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -175,7 +177,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         requestHighestRefreshRate()
         if (savedInstanceState == null) {
-            handleIncomingIntent(intent)
+            val handledIncoming = handleIncomingIntent(intent)
+            if (!handledIncoming) {
+                viewModel.preloadBundledTestVideoIfNeeded()
+            }
         }
 
         setContent {
@@ -333,8 +338,8 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
-        if (intent == null) return
+    private fun handleIncomingIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
         val incomingUri: Uri? = when (intent.action) {
             Intent.ACTION_SEND -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -349,7 +354,9 @@ class MainActivity : ComponentActivity() {
         }
         if (incomingUri != null) {
             viewModel.onMediaSelected(incomingUri)
+            return true
         }
+        return false
     }
 
     private fun openCompletedOutput(output: CompletedOutput) {
@@ -389,8 +396,15 @@ class MainActivity : ComponentActivity() {
         } else {
             "audio/*"
         }
+        val playableUri = if (media.uri.scheme.equals("file", ignoreCase = true) && !media.uri.path.isNullOrBlank()) {
+            runCatching {
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", File(media.uri.path!!))
+            }.getOrDefault(media.uri)
+        } else {
+            media.uri
+        }
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(media.uri, mime)
+            setDataAndType(playableUri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         runCatching {

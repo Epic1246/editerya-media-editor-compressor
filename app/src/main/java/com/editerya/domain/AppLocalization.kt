@@ -894,7 +894,7 @@ object TurkishStrings : AppStrings {
     override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takılıp bulanıklaşabilir. Taşmaması için H.265 veya güvenli alt çözünürlükle hızlandırabilirsiniz (diğer tüm ayarlarınız korunur)." }
     override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takılıp bulanıklaşabilir; daha düşük çözünürlükler bile taşmayı kurtarmıyor. Net sonuç için H.265 ile hızlandırmanız önerilir (diğer tüm ayarlarınız korunur)." }
     override val switchToH265Action = "H.265 ile Hızlandır"
-    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel ile Hızlandır" }
+    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel çözünürlük ile Hızlandır" }
     override val turboH264ProceedAnywayAction = "Yine de Hızlandır"
     override val turboH264BackAction = "Geri Dön"
     override val fpsOriginalLabel = "Orijinal FPS"
@@ -1602,7 +1602,7 @@ object EnglishStrings : AppStrings {
     override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the MediaCodec hardware floor and may blur. Go Turbo with H.265 or a safe lower resolution to keep it sharp (all other settings stay unchanged)." }
     override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the MediaCodec hardware floor and may blur; even lower resolutions cannot clear it. Go Turbo with H.265 to keep it sharp (all other settings stay unchanged)." }
     override val switchToH265Action = "Turbo with H.265"
-    override val switchToResAction: (String) -> String = { resLabel -> "Turbo at $resLabel" }
+    override val switchToResAction: (String) -> String = { resLabel -> "Turbo at $resLabel resolution" }
     override val turboH264ProceedAnywayAction = "Go Turbo Anyway"
     override val turboH264BackAction = "Go Back"
     override val fpsOriginalLabel = "Original FPS"
