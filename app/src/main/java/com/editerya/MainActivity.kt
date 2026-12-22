@@ -697,7 +697,16 @@ private fun FFLabAppRoot(
                             state = renderEncoding,
                             isActiveStage = currentStage == AppScreenStage.PROCESSING,
                             onCancel = viewModel::cancelEncoding,
-                            onSwitchToTurbo = viewModel::switchCurrentJobToTurbo,
+                            onSwitchToTurbo = { viewModel.switchCurrentJobToTurbo() },
+                            turboH264LimitAdvice = if (renderEncoding is EncodingState.Running && renderEncoding.canSwitchToTurbo) {
+                                viewModel.resolveActiveJobTurboH264LimitAdvice()
+                            } else null,
+                            onSwitchToTurboWithOverride = { codecOverride, resOverride ->
+                                viewModel.switchCurrentJobToTurbo(
+                                    overrideCodec = codecOverride,
+                                    overrideResolution = resOverride
+                                )
+                            },
                             onOpenOutput = onOpenOutput,
                             onEditOutput = viewModel::editCompletedOutput,
                             onShareOutput = onShareOutput,

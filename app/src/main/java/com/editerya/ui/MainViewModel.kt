@@ -2175,13 +2175,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         EncodingForegroundService.startEncoding(appContext, media, cfg)
     }
 
-    fun switchCurrentJobToTurbo() {
+    data class TurboH264HwLimitAdvice(
+        val resLabel: String,
+        val videoBitrateKbps: Int,
+        val stepDownResolution: ResolutionOption?
+    )
+
+    fun resolveActiveJobTurboH264LimitAdvice(): TurboH264HwLimitAdvice? {
+        val snapshot = EncodingJobController.activeJobSnapshot
+        val media = snapshot?.media ?: _uiState.value.mediaInfo ?: return null
+        val cfg = snapshot?.config ?: _uiState.value.activeConfig ?: return null
+        if (cfg.codec != VideoCodecOption.H264) return null
+        val targetMb = when (cfg.mode) {
+            ProcessingMode.DISCORD_20MB -> 20.0
+            ProcessingMode.WHATSAPP_100MB -> 100.0
+            ProcessingMode.GMAIL_25MB -> 25.0
+            ProcessingMode.CUSTOM_SIZE -> FfmpegMath.parsePositiveDouble(cfg.targetMbInput)
+            else -> null
+        } ?: return null
+        val dur = media.durationSec?.takeIf { it > 0.0 } ?: return null
+        val audioKbps = if (media.hasAudio) {
+            cfg.audioBitrateInput.trim().toIntOrNull()?.coerceIn(32, 768)
+                ?: FfmpegMath.defaultAudioBitrateForTwoPass(targetMb)
+        } else {
+            0
+        }
+        val vkbps = FfmpegMath.calculateTwoPassVideoBitrateKbps(targetMb, dur, audioKbps)
+        val shouldWarn = FfmpegMath.shouldWarnHardwareH264LowBpp(
+            width = media.width,
+            height = media.height,
+            resolution = cfg.resolution,
+            fpsOption = cfg.fps,
+            sourceFps = media.fps,
+            videoBitrateKbps = vkbps,
+            codec = cfg.codec,
+            sampleAspectRatio = media.sampleAspectRatio,
+            durationSec = dur
+        )
+        if (!shouldWarn) return null
+        return TurboH264HwLimitAdvice(
+            resLabel = FfmpegMath.formatEffectiveResolutionBadge(
+                width = media.width,
+                height = media.height,
+                resolution = cfg.resolution,
+                sampleAspectRatio = media.sampleAspectRatio
+            ),
+            videoBitrateKbps = vkbps,
+            stepDownResolution = FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = media.width,
+                height = media.height,
+                resolution = cfg.resolution,
+                sampleAspectRatio = media.sampleAspectRatio
+            )
+        )
+    }
+
+    fun switchCurrentJobToTurbo(
+        overrideCodec: VideoCodecOption? = null,
+        overrideResolution: ResolutionOption? = null
+    ) {
         val cur = EncodingJobController.state.value
         if (cur !is EncodingState.Running || cur.isHardwareTurbo) return
         val snapshot = EncodingJobController.activeJobSnapshot
         val media = snapshot?.media ?: _uiState.value.mediaInfo ?: return
         val cfg = snapshot?.config ?: _uiState.value.activeConfig ?: return
-        EncodingForegroundService.startTurboEncoding(appContext, media, cfg)
+        val effectiveCfg = cfg.copy(
+            codec = overrideCodec ?: cfg.codec,
+            resolution = overrideResolution ?: cfg.resolution
+        )
+        EncodingForegroundService.startTurboEncoding(appContext, media, effectiveCfg)
     }
 
     fun tryRemuxThenRetryTurbo() {

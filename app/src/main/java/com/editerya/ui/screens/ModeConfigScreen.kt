@@ -446,30 +446,6 @@ fun ModeConfigScreen(
                             recommendedRes = recRes
                         )
 
-                        val warn4kH264Limit = FfmpegMath.shouldWarnHardwareH264LowBpp(
-                            width = media.width,
-                            height = media.height,
-                            resolution = config.resolution,
-                            fpsOption = config.fps,
-                            sourceFps = media.fps,
-                            videoBitrateKbps = effectiveVkbps,
-                            codec = config.codec,
-                            sampleAspectRatio = media.sampleAspectRatio,
-                            durationSec = dur
-                        )
-                        val hwLimitResLabel = FfmpegMath.formatEffectiveResolutionBadge(
-                            width = media.width,
-                            height = media.height,
-                            resolution = config.resolution,
-                            sampleAspectRatio = media.sampleAspectRatio
-                        )
-                        val hwLimitStepDown = FfmpegMath.resolveHardwareH264SafeStepDown(
-                            width = media.width,
-                            height = media.height,
-                            resolution = config.resolution,
-                            sampleAspectRatio = media.sampleAspectRatio
-                        )
-
                         FpsAndResolutionSection(
                             media = media,
                             selectedFps = config.fps,
@@ -479,11 +455,7 @@ fun ModeConfigScreen(
                             recommend30Fps720p = shouldRecommend,
                             calculatedVideoBitrateKbps = effectiveVkbps,
                             recommendedTargetLabel = recommendedLabel,
-                            recommendationSatisfied = recSatisfied,
-                            warn4kH264HwLimit = warn4kH264Limit,
-                            hwLimitResLabel = hwLimitResLabel,
-                            hwLimitStepDownResolution = hwLimitStepDown,
-                            onSwitchToH265 = { viewModel.updateCodec(com.editerya.domain.VideoCodecOption.H265) }
+                            recommendationSatisfied = recSatisfied
                         )
                     }
                     if (media.hasAudio) {

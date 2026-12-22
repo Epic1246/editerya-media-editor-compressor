@@ -124,6 +124,8 @@ fun ProcessingScreen(
     isActiveStage: Boolean = true,
     onCancel: () -> Unit,
     onSwitchToTurbo: () -> Unit = {},
+    turboH264LimitAdvice: com.editerya.ui.MainViewModel.TurboH264HwLimitAdvice? = null,
+    onSwitchToTurboWithOverride: (com.editerya.domain.VideoCodecOption?, com.editerya.domain.ResolutionOption?) -> Unit = { _, _ -> onSwitchToTurbo() },
     onOpenOutput: (CompletedOutput) -> Unit,
     onEditOutput: (CompletedOutput) -> Unit = {},
     onShareOutput: (CompletedOutput) -> Unit,
@@ -432,6 +434,87 @@ fun ProcessingScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (turboH264LimitAdvice != null) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("turbo_confirm_h264_hw_limit_banner"),
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.42f))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier
+                                            .padding(top = 1.dp)
+                                            .size(16.dp)
+                                    )
+                                    Text(
+                                        text = strings.warn4kH264HwLimitText(
+                                            turboH264LimitAdvice.resLabel,
+                                            turboH264LimitAdvice.videoBitrateKbps
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        onClick = {
+                                            showTurboConfirmDialog = false
+                                            onSwitchToTurboWithOverride(com.editerya.domain.VideoCodecOption.H265, null)
+                                        },
+                                        shape = MaterialTheme.shapes.extraSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    ) {
+                                        Text(
+                                            text = strings.switchToH265Action,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                    val stepRes = turboH264LimitAdvice.stepDownResolution
+                                    if (stepRes != null) {
+                                        val stepLabel = when (stepRes) {
+                                            com.editerya.domain.ResolutionOption.P1080 -> "1080p"
+                                            com.editerya.domain.ResolutionOption.P720 -> "720p"
+                                            com.editerya.domain.ResolutionOption.P480 -> "480p"
+                                            else -> stepRes.label
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                showTurboConfirmDialog = false
+                                                onSwitchToTurboWithOverride(null, stepRes)
+                                            },
+                                            shape = MaterialTheme.shapes.extraSmall,
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
+                                        ) {
+                                            Text(
+                                                text = strings.switchToResAction(stepLabel),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Text(
                         text = strings.turboConfirmQuestion,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
