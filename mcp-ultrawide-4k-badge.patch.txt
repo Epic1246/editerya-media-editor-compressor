@@ -1,0 +1,40 @@
+diff --git a/app/src/main/java/com/editerya/domain/FfmpegMath.kt b/app/src/main/java/com/editerya/domain/FfmpegMath.kt
+index 7e70319..1a7406d 100644
+--- a/app/src/main/java/com/editerya/domain/FfmpegMath.kt
++++ b/app/src/main/java/com/editerya/domain/FfmpegMath.kt
+@@ -298,11 +298,12 @@ object FfmpegMath {
+         if (width == null || height == null) return "HD"
+         val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
+         val shortSide = minOf(outW, outH)
++        val longSide = maxOf(outW, outH)
+         return when {
+-            shortSide >= 2000 -> "4K"
+-            shortSide >= 1300 -> "2K"
+-            shortSide >= 960 -> "1080p"
+-            shortSide >= 640 -> "720p"
++            shortSide >= 2000 || longSide >= 3800 -> "4K"
++            shortSide >= 1300 || longSide >= 2500 -> "2K"
++            shortSide >= 960 || longSide >= 1900 -> "1080p"
++            shortSide >= 640 || longSide >= 1260 -> "720p"
+             else -> "${shortSide}p"
+         }
+     }
+diff --git a/app/src/test/java/com/editerya/FfmpegMathTest.kt b/app/src/test/java/com/editerya/FfmpegMathTest.kt
+index 89ba6bf..00f8fb1 100644
+--- a/app/src/test/java/com/editerya/FfmpegMathTest.kt
++++ b/app/src/test/java/com/editerya/FfmpegMathTest.kt
+@@ -2446,5 +2446,14 @@ class FfmpegMathTest {
+                 targetMb = 20.0
+             )
+         )
++
++        // 9) Resolution badge recognizes both 16:9 and CinemaScope/ultrawide long-edge tiers without false 2K on 20:9 phones
++        assertEquals("4K", FfmpegMath.formatEffectiveResolutionBadge(3840, 2160, ResolutionOption.ORIGINAL))
++        assertEquals("4K", FfmpegMath.formatEffectiveResolutionBadge(3840, 1600, ResolutionOption.ORIGINAL))
++        assertEquals("2K", FfmpegMath.formatEffectiveResolutionBadge(2560, 1080, ResolutionOption.ORIGINAL))
++        assertEquals("1080p", FfmpegMath.formatEffectiveResolutionBadge(1920, 800, ResolutionOption.ORIGINAL))
++        assertEquals("1080p", FfmpegMath.formatEffectiveResolutionBadge(1080, 2400, ResolutionOption.ORIGINAL))
++        assertEquals("720p", FfmpegMath.formatEffectiveResolutionBadge(1280, 534, ResolutionOption.ORIGINAL))
++        assertEquals("480p", FfmpegMath.formatEffectiveResolutionBadge(854, 480, ResolutionOption.ORIGINAL))
+     }
+ }
