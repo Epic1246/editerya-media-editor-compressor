@@ -2203,8 +2203,248 @@ class FfmpegMathTest {
                 durationSec = 4.5
             )
         )
-        assertEquals(ResolutionOption.P1080, FfmpegMath.resolveHardwareH264SafeStepDown(3840, 2160, ResolutionOption.ORIGINAL))
+        // Unsimulated fallback ladder (videoBitrateKbps = null) steps down strictly one notch
+        assertEquals(ResolutionOption.P1440, FfmpegMath.resolveHardwareH264SafeStepDown(3840, 2160, ResolutionOption.ORIGINAL))
+        assertEquals(ResolutionOption.P1080, FfmpegMath.resolveHardwareH264SafeStepDown(2560, 1440, ResolutionOption.ORIGINAL))
         assertEquals(ResolutionOption.P720, FfmpegMath.resolveHardwareH264SafeStepDown(1920, 1080, ResolutionOption.ORIGINAL))
         assertEquals(ResolutionOption.P480, FfmpegMath.resolveHardwareH264SafeStepDown(1280, 720, ResolutionOption.ORIGINAL))
+        assertEquals(null, FfmpegMath.resolveHardwareH264SafeStepDown(854, 480, ResolutionOption.ORIGINAL))
+    }
+
+    @Test
+    fun hardwareH264OverflowCovers480pTo4kFpsDurationsTargetMbAndSimulatedStepDown() {
+        // 1) 4K 30fps vs 60fps @ 20 MB (24s, ~6272 kbps): 30fps is clean, 60fps overflows and 2K clears it
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 6272,
+                codec = VideoCodecOption.H264,
+                durationSec = 24.0,
+                targetMb = 20.0
+            )
+        )
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 60.0,
+                videoBitrateKbps = 6272,
+                codec = VideoCodecOption.H264,
+                durationSec = 24.0,
+                targetMb = 20.0
+            )
+        )
+        assertEquals(
+            ResolutionOption.P1440,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 60.0,
+                videoBitrateKbps = 6272,
+                durationSec = 24.0,
+                targetMb = 20.0
+            )
+        )
+
+        // 2) 4K 30fps @ 2900 kbps (24s -> 10 MB): 2K clears overflow -> suggests P1440 (2K)
+        assertEquals(
+            ResolutionOption.P1440,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 2900,
+                durationSec = 24.0,
+                targetMb = 10.0
+            )
+        )
+
+        // 3) 4K 30fps @ 1200 kbps (60s -> 10 MB): 2K still overflows, 1080p clears -> skips 2K, suggests P1080
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.P1440,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 1200,
+                codec = VideoCodecOption.H264,
+                durationSec = 60.0,
+                targetMb = 10.0
+            )
+        )
+        assertEquals(
+            ResolutionOption.P1080,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 1200,
+                durationSec = 60.0,
+                targetMb = 10.0
+            )
+        )
+
+        // 4) 4K 30fps @ 500 kbps (5 min -> 20 MB): 2K & 1080p still overflow -> skips straight to P720
+        assertEquals(
+            ResolutionOption.P720,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 500,
+                durationSec = 300.0,
+                targetMb = 20.0
+            )
+        )
+
+        // 5) 1080p 60fps vs 30fps @ 1152 kbps (60s -> 10 MB): 30fps is clean, 60fps overflows -> suggests P720
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.FPS_30,
+                sourceFps = 60.0,
+                videoBitrateKbps = 1152,
+                codec = VideoCodecOption.H264,
+                durationSec = 60.0,
+                targetMb = 10.0
+            )
+        )
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 60.0,
+                videoBitrateKbps = 1152,
+                codec = VideoCodecOption.H264,
+                durationSec = 60.0,
+                targetMb = 10.0
+            )
+        )
+        assertEquals(
+            ResolutionOption.P720,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 60.0,
+                videoBitrateKbps = 1152,
+                durationSec = 60.0,
+                targetMb = 10.0
+            )
+        )
+
+        // 6) Multi-GOP long-video pressure: 1080p 30fps @ 760 kbps is clean at 30s, but overflows at 180s (20 MB)
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 760,
+                codec = VideoCodecOption.H264,
+                durationSec = 30.0,
+                targetMb = 20.0
+            )
+        )
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 760,
+                codec = VideoCodecOption.H264,
+                durationSec = 180.0,
+                targetMb = 20.0
+            )
+        )
+
+        // 7) 720p 30fps @ 300 kbps (5 min -> 12 MB): overflows at 720p, 480p clears -> suggests P480
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 1280, height = 720,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 300,
+                codec = VideoCodecOption.H264,
+                durationSec = 300.0,
+                targetMb = 12.0
+            )
+        )
+        assertEquals(
+            ResolutionOption.P480,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 1280, height = 720,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 300,
+                durationSec = 300.0,
+                targetMb = 12.0
+            )
+        )
+
+        // 8) 480p healthy vs extreme long-video starvation (fixed header/MV floor):
+        // 480p 30fps @ 256 kbps (120s -> 5 MB) is clean (no false alarm)
+        assertFalse(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 854, height = 480,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 256,
+                codec = VideoCodecOption.H264,
+                durationSec = 120.0,
+                targetMb = 5.0
+            )
+        )
+        // 10-min 1080p/480p -> 20 MB (~192 kbps) or 15-min -> 20 MB (~107 kbps): even 480p overflows -> null (H.265 only)
+        assertTrue(
+            FfmpegMath.shouldWarnHardwareH264LowBpp(
+                width = 854, height = 480,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 192,
+                codec = VideoCodecOption.H264,
+                durationSec = 600.0,
+                targetMb = 20.0
+            )
+        )
+        assertEquals(
+            null,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 1920, height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 192,
+                durationSec = 600.0,
+                targetMb = 20.0
+            )
+        )
+        assertEquals(
+            null,
+            FfmpegMath.resolveHardwareH264SafeStepDown(
+                width = 3840, height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0,
+                videoBitrateKbps = 107,
+                durationSec = 900.0,
+                targetMb = 20.0
+            )
+        )
     }
 }

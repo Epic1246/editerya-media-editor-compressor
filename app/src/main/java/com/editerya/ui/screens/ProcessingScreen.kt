@@ -143,11 +143,13 @@ fun ProcessingScreen(
     val strings = LocalAppStrings.current
     var showLogs by remember(state is EncodingState.Failed) { mutableStateOf(state is EncodingState.Failed) }
     var showTurboConfirmDialog by remember { mutableStateOf(false) }
+    var showTurboH264WarningDialog by remember { mutableStateOf(false) }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(state !is EncodingState.Running) {
         if (state !is EncodingState.Running) {
             showTurboConfirmDialog = false
+            showTurboH264WarningDialog = false
             showCancelConfirmDialog = false
         }
     }
@@ -434,87 +436,6 @@ fun ProcessingScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (turboH264LimitAdvice != null) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("turbo_confirm_h264_hw_limit_banner"),
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.42f))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.WarningAmber,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier
-                                            .padding(top = 1.dp)
-                                            .size(16.dp)
-                                    )
-                                    Text(
-                                        text = strings.warn4kH264HwLimitText(
-                                            turboH264LimitAdvice.resLabel,
-                                            turboH264LimitAdvice.videoBitrateKbps
-                                        ),
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Surface(
-                                        onClick = {
-                                            showTurboConfirmDialog = false
-                                            onSwitchToTurboWithOverride(com.editerya.domain.VideoCodecOption.H265, null)
-                                        },
-                                        shape = MaterialTheme.shapes.extraSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    ) {
-                                        Text(
-                                            text = strings.switchToH265Action,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                        )
-                                    }
-                                    val stepRes = turboH264LimitAdvice.stepDownResolution
-                                    if (stepRes != null) {
-                                        val stepLabel = when (stepRes) {
-                                            com.editerya.domain.ResolutionOption.P1080 -> "1080p"
-                                            com.editerya.domain.ResolutionOption.P720 -> "720p"
-                                            com.editerya.domain.ResolutionOption.P480 -> "480p"
-                                            else -> stepRes.label
-                                        }
-                                        Surface(
-                                            onClick = {
-                                                showTurboConfirmDialog = false
-                                                onSwitchToTurboWithOverride(null, stepRes)
-                                            },
-                                            shape = MaterialTheme.shapes.extraSmall,
-                                            color = MaterialTheme.colorScheme.surface,
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
-                                        ) {
-                                            Text(
-                                                text = strings.switchToResAction(stepLabel),
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                     Text(
                         text = strings.turboConfirmQuestion,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -526,7 +447,11 @@ fun ProcessingScreen(
                 Button(
                     onClick = {
                         showTurboConfirmDialog = false
-                        onSwitchToTurbo()
+                        if (turboH264LimitAdvice != null) {
+                            showTurboH264WarningDialog = true
+                        } else {
+                            onSwitchToTurbo()
+                        }
                     },
                     modifier = Modifier.testTag("turbo_confirm_yes_button")
                 ) {
@@ -539,6 +464,112 @@ fun ProcessingScreen(
                     modifier = Modifier.testTag("turbo_confirm_no_button")
                 ) {
                     Text(strings.turboConfirmNo)
+                }
+            }
+        )
+    }
+
+    val activeH264Advice = turboH264LimitAdvice
+    if (showTurboH264WarningDialog && activeH264Advice != null && isActiveStage && state is EncodingState.Running && state.canSwitchToTurbo) {
+        val stepRes = activeH264Advice.stepDownResolution
+        val stepLabel = when (stepRes) {
+            com.editerya.domain.ResolutionOption.P1440 -> "2K"
+            com.editerya.domain.ResolutionOption.P1080 -> "1080p"
+            com.editerya.domain.ResolutionOption.P720 -> "720p"
+            com.editerya.domain.ResolutionOption.P480 -> "480p"
+            else -> stepRes?.label
+        }
+        AlertDialog(
+            onDismissRequest = { showTurboH264WarningDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(28.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = strings.turboH264LimitDialogTitle,
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .testTag("turbo_h264_hw_limit_dialog"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (stepRes != null) {
+                            strings.warn4kH264HwLimitText(
+                                activeH264Advice.resLabel,
+                                activeH264Advice.videoBitrateKbps
+                            )
+                        } else {
+                            strings.warn4kH264HwLimitH265OnlyText(
+                                activeH264Advice.resLabel,
+                                activeH264Advice.videoBitrateKbps
+                            )
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            showTurboH264WarningDialog = false
+                            onSwitchToTurboWithOverride(com.editerya.domain.VideoCodecOption.H265, null)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("turbo_h264_warn_h265_button"),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(strings.switchToH265Action)
+                    }
+                    if (stepRes != null && stepLabel != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                showTurboH264WarningDialog = false
+                                onSwitchToTurboWithOverride(null, stepRes)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("turbo_h264_warn_stepdown_button"),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(strings.switchToResAction(stepLabel))
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showTurboH264WarningDialog = false
+                            onSwitchToTurbo()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("turbo_h264_warn_proceed_anyway_button"),
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Text(strings.turboH264ProceedAnywayAction)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { showTurboH264WarningDialog = false },
+                    modifier = Modifier.testTag("turbo_h264_warn_back_button")
+                ) {
+                    Text(strings.turboH264BackAction)
                 }
             }
         )

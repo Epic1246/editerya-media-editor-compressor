@@ -2210,7 +2210,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             videoBitrateKbps = vkbps,
             codec = cfg.codec,
             sampleAspectRatio = media.sampleAspectRatio,
-            durationSec = dur
+            durationSec = dur,
+            targetMb = targetMb
         )
         if (!shouldWarn) return null
         return TurboH264HwLimitAdvice(
@@ -2225,7 +2226,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 width = media.width,
                 height = media.height,
                 resolution = cfg.resolution,
-                sampleAspectRatio = media.sampleAspectRatio
+                fpsOption = cfg.fps,
+                sourceFps = media.fps,
+                videoBitrateKbps = vkbps,
+                sampleAspectRatio = media.sampleAspectRatio,
+                durationSec = dur,
+                targetMb = targetMb
             )
         )
     }
