@@ -2446,5 +2446,14 @@ class FfmpegMathTest {
                 targetMb = 20.0
             )
         )
+
+        // 9) Resolution badge recognizes both 16:9 and CinemaScope/ultrawide long-edge tiers without false 2K on 20:9 phones
+        assertEquals("4K", FfmpegMath.formatEffectiveResolutionBadge(3840, 2160, ResolutionOption.ORIGINAL))
+        assertEquals("4K", FfmpegMath.formatEffectiveResolutionBadge(3840, 1600, ResolutionOption.ORIGINAL))
+        assertEquals("2K", FfmpegMath.formatEffectiveResolutionBadge(2560, 1080, ResolutionOption.ORIGINAL))
+        assertEquals("1080p", FfmpegMath.formatEffectiveResolutionBadge(1920, 800, ResolutionOption.ORIGINAL))
+        assertEquals("1080p", FfmpegMath.formatEffectiveResolutionBadge(1080, 2400, ResolutionOption.ORIGINAL))
+        assertEquals("720p", FfmpegMath.formatEffectiveResolutionBadge(1280, 534, ResolutionOption.ORIGINAL))
+        assertEquals("480p", FfmpegMath.formatEffectiveResolutionBadge(854, 480, ResolutionOption.ORIGINAL))
     }
 }

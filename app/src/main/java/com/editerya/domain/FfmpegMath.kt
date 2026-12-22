@@ -298,11 +298,12 @@ object FfmpegMath {
         if (width == null || height == null) return "HD"
         val (outW, outH) = resolveEffectiveOutputDimensions(width, height, resolution, sampleAspectRatio)
         val shortSide = minOf(outW, outH)
+        val longSide = maxOf(outW, outH)
         return when {
-            shortSide >= 2000 -> "4K"
-            shortSide >= 1300 -> "2K"
-            shortSide >= 960 -> "1080p"
-            shortSide >= 640 -> "720p"
+            shortSide >= 2000 || longSide >= 3800 -> "4K"
+            shortSide >= 1300 || longSide >= 2500 -> "2K"
+            shortSide >= 960 || longSide >= 1900 -> "1080p"
+            shortSide >= 640 || longSide >= 1260 -> "720p"
             else -> "${shortSide}p"
         }
     }
