@@ -485,4 +485,186 @@ class DirectMediaCodecTranscoderTest {
         assertFalse(tenBitShaders[1].contains("GL_OES_EGL_image_external"))
         assertTrue(tenBitShaders[2].contains("#extension GL_OES_EGL_image_external_essl3 : enable"))
     }
+
+    @Test
+    fun resolvePipelineCascadePrioritizesZeroRgbPureYuvFor10BitHevcAnd10BitTo8Bit() {
+        // 1. Same-size 10-bit HEVC (HDR10 PQ/HLG OR non-HDR 10-bit El Camino):
+        //    Direct Surface-to-Surface FIRST (zero OpenGL, zero RGB!), then Pure P010, then explicit-dataspace GPU.
+        assertEquals(
+            listOf(
+                DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE,
+                DirectVideoPipelineKind.PURE_P010_TO_P010,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+            ),
+            DirectMediaCodecTranscoder.resolvePipelineCascade(
+                wants10BitHevc = true,
+                inputIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                isSameCodedSize = true,
+                supportsP010Io = true,
+                canUse10BitSurface = true,
+                canUseNv12Packing = true
+            )
+        )
+        assertEquals(
+            listOf(
+                DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+            ),
+            DirectMediaCodecTranscoder.resolvePipelineCascade(
+                wants10BitHevc = true,
+                inputIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                isSameCodedSize = true,
+                supportsP010Io = false,
+                canUse10BitSurface = false,
+                canUseNv12Packing = true
+            )
+        )
+
+        // 2. Resized 10-bit HEVC (4K -> 1080p): Pure P010 FIRST (zero RGB!), then explicit-dataspace RGBA1010102.
+        assertEquals(
+            listOf(
+                DirectVideoPipelineKind.PURE_P010_TO_P010,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+            ),
+            DirectMediaCodecTranscoder.resolvePipelineCascade(
+                wants10BitHevc = true,
+                inputIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                isSameCodedSize = false,
+                supportsP010Io = true,
+                canUse10BitSurface = true,
+                canUseNv12Packing = true
+            )
+        )
+
+        // 3. Non-HDR 10-bit BT.709 SDR (like El Camino) -> 8-bit H.264/H.265:
+        //    Pure-YUV NEON P010->YUV420 FIRST (identical to FFmpeg), then Offscreen Exact BT.709 NV12 Flexible,
+        //    then explicit-dataspace Surface fallback — NEVER opaque BT.601 RGB->YUV!
+        assertEquals(
+            listOf(
+                DirectVideoPipelineKind.PURE_YUV_TO_SDR8,
+                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+            ),
+            DirectMediaCodecTranscoder.resolvePipelineCascade(
+                wants10BitHevc = false,
+                inputIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                isSameCodedSize = true,
+                supportsP010Io = false,
+                canUse10BitSurface = false,
+                canUseNv12Packing = true
+            )
+        )
+
+        // 4. 10-bit HDR PQ / HLG / Wide-Gamut BT.2020 SDR -> 8-bit H.264/H.265:
+        //    Offscreen ES 3.0 Studio BT.2390-9 -> Exact BT.709 Limited NV12 -> COLOR_FormatYUV420Flexible FIRST!
+        assertEquals(
+            listOf(
+                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+            ),
+            DirectMediaCodecTranscoder.resolvePipelineCascade(
+                wants10BitHevc = false,
+                inputIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                isSameCodedSize = true,
+                supportsP010Io = false,
+                canUse10BitSurface = false,
+                canUseNv12Packing = true
+            )
+        )
+        assertEquals(
+            listOf(
+                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+            ),
+            DirectMediaCodecTranscoder.resolvePipelineCascade(
+                wants10BitHevc = false,
+                inputIsHdr = false,
+                sourceIsWideGamutSdr = true,
+                sourceIs10Bit = true,
+                isSameCodedSize = false,
+                supportsP010Io = false,
+                canUse10BitSurface = false,
+                canUseNv12Packing = true
+            )
+        )
+    }
+
+    @Test
+    fun nativeTurboYuvResolvesExactNdkLimitedAndFullDataSpaces() {
+        // Exact NDK android/data_space.h values — Limited range MUST be preserved (never forced Full!)
+        assertEquals(
+            281083904,
+            NativeTurboYuv.resolveDataSpace(
+                colorStandard = 1, // COLOR_STANDARD_BT709
+                colorTransfer = 3, // COLOR_TRANSFER_SDR_VIDEO
+                colorRange = 2     // COLOR_RANGE_LIMITED
+            )
+        )
+        assertEquals(
+            298188800,
+            NativeTurboYuv.resolveDataSpace(
+                colorStandard = 6, // COLOR_STANDARD_BT2020
+                colorTransfer = 6, // COLOR_TRANSFER_ST2084
+                colorRange = 2     // COLOR_RANGE_LIMITED
+            )
+        )
+        assertEquals(
+            163971072,
+            NativeTurboYuv.resolveDataSpace(
+                colorStandard = 6, // COLOR_STANDARD_BT2020
+                colorTransfer = 6, // COLOR_TRANSFER_ST2084
+                colorRange = 1     // COLOR_RANGE_FULL
+            )
+        )
+        assertEquals(
+            302383104,
+            NativeTurboYuv.resolveDataSpace(
+                colorStandard = 6, // COLOR_STANDARD_BT2020
+                colorTransfer = 7, // COLOR_TRANSFER_HLG
+                colorRange = 2     // COLOR_RANGE_LIMITED
+            )
+        )
+        assertEquals(
+            281411584,
+            NativeTurboYuv.resolveDataSpace(
+                colorStandard = 6, // COLOR_STANDARD_BT2020
+                colorTransfer = 3, // COLOR_TRANSFER_SDR_VIDEO (Wide-Gamut BT.2020 SDR)
+                colorRange = 2     // COLOR_RANGE_LIMITED
+            )
+        )
+    }
+
+    @Test
+    fun offscreenNv12PackerUsesExactBt709LimitedRangeMatrix() {
+        val nv12Shader = OffscreenStudioNv12Renderer.FRAGMENT_SHADER_RGB_TO_NV12_ES3
+        assertTrue(nv12Shader.startsWith("#version 300 es\n"))
+        assertTrue(nv12Shader.contains("vec3(0.21263901, 0.71516868, 0.07219232)"))
+        assertTrue(nv12Shader.contains("16.0 / 255.0"))
+        assertTrue(nv12Shader.contains("219.0 / 255.0"))
+        assertTrue(nv12Shader.contains("224.0 / 255.0"))
+        assertTrue(nv12Shader.contains("235.0 / 255.0"))
+        assertTrue(nv12Shader.contains("240.0 / 255.0"))
+
+        val studioShaders = listOf(
+            OffscreenStudioNv12Renderer.FRAGMENT_SHADER_STUDIO_YUV_MEDIA3,
+            OffscreenStudioNv12Renderer.FRAGMENT_SHADER_STUDIO_YUV,
+            OffscreenStudioNv12Renderer.FRAGMENT_SHADER_STUDIO_YUV_ALT,
+            OffscreenStudioNv12Renderer.FRAGMENT_SHADER_STUDIO_OES_ES3
+        )
+        for ((idx, shader) in studioShaders.withIndex()) {
+            assertTrue("Offscreen studio shader #$idx must start with #version 300 es", shader.startsWith("#version 300 es\n"))
+            assertTrue("Offscreen studio shader #$idx must invoke mapStudioColorToBt709Sdr", shader.contains("mapStudioColorToBt709Sdr("))
+        }
+    }
 }
+

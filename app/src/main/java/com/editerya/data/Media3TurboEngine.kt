@@ -1412,16 +1412,16 @@ object Media3TurboEngine {
             }
 
             // Route:
-            // 1. 10-bit HEVC (HDR10 PQ, HLG, BT.2020 SDR, and 10-bit BT.709 SDR) without Hardsub
-            //    when the encoder advertises RGBA1010102 input -> DirectMediaCodecTranscoder Tier 1
-            //    (zero-roundtrip GL_EXT_YUV_target YUV->RGB -> RGBA1010102 with EGL_NONE + complete
-            //    BT.2020/BT.709 VUI + CTA-861.3 HDR10 static metadata), with Media3 as Tier 2.
-            // 2. 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs (without Hardsub) ->
-            //    DirectMediaCodecTranscoder Studio ITU-R BT.2390-9 ES 3.0 GPU shader.
+            // 1. ALL non-Hardsub 10-bit HEVC (HDR10 PQ, HLG, BT.2020 SDR, and 10-bit BT.709 SDR) ->
+            //    DirectMediaCodecTranscoder Tier 1 (Direct Surface-to-Surface pure YUV for same-size,
+            //    Pure P010->P010 on API 33+ for resize, explicit ADataSpace RGBA1010102 fallback),
+            //    with Media3 as Tier 2.
+            // 2. ALL non-Hardsub 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs ->
+            //    DirectMediaCodecTranscoder Tier 1 (Pure-YUV NEON P010->NV12/I420 for non-HDR 10-bit,
+            //    Offscreen ES 3.0 Studio BT.2390-9 -> Exact BT.709 Limited NV12 -> COLOR_FormatYUV420Flexible
+            //    for HDR/Wide-Gamut, completely bypassing opaque hardware encoder RGB->YUV BT.601 CSC!).
             // 3. 8-bit H.264 Target-Size (without Hardsub) -> DirectMediaCodecTranscoder closed-loop ABR.
-            val supportsDirect10BitSurface = wants10BitHevc &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                hwCaps.supportsAbgr2101010
+            val supportsDirect10Bit = wants10BitHevc && hwCaps.supportsHevc10Bit
             val preferDirectColor = shouldPreferDirectColorPipeline(
                 wants10BitHevc = wants10BitHevc,
                 sourceIsHdr = sourceIsHdr,
@@ -1429,7 +1429,7 @@ object Media3TurboEngine {
                 sourceIs10Bit = sourceIs10Bit,
                 hasHardsubOverlay = hasHardsubOverlay,
                 isH264TargetSize = activePlan.isTargetSizeMode && config.codec == VideoCodecOption.H264,
-                supportsDirect10BitSurface = supportsDirect10BitSurface
+                supportsDirect10BitSurface = supportsDirect10Bit
             )
 
             // Tier 1

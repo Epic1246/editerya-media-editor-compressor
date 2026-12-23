@@ -6,10 +6,14 @@
 -dontwarn com.arthenica.ffmpegkit.**
 -dontwarn com.arthenica.smartexception.**
 
-# Keep custom JNI bridge matching exact C symbols in app/src/main/cpp/cpu_affinity.c
+# Keep custom JNI bridges matching exact C symbols in app/src/main/cpp/
 -keep class com.editerya.service.NativeCpuAffinity {
     *;
 }
+-keep class com.editerya.data.NativeTurboYuv {
+    *;
+}
+
 
 # Keep Sherpa-ONNX (Parakeet Ultra / Qwen3-ASR / Silero VAD) & ONNX Runtime (Balbal-v2-Manas / Smart-Turn v3) JNI classes
 -keep class com.k2fsa.sherpa.onnx.** { *; }
