@@ -1342,7 +1342,7 @@ private fun FailureBannerCard(
 }
 
 @Composable
-private fun LogConsoleCard(
+internal fun LogConsoleCard(
     logs: List<String>,
     expanded: Boolean,
     onToggle: () -> Unit,

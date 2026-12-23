@@ -590,6 +590,27 @@ internal object DirectMediaCodecTranscoder {
     const val ERROR_HDR_NEEDS_OPENGL = "DIRECT_HDR_NEEDS_OPENGL"
 
     /**
+     * Resolves the exact `MediaFormat.KEY_COLOR_FORMAT` to pass to `MediaCodec.configure` for
+     * each pipeline.
+     *
+     * CRITICAL AOSP RULE: `MediaCodec.createInputSurface()` REQUIRES `COLOR_FormatSurface`
+     * (`0x7F000789`) — NEVER `COLOR_Format32bitABGR2101010` (`0x7F00AAA2`). Passing `0x7F00AAA2`
+     * configures the encoder in ByteBuffer mode and makes `createInputSurface()` throw
+     * `IllegalStateException`! `0x7F00AAA2` is ONLY a capability flag indicating that the encoder's
+     * Surface accepts 10-bit `RGBA_1010102` EGL configs.
+     */
+    internal fun resolveEncoderInputColorFormat(pipeline: DirectVideoPipelineKind): Int = when (pipeline) {
+        DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE,
+        DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE ->
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        DirectVideoPipelineKind.PURE_P010_TO_P010 ->
+            COLOR_FORMAT_YUV_P010
+        DirectVideoPipelineKind.PURE_YUV_TO_SDR8,
+        DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE ->
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+    }
+
+    /**
      * Resolves the ordered pipeline cascade for a video transcode request. Pure helper for tests.
      */
     internal fun resolvePipelineCascade(
@@ -613,19 +634,19 @@ internal object DirectMediaCodecTranscoder {
                 add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
             }
         } else if (inputIsHdr || sourceIsWideGamutSdr) {
+            // Fast zero-copy ES 3.0 Studio ITU-R BT.2390-9 Surface FIRST (no 52 MB 4K FBO/PBO stall),
+            // with offscreen NV12 packing as secondary fallback for <= 1080p streams.
+            add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
             if (canUseNv12Packing) {
                 add(DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE)
             }
-            add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
         } else if (sourceIs10Bit) {
-            // Non-HDR 10-bit -> 8-bit: run Studio Perceptual 10-Bit Vibrancy Preservation (mode == 4)
-            // + our own exact BT.709 Limited NV12 packer -> COLOR_FormatYUV420Flexible FIRST
-            // (preserving 10-bit OLED richness inside 8-bit Rec.709 while bypassing OEM BT.601 CSC).
-            if (canUseNv12Packing) {
-                add(DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE)
-            }
-            add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
+            // Non-HDR 10-bit -> 8-bit: Pure-YUV Native C/NEON P010 -> YUV420 with calibrated
+            // 10-bit Perceptual Vibrancy LUT FIRST (zero OpenGL, zero PBO, zero OEM BT.601 CSC,
+            // works identically at original and resized resolutions), with zero-copy Surface
+            // mode == 4 vibrancy fallback if decoder returns opaque UBWC frames.
             add(DirectVideoPipelineKind.PURE_YUV_TO_SDR8)
+            add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
         } else {
             if (isSameCodedSize) {
                 add(DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE)
@@ -1249,11 +1270,12 @@ internal object DirectMediaCodecTranscoder {
             } else {
                 request.preferredEncoderName
             }
-            val supportsP010Io = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                wants10BitHevc &&
-                encoderSupportsColorFormat(request.videoMime, preferredEncName, COLOR_FORMAT_YUV_P010)
+            val p010EncoderName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && wants10BitHevc) {
+                findHardwareEncoderForColorFormat(request.videoMime, preferredEncName, COLOR_FORMAT_YUV_P010)
+            } else null
+            val supportsP010Io = p010EncoderName != null
             val isSameCodedSize = (encW == srcCodedW && encH == srcCodedH)
-            val canUseNv12Packing = (encW % 4 == 0 && encH % 2 == 0)
+            val canUseNv12Packing = (encW % 4 == 0 && encH % 2 == 0 && encW.toLong() * encH.toLong() <= 1920L * 1080L)
 
             val cascade = resolvePipelineCascade(
                 wants10BitHevc = wants10BitHevc,
@@ -1271,12 +1293,14 @@ internal object DirectMediaCodecTranscoder {
                     isUnsupportedFormat = false,
                     errorCodeName = ERROR_HDR_NEEDS_OPENGL,
                     errorDetail = "No compatible hardware 10-bit pipeline available",
-                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0,
+                    diagnosticTrace = "[Turbo] Direct:EMPTY_CASCADE | In=${srcCodedW}x${srcCodedH} -> Out=${encW}x${encH} wants10=$wants10BitHevc p010=$supportsP010Io abgr10=$canUse10BitSurface"
                 )
             }
 
             // 5. Execute pipeline cascade cleanly — Pure-YUV paths first, explicit-dataspace Surface fallback last
             var lastFailure: Media3TurboResult? = null
+            val failedPipelineNotes = mutableListOf<String>()
             for ((idx, pipeline) in cascade.withIndex()) {
                 if (cancelFlag.get()) {
                     return Media3TurboResult(
@@ -1287,6 +1311,20 @@ internal object DirectMediaCodecTranscoder {
                 }
                 if (idx > 0) {
                     runCatching { if (request.outputFile.exists()) request.outputFile.delete() }
+                    // Give Qualcomm/OEM C2 HAL time to finish asynchronously releasing the prior
+                    // 4K VPU decoder/encoder session before opening the next pipeline.
+                    var slept = 0L
+                    while (slept < 300L && !cancelFlag.get()) {
+                        SystemClock.sleep(50L)
+                        slept += 50L
+                    }
+                    if (cancelFlag.get()) {
+                        return Media3TurboResult(
+                            success = false,
+                            cancelled = true,
+                            elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                        )
+                    }
                 }
                 val res = try {
                     executeVideoPipeline(
@@ -1295,13 +1333,15 @@ internal object DirectMediaCodecTranscoder {
                         jobCtx = jobCtx,
                         preparedAudio = audioPlan,
                         pipeline = pipeline,
+                        p010EncoderNameOverride = if (pipeline == DirectVideoPipelineKind.PURE_P010_TO_P010) p010EncoderName else null,
+                        priorFailures = failedPipelineNotes,
                         startUptimeMs = startUptimeMs,
                         cancelFlag = cancelFlag,
                         onProgress = onProgress
                     )
                 } catch (discovered: RuntimeHdrDiscoveredException) {
                     // Untagged 10-bit stream revealed real HDR/BT.2020 metadata in decoder SPS/VUI:
-                    // upgrade jobCtx and continue immediately into GPU_STUDIO_TO_NV12_FLEXIBLE!
+                    // upgrade jobCtx and continue immediately into GPU Surface Studio BT.2390-9!
                     if (discovered.colorStandard != null && discovered.colorStandard > 0) {
                         jobCtx.effectiveColorStandard = discovered.colorStandard
                     }
@@ -1330,6 +1370,7 @@ internal object DirectMediaCodecTranscoder {
                         sourceIsWideGamutSdr = discWideSdr,
                         sourceIs10Bit = request.sourceIs10Bit
                     )
+                    failedPipelineNotes.add("${pipeline.name}:HDR_DISCOVERED(std=${discovered.colorStandard},trc=${discovered.colorTransfer})")
                     lastFailure = Media3TurboResult(
                         success = false,
                         isUnsupportedFormat = false,
@@ -1342,21 +1383,27 @@ internal object DirectMediaCodecTranscoder {
                 if (res.success || res.cancelled) {
                     return res
                 }
+                failedPipelineNotes.add("${pipeline.name}:${res.errorCodeName ?: "ERR"}(${res.errorDetail?.take(120).orEmpty()})")
                 if (res.errorCodeName == ERROR_HDR_NEEDS_OPENGL &&
                     pipeline != DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE &&
                     pipeline != DirectVideoPipelineKind.PURE_P010_TO_P010
                 ) {
-                    return res
+                    return res.copy(
+                        diagnosticTrace = res.diagnosticTrace
+                            ?: "[Turbo] Direct:FAILED | Tried=${failedPipelineNotes.joinToString("; ")}"
+                    )
                 }
                 lastFailure = res
             }
 
-            return lastFailure ?: Media3TurboResult(
+            val traceSummary = "[Turbo] Direct:ALL_FAILED | In=${srcCodedW}x${srcCodedH} -> Out=${encW}x${encH} | Tried=${failedPipelineNotes.joinToString("; ")}"
+            return lastFailure?.copy(diagnosticTrace = traceSummary) ?: Media3TurboResult(
                 success = false,
                 isUnsupportedFormat = true,
                 errorCodeName = "DIRECT_MEDIACODEC_ERROR",
                 errorDetail = "All hardware transcode pipelines failed",
-                elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0,
+                diagnosticTrace = traceSummary
             )
         } catch (t: Throwable) {
             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
@@ -1461,6 +1508,8 @@ internal object DirectMediaCodecTranscoder {
         jobCtx: ResolvedVideoJobContext,
         preparedAudio: PreparedAudioPlan,
         pipeline: DirectVideoPipelineKind,
+        p010EncoderNameOverride: String?,
+        priorFailures: List<String>,
         startUptimeMs: Long,
         cancelFlag: AtomicBoolean,
         onProgress: (percent: Int, elapsedSec: Double, effectiveDurationSec: Double) -> Unit
@@ -1571,19 +1620,8 @@ internal object DirectMediaCodecTranscoder {
             val pass2VbrFallbackBitrateBps = twoPassController?.initialBitrateBps() ?: request.vbrFallbackBitrateBps
             val pass2QualityPlanBitrateBps = twoPassController?.avgTargetVideoBps?.roundToInt()
 
-            // 4. Determine encoder input color format for this pipeline
-            val targetColorFormat = when (pipeline) {
-                DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE ->
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                DirectVideoPipelineKind.PURE_P010_TO_P010 ->
-                    COLOR_FORMAT_YUV_P010
-                DirectVideoPipelineKind.PURE_YUV_TO_SDR8,
-                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE ->
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE ->
-                    if (jobCtx.wants10BitHevc && jobCtx.canUse10BitSurface) COLOR_FORMAT_32BIT_ABGR2101010
-                    else MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-            }
+            // 4. Determine encoder input color format for this pipeline (ALWAYS COLOR_FormatSurface for Surface!)
+            val targetColorFormat = resolveEncoderInputColorFormat(pipeline)
 
             val preserveBt601Sdr = !jobCtx.wants10BitHevc &&
                 !jobCtx.inputIsHdr &&
@@ -1601,7 +1639,7 @@ internal object DirectMediaCodecTranscoder {
             // 5. Configure hardware video encoder
             val (encoder, used10BitSurface, usedBFrames) = createAndConfigureVideoEncoder(
                 videoMime = request.videoMime,
-                preferredCodecName = if (jobCtx.wants10BitHevc) {
+                preferredCodecName = p010EncoderNameOverride ?: if (jobCtx.wants10BitHevc) {
                     request.hdrEncoderName ?: request.preferredEncoderName
                 } else {
                     request.preferredEncoderName
@@ -1613,7 +1651,7 @@ internal object DirectMediaCodecTranscoder {
                 useCbr = request.useCbr,
                 wants10BitHevc = jobCtx.wants10BitHevc,
                 requestedColorFormat = targetColorFormat,
-                allow10BitSurfaceFallbackToStandard = (pipeline == DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE && !jobCtx.inputIsHdr),
+                canUse10BitEglSurface = jobCtx.canUse10BitSurface,
                 sourceFormat = inVideoFormat,
                 inputIsHdr = jobCtx.inputIsHdr,
                 sourceIsWideGamutSdr = request.sourceIsWideGamutSdr,
@@ -1633,6 +1671,7 @@ internal object DirectMediaCodecTranscoder {
                 isTwoPassAbrControlled = (twoPassController != null)
             )
             videoEncoder = encoder
+            val activeEncoderName = runCatching { encoder.name }.getOrDefault("unknown")
 
             val encoderUsesSurface = pipeline == DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE ||
                 pipeline == DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
@@ -1670,12 +1709,13 @@ internal object DirectMediaCodecTranscoder {
 
             var decoderTargetSurface: Surface? = null
             var isUsingYuvGpuSampler = false
+            var appliedDataSpaceRc: Int? = null
 
             when (pipeline) {
                 DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE -> {
                     val encSurf = encoder.createInputSurface()
                     directEncoderSurface = encSurf
-                    NativeTurboYuv.setSurfaceDataSpace(encSurf, yuvSurfaceDataSpace)
+                    appliedDataSpaceRc = NativeTurboYuv.setSurfaceDataSpaceWithCode(encSurf, yuvSurfaceDataSpace)
                     encoder.start()
                     decoderTargetSurface = encSurf
                 }
@@ -1689,6 +1729,7 @@ internal object DirectMediaCodecTranscoder {
                         surfaceDataSpace = rgbSurfaceDataSpace
                     )
                     eglInputSurface = inSurf
+                    appliedDataSpaceRc = inSurf.appliedDataSpaceRc
                     inSurf.makeCurrent()
                     encoder.start()
                     val outSurf = CodecOutputSurface(
@@ -2047,6 +2088,13 @@ internal object DirectMediaCodecTranscoder {
                 }
             }
 
+            var cachedEncoderInputBufCap = 0
+            var lastSrcImgFormat = -1
+            val useNativeVibrancyLut = (pipeline == DirectVideoPipelineKind.PURE_YUV_TO_SDR8 &&
+                request.sourceIs10Bit &&
+                !jobCtx.wants10BitHevc &&
+                !jobCtx.inputIsHdr)
+
             fun submitPackedNv12ToEncoder(nv12Buf: ByteBuffer, ptsUs: Long) {
                 if (twoPassController?.shouldRequestSceneCutSyncFrame(ptsUs) == true) {
                     runCatching {
@@ -2057,13 +2105,23 @@ internal object DirectMediaCodecTranscoder {
                 }
                 val encInIdx = dequeueEncoderInputSlotBlocking()
                 if (encInIdx < 0) return
+                if (cachedEncoderInputBufCap <= 0) {
+                    cachedEncoderInputBufCap = runCatching { encoder.getInputBuffer(encInIdx)?.capacity() ?: 0 }.getOrDefault(0)
+                }
                 val dstImg = encoder.getInputImage(encInIdx)
                     ?: throw IllegalStateException("Hardware encoder returned null InputImage")
                 val queueSize: Int
                 val copiedOk: Boolean
                 try {
                     copiedOk = NativeTurboYuv.copyPackedNv12ToImage(nv12Buf, jobCtx.encW, jobCtx.encH, dstImg)
-                    queueSize = computeEncoderImageQueueSize(dstImg, jobCtx.encW, jobCtx.encH, 1, encoderInputSliceHeight)
+                    queueSize = computeEncoderImageQueueSize(
+                        dstImg = dstImg,
+                        encW = jobCtx.encW,
+                        encH = jobCtx.encH,
+                        bytesPerSample = 1,
+                        sliceHeight = encoderInputSliceHeight,
+                        inputBufferCapacity = cachedEncoderInputBufCap
+                    )
                 } finally {
                     dstImg.close()
                 }
@@ -2193,6 +2251,7 @@ internal object DirectMediaCodecTranscoder {
                                         throw IllegalStateException("Decoder returned null output Image for $pipeline")
                                     }
                                     try {
+                                        lastSrcImgFormat = srcImg.format
                                         if (twoPassController?.shouldRequestSceneCutSyncFrame(outPtsUs) == true) {
                                             runCatching {
                                                 encoder.setParameters(Bundle().apply {
@@ -2202,6 +2261,11 @@ internal object DirectMediaCodecTranscoder {
                                         }
                                         val encInIdx = dequeueEncoderInputSlotBlocking()
                                         if (encInIdx >= 0) {
+                                            if (cachedEncoderInputBufCap <= 0) {
+                                                cachedEncoderInputBufCap = runCatching {
+                                                    encoder.getInputBuffer(encInIdx)?.capacity() ?: 0
+                                                }.getOrDefault(0)
+                                            }
                                             val dstImg = encoder.getInputImage(encInIdx)
                                                 ?: throw IllegalStateException("Encoder returned null InputImage for $pipeline")
                                             val ok: Boolean
@@ -2216,18 +2280,31 @@ internal object DirectMediaCodecTranscoder {
                                                     pipeline == DirectVideoPipelineKind.PURE_YUV_TO_SDR8 &&
                                                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                                         srcImg.format == ImageFormat.YCBCR_P010 ->
-                                                        NativeTurboYuv.convertP010ToYuv420Image(srcImg, dstImg, jobCtx.encW, jobCtx.encH)
+                                                        NativeTurboYuv.convertP010ToYuv420Image(
+                                                            srcImg,
+                                                            dstImg,
+                                                            jobCtx.encW,
+                                                            jobCtx.encH,
+                                                            applyVibrancyBoost = useNativeVibrancyLut
+                                                        )
                                                     pipeline == DirectVideoPipelineKind.PURE_YUV_TO_SDR8 &&
                                                         srcImg.format == ImageFormat.YUV_420_888 ->
-                                                        NativeTurboYuv.copyOrScaleYuv420Image(srcImg, dstImg, jobCtx.encW, jobCtx.encH)
+                                                        NativeTurboYuv.copyOrScaleYuv420Image(
+                                                            srcImg,
+                                                            dstImg,
+                                                            jobCtx.encW,
+                                                            jobCtx.encH,
+                                                            applyVibrancyBoost = useNativeVibrancyLut
+                                                        )
                                                     else -> false
                                                 }
                                                 qSize = computeEncoderImageQueueSize(
-                                                    dstImg,
-                                                    jobCtx.encW,
-                                                    jobCtx.encH,
-                                                    bpp,
-                                                    encoderInputSliceHeight
+                                                    dstImg = dstImg,
+                                                    encW = jobCtx.encW,
+                                                    encH = jobCtx.encH,
+                                                    bytesPerSample = bpp,
+                                                    sliceHeight = encoderInputSliceHeight,
+                                                    inputBufferCapacity = cachedEncoderInputBufCap
                                                 )
                                             } finally {
                                                 dstImg.close()
@@ -2337,12 +2414,30 @@ internal object DirectMediaCodecTranscoder {
             }
 
             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+            val diagStd = runtimeDecStandard ?: jobCtx.effectiveColorStandard
+            val diagTrc = runtimeDecTransfer ?: jobCtx.effectiveColorTransfer
+            val diagRng = runtimeDecRange ?: jobCtx.effectiveColorRange
+            val diagTrace = buildString {
+                append("[Turbo] Direct:${pipeline.name} | Enc=$activeEncoderName")
+                append(" | In=${jobCtx.srcCodedW}x${jobCtx.srcCodedH}(std=$diagStd,trc=$diagTrc,rng=$diagRng)")
+                append(" -> Out=${jobCtx.encW}x${jobCtx.encH}")
+                append("(10bit=${if (jobCtx.wants10BitHevc) confirmed10BitProfile else false}")
+                append(",egl10=$used10BitSurface,yuvGl=$isUsingYuvGpuSampler")
+                if (appliedDataSpaceRc != null) append(",dsRc=$appliedDataSpaceRc")
+                if (useNativeVibrancyLut) append(",vibLut=1,srcImg=$lastSrcImgFormat")
+                else if (lastSrcImgFormat >= 0) append(",srcImg=$lastSrcImgFormat")
+                append(')')
+                if (priorFailures.isNotEmpty()) {
+                    append(" | PriorFailed=[${priorFailures.joinToString("; ")}]")
+                }
+            }
             onProgress(100, elapsedSec, request.effectiveDurationSec)
             return Media3TurboResult(
                 success = true,
                 elapsedSec = elapsedSec,
                 outputHasAudio = !request.hasAudio || (muxAudioTrack >= 0 && writtenAudioSamples > 0),
-                outputIs10Bit = if (jobCtx.wants10BitHevc) confirmed10BitProfile else false
+                outputIs10Bit = if (jobCtx.wants10BitHevc) confirmed10BitProfile else false,
+                diagnosticTrace = diagTrace
             )
         } catch (hdrDiscovered: RuntimeHdrDiscoveredException) {
             throw hdrDiscovered
@@ -2425,34 +2520,49 @@ internal object DirectMediaCodecTranscoder {
         encW: Int,
         encH: Int,
         bytesPerSample: Int,
-        sliceHeight: Int
+        sliceHeight: Int,
+        inputBufferCapacity: Int = 0
     ): Int {
         val tightSize = (encW * encH * bytesPerSample * 3) / 2
         val yPlane = dstImg.planes[0]
         val strideBytes = maxOf(encW * bytesPerSample, yPlane.rowStride)
         val safeSliceH = maxOf(encH, sliceHeight)
         val alignedSize = (strideBytes * safeSliceH * 3) / 2
-        return if (yPlane.buffer.capacity() >= alignedSize) alignedSize else tightSize
+        if (inputBufferCapacity > 0) {
+            return if (alignedSize <= inputBufferCapacity) alignedSize else inputBufferCapacity
+        }
+        return if (yPlane.buffer.capacity() >= alignedSize) alignedSize else maxOf(tightSize, alignedSize)
     }
 
-    private fun encoderSupportsColorFormat(
+    private fun findHardwareEncoderForColorFormat(
         videoMime: String,
         preferredCodecName: String?,
         targetColorFormat: Int
-    ): Boolean = runCatching {
+    ): String? = runCatching {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        var fallbackMatch: String? = null
         for (info in list.codecInfos) {
             if (!info.isEncoder) continue
-            if (!preferredCodecName.isNullOrBlank() && !info.name.equals(preferredCodecName, ignoreCase = true)) {
-                continue
-            }
-            if (info.supportedTypes.any { it.equals(videoMime, ignoreCase = true) }) {
-                val caps = info.getCapabilitiesForType(videoMime)
-                if (caps.colorFormats.any { it == targetColorFormat }) return@runCatching true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) continue
+            if (info.name.startsWith("OMX.google.", ignoreCase = true) ||
+                info.name.startsWith("c2.android.", ignoreCase = true)
+            ) continue
+            if (!info.supportedTypes.any { it.equals(videoMime, ignoreCase = true) }) continue
+            val caps = runCatching { info.getCapabilitiesForType(videoMime) }.getOrNull() ?: continue
+            if (caps.colorFormats.any { it == targetColorFormat }) {
+                if (!preferredCodecName.isNullOrBlank() && info.name.equals(preferredCodecName, ignoreCase = true)) {
+                    return@runCatching info.name
+                }
+                if (fallbackMatch == null) {
+                    val isAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias
+                    if (!isAlias && !info.name.endsWith(".cq", ignoreCase = true)) {
+                        fallbackMatch = info.name
+                    }
+                }
             }
         }
-        false
-    }.getOrDefault(false)
+        fallbackMatch
+    }.getOrNull()
 
     private fun createAndConfigureVideoDecoder(
         inVideoFormat: MediaFormat,
@@ -2518,7 +2628,7 @@ internal object DirectMediaCodecTranscoder {
         useCbr: Boolean,
         wants10BitHevc: Boolean,
         requestedColorFormat: Int,
-        allow10BitSurfaceFallbackToStandard: Boolean,
+        canUse10BitEglSurface: Boolean,
         sourceFormat: MediaFormat,
         inputIsHdr: Boolean,
         sourceIsWideGamutSdr: Boolean,
@@ -2674,12 +2784,6 @@ internal object DirectMediaCodecTranscoder {
                     add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, requestedColorFormat))
                     add(TenBitAttempt(null, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, requestedColorFormat))
                 }
-                if (allow10BitSurfaceFallbackToStandard && requestedColorFormat == COLOR_FORMAT_32BIT_ABGR2101010) {
-                    val stdSurf = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                    if (useCbr) add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, safeHevc10Level, stdSurf))
-                    add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, stdSurf))
-                    add(TenBitAttempt(null, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, stdSurf))
-                }
             }
             var lastErr: Throwable? = null
             for (attempt in attempts) {
@@ -2691,9 +2795,9 @@ internal object DirectMediaCodecTranscoder {
                         null,
                         MediaCodec.CONFIGURE_FLAG_ENCODE
                     )
-                    val is10BitEglSurface = attempt.colorFormat == COLOR_FORMAT_32BIT_ABGR2101010 ||
-                        (attempt.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface &&
-                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                    val is10BitEglSurface = attempt.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (canUse10BitEglSurface || !inputIsHdr)
                     return Triple(codec, is10BitEglSurface, false)
                 } catch (t: Throwable) {
                     lastErr = t
@@ -3179,6 +3283,8 @@ internal object DirectMediaCodecTranscoder {
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
         var activeGlVersion: Int = 2
             private set
+        var appliedDataSpaceRc: Int? = null
+            private set
 
         init {
             try {
@@ -3221,7 +3327,7 @@ internal object DirectMediaCodecTranscoder {
                 // MUST be called AFTER eglCreateWindowSurface(..., {EGL_NONE}), because Android
                 // libEGL resets ANativeWindow dataspace to HAL_DATASPACE_UNKNOWN during window creation!
                 if (surfaceDataSpace != null) {
-                    NativeTurboYuv.setSurfaceDataSpace(surface, surfaceDataSpace)
+                    appliedDataSpaceRc = NativeTurboYuv.setSurfaceDataSpaceWithCode(surface, surfaceDataSpace)
                 }
             } catch (t: Throwable) {
                 runCatching { release() }

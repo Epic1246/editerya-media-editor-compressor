@@ -1,6 +1,7 @@
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,11 +18,60 @@ typedef int32_t (*set_buffers_dataspace_fn)(ANativeWindow *window, int32_t dataS
 static pthread_once_t g_ds_once = PTHREAD_ONCE_INIT;
 static set_buffers_dataspace_fn g_set_buffers_dataspace = NULL;
 
+static pthread_once_t g_vib_lut_once = PTHREAD_ONCE_INIT;
+static uint8_t g_vib_y10_lut[1024];
+static uint8_t g_vib_uv10_lut[1024];
+static uint8_t g_vib_y8_lut[256];
+static uint8_t g_vib_uv8_lut[256];
+
 static void resolve_dataspace_fn_once(void) {
     g_set_buffers_dataspace = (set_buffers_dataspace_fn) dlsym(
         RTLD_DEFAULT,
         "ANativeWindow_setBuffersDataSpace"
     );
+}
+
+static uint8_t map_vibrancy_luma_norm(double t) {
+    if (t <= 0.0) return 16u;
+    if (t >= 1.0) return 235u;
+    double p = pow(t, 1.07);
+    double out = (p * 1.10) / (1.0 + 0.10 * p);
+    if (out < 0.0) out = 0.0;
+    if (out > 1.0) out = 1.0;
+    long v = lround(16.0 + 219.0 * out);
+    if (v < 16) v = 16;
+    if (v > 235) v = 235;
+    return (uint8_t) v;
+}
+
+static uint8_t map_vibrancy_chroma_delta(double d8) {
+    if (d8 == 0.0) return 128u;
+    double boosted = d8 * 1.22;
+    double mag = fabs(boosted);
+    if (mag > 84.0) {
+        double excess = mag - 84.0;
+        mag = 84.0 + 28.0 * (excess / (excess + 28.0));
+        boosted = (boosted < 0.0) ? -mag : mag;
+    }
+    long v = lround(128.0 + boosted);
+    if (v < 16) v = 16;
+    if (v > 240) v = 240;
+    return (uint8_t) v;
+}
+
+static void init_vibrancy_luts_once(void) {
+    for (int i = 0; i < 1024; i++) {
+        double tY = ((double) i - 64.0) / 876.0;
+        g_vib_y10_lut[i] = map_vibrancy_luma_norm(tY);
+        double dC = ((double) i - 512.0) / 4.0;
+        g_vib_uv10_lut[i] = map_vibrancy_chroma_delta(dC);
+    }
+    for (int i = 0; i < 256; i++) {
+        double tY = ((double) i - 16.0) / 219.0;
+        g_vib_y8_lut[i] = map_vibrancy_luma_norm(tY);
+        double dC = (double) i - 128.0;
+        g_vib_uv8_lut[i] = map_vibrancy_chroma_delta(dC);
+    }
 }
 
 static inline uint8_t round_p010_to_u8(uint16_t v) {
@@ -182,9 +232,8 @@ Java_com_editerya_data_NativeTurboYuv_nativeCopyPackedNv12ToImage(
 }
 
 /**
- * Pure-YUV 10-bit P010 -> 8-bit YUV420 (NV12/NV21/I420) conversion with exact (v + 128) >> 8
- * rounding (identical to FFmpeg yuv420p10le -> yuv420p) and optional bilinear scaling.
- * Zero RGB conversion, zero color matrix shift!
+ * Pure-YUV 10-bit P010 -> 8-bit YUV420 (NV12/NV21/I420) conversion with optional bilinear scaling
+ * and optional calibrated 10-bit perceptual vibrancy LUT (zero OpenGL, zero RGB->YUV CSC).
  */
 JNIEXPORT jboolean JNICALL
 Java_com_editerya_data_NativeTurboYuv_nativeConvertP010ToYuv420Image(
@@ -212,13 +261,19 @@ Java_com_editerya_data_NativeTurboYuv_nativeConvertP010ToYuv420Image(
     jint dstVStride,
     jint dstVPixStride,
     jint dstWidth,
-    jint dstHeight
+    jint dstHeight,
+    jboolean applyVibrancyBoost
 ) {
     (void) clazz;
     if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0) return JNI_FALSE;
     if ((srcWidth & 1) != 0 || (srcHeight & 1) != 0 || (dstWidth & 1) != 0 || (dstHeight & 1) != 0) return JNI_FALSE;
     if (cropLeft < 0 || cropTop < 0) return JNI_FALSE;
     if (srcYPixStride < 2 || srcUPixStride < 2 || srcVPixStride < 2) return JNI_FALSE;
+
+    const int useVib = (applyVibrancyBoost != JNI_FALSE);
+    if (useVib) {
+        pthread_once(&g_vib_lut_once, init_vibrancy_luts_once);
+    }
 
     const uint8_t *srcY = (const uint8_t *) (*env)->GetDirectBufferAddress(env, srcYBuf);
     jlong srcYCap = (*env)->GetDirectBufferCapacity(env, srcYBuf);
@@ -255,6 +310,37 @@ Java_com_editerya_data_NativeTurboYuv_nativeConvertP010ToYuv420Image(
     const uint8_t *srcVCropped = srcV + (size_t) cTopChroma * (size_t) srcVStride + (size_t) cLeftChroma * (size_t) srcVPixStride;
 
     if (srcWidth == dstWidth && srcHeight == dstHeight) {
+        if (useVib) {
+            for (int y = 0; y < dstHeight; y++) {
+                const uint8_t *sy = srcYCropped + (size_t) y * (size_t) srcYStride;
+                uint8_t *dy = dstY + (size_t) y * (size_t) dstYStride;
+                if (srcYPixStride == 2) {
+                    const uint16_t *sy16 = (const uint16_t *) sy;
+                    for (int x = 0; x < dstWidth; x++) {
+                        dy[x] = g_vib_y10_lut[sy16[x] >> 6];
+                    }
+                } else {
+                    for (int x = 0; x < dstWidth; x++) {
+                        uint16_t v = read_le16(sy + (size_t) x * (size_t) srcYPixStride);
+                        dy[x] = g_vib_y10_lut[v >> 6];
+                    }
+                }
+            }
+            for (int cy = 0; cy < dstChromaH; cy++) {
+                const uint8_t *su = srcUCropped + (size_t) cy * (size_t) srcUStride;
+                const uint8_t *sv = srcVCropped + (size_t) cy * (size_t) srcVStride;
+                uint8_t *du = dstU + (size_t) cy * (size_t) dstUStride;
+                uint8_t *dv = dstV + (size_t) cy * (size_t) dstVStride;
+                for (int x = 0; x < dstChromaW; x++) {
+                    uint16_t u16 = read_le16(su + (size_t) x * (size_t) srcUPixStride);
+                    uint16_t v16 = read_le16(sv + (size_t) x * (size_t) srcVPixStride);
+                    du[x * dstUPixStride] = g_vib_uv10_lut[u16 >> 6];
+                    dv[x * dstVPixStride] = g_vib_uv10_lut[v16 >> 6];
+                }
+            }
+            return JNI_TRUE;
+        }
+
         // Fast 1:1 10-bit P010 -> 8-bit YUV420 (ARM64 NEON vrshrn_n_u16)
         for (int y = 0; y < dstHeight; y++) {
             const uint8_t *sy = srcYCropped + (size_t) y * (size_t) srcYStride;
@@ -311,7 +397,7 @@ Java_com_editerya_data_NativeTurboYuv_nativeConvertP010ToYuv420Image(
         return JNI_TRUE;
     }
 
-    // Resized pure-YUV 10-bit P010 -> 8-bit YUV420 (fixed-point 16.16 bilinear)
+    // Resized pure-YUV 10-bit P010 -> 8-bit YUV420 (fixed-point 16.16 bilinear + optional vibrancy LUT)
     uint32_t xStep = (uint32_t) ((((uint64_t) srcWidth) << 16) / (uint64_t) dstWidth);
     uint32_t yStep = (uint32_t) ((((uint64_t) srcHeight) << 16) / (uint64_t) dstHeight);
     for (int y = 0; y < dstHeight; y++) {
@@ -338,7 +424,8 @@ Java_com_editerya_data_NativeTurboYuv_nativeConvertP010ToYuv420Image(
             uint32_t top = (p00 * iwx + p10 * wx) >> 8;
             uint32_t bot = (p01 * iwx + p11 * wx) >> 8;
             uint32_t v16 = (top * iwy + bot * wy) >> 8;
-            dy[x] = round_p010_to_u8((uint16_t) v16);
+            if (v16 > 65535u) v16 = 65535u;
+            dy[x] = useVib ? g_vib_y10_lut[v16 >> 6] : round_p010_to_u8((uint16_t) v16);
         }
     }
 
@@ -370,22 +457,25 @@ Java_com_editerya_data_NativeTurboYuv_nativeConvertP010ToYuv420Image(
             uint32_t u01 = read_le16(uRow1 + (size_t) x0 * (size_t) srcUPixStride);
             uint32_t u11 = read_le16(uRow1 + (size_t) x1 * (size_t) srcUPixStride);
             uint32_t uVal = (((u00 * iwx + u10 * wx) >> 8) * iwy + ((u01 * iwx + u11 * wx) >> 8) * wy) >> 8;
+            if (uVal > 65535u) uVal = 65535u;
 
             uint32_t v00 = read_le16(vRow0 + (size_t) x0 * (size_t) srcVPixStride);
             uint32_t v10 = read_le16(vRow0 + (size_t) x1 * (size_t) srcVPixStride);
             uint32_t v01 = read_le16(vRow1 + (size_t) x0 * (size_t) srcVPixStride);
             uint32_t v11 = read_le16(vRow1 + (size_t) x1 * (size_t) srcVPixStride);
             uint32_t vVal = (((v00 * iwx + v10 * wx) >> 8) * iwy + ((v01 * iwx + v11 * wx) >> 8) * wy) >> 8;
+            if (vVal > 65535u) vVal = 65535u;
 
-            du[cx * dstUPixStride] = round_p010_to_u8((uint16_t) uVal);
-            dv[cx * dstVPixStride] = round_p010_to_u8((uint16_t) vVal);
+            du[cx * dstUPixStride] = useVib ? g_vib_uv10_lut[uVal >> 6] : round_p010_to_u8((uint16_t) uVal);
+            dv[cx * dstVPixStride] = useVib ? g_vib_uv10_lut[vVal >> 6] : round_p010_to_u8((uint16_t) vVal);
         }
     }
     return JNI_TRUE;
 }
 
 /**
- * Pure-YUV 8-bit YUV420 -> 8-bit YUV420 copy or bilinear scale (supports NV12/NV21/I420).
+ * Pure-YUV 8-bit YUV420 -> 8-bit YUV420 copy or bilinear scale (supports NV12/NV21/I420)
+ * with optional perceptual vibrancy LUT when decoder auto-downconverts 10-bit to YUV_420_888.
  */
 JNIEXPORT jboolean JNICALL
 Java_com_editerya_data_NativeTurboYuv_nativeCopyOrScaleYuv420Image(
@@ -413,12 +503,18 @@ Java_com_editerya_data_NativeTurboYuv_nativeCopyOrScaleYuv420Image(
     jint dstVStride,
     jint dstVPixStride,
     jint dstWidth,
-    jint dstHeight
+    jint dstHeight,
+    jboolean applyVibrancyBoost
 ) {
     (void) clazz;
     if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0) return JNI_FALSE;
     if ((srcWidth & 1) != 0 || (srcHeight & 1) != 0 || (dstWidth & 1) != 0 || (dstHeight & 1) != 0) return JNI_FALSE;
     if (cropLeft < 0 || cropTop < 0 || srcYPixStride < 1 || srcUPixStride < 1 || srcVPixStride < 1) return JNI_FALSE;
+
+    const int useVib = (applyVibrancyBoost != JNI_FALSE);
+    if (useVib) {
+        pthread_once(&g_vib_lut_once, init_vibrancy_luts_once);
+    }
 
     const uint8_t *srcY = (const uint8_t *) (*env)->GetDirectBufferAddress(env, srcYBuf);
     jlong srcYCap = (*env)->GetDirectBufferCapacity(env, srcYBuf);
@@ -455,6 +551,26 @@ Java_com_editerya_data_NativeTurboYuv_nativeCopyOrScaleYuv420Image(
     const uint8_t *srcVCropped = srcV + (size_t) cTopChroma * (size_t) srcVStride + (size_t) cLeftChroma * (size_t) srcVPixStride;
 
     if (srcWidth == dstWidth && srcHeight == dstHeight) {
+        if (useVib) {
+            for (int y = 0; y < dstHeight; y++) {
+                const uint8_t *sy = srcYCropped + (size_t) y * (size_t) srcYStride;
+                uint8_t *dy = dstY + (size_t) y * (size_t) dstYStride;
+                for (int x = 0; x < dstWidth; x++) {
+                    dy[x] = g_vib_y8_lut[sy[x * srcYPixStride]];
+                }
+            }
+            for (int cy = 0; cy < dstChromaH; cy++) {
+                const uint8_t *su = srcUCropped + (size_t) cy * (size_t) srcUStride;
+                const uint8_t *sv = srcVCropped + (size_t) cy * (size_t) srcVStride;
+                uint8_t *du = dstU + (size_t) cy * (size_t) dstUStride;
+                uint8_t *dv = dstV + (size_t) cy * (size_t) dstVStride;
+                for (int cx = 0; cx < dstChromaW; cx++) {
+                    du[cx * dstUPixStride] = g_vib_uv8_lut[su[cx * srcUPixStride]];
+                    dv[cx * dstVPixStride] = g_vib_uv8_lut[sv[cx * srcVPixStride]];
+                }
+            }
+            return JNI_TRUE;
+        }
         for (int y = 0; y < dstHeight; y++) {
             const uint8_t *sy = srcYCropped + (size_t) y * (size_t) srcYStride;
             uint8_t *dy = dstY + (size_t) y * (size_t) dstYStride;
@@ -508,7 +624,8 @@ Java_com_editerya_data_NativeTurboYuv_nativeCopyOrScaleYuv420Image(
             uint32_t iwx = 256u - wx;
             uint32_t top = (uint32_t) row0[x0 * srcYPixStride] * iwx + (uint32_t) row0[x1 * srcYPixStride] * wx;
             uint32_t bot = (uint32_t) row1[x0 * srcYPixStride] * iwx + (uint32_t) row1[x1 * srcYPixStride] * wx;
-            dy[x] = (uint8_t) ((top * iwy + bot * wy + 32768u) >> 16);
+            uint8_t y8 = (uint8_t) ((top * iwy + bot * wy + 32768u) >> 16);
+            dy[x] = useVib ? g_vib_y8_lut[y8] : y8;
         }
     }
 
@@ -538,8 +655,10 @@ Java_com_editerya_data_NativeTurboYuv_nativeCopyOrScaleYuv420Image(
             uint32_t uBot = (uint32_t) uRow1[x0 * srcUPixStride] * iwx + (uint32_t) uRow1[x1 * srcUPixStride] * wx;
             uint32_t vTop = (uint32_t) vRow0[x0 * srcVPixStride] * iwx + (uint32_t) vRow0[x1 * srcVPixStride] * wx;
             uint32_t vBot = (uint32_t) vRow1[x0 * srcVPixStride] * iwx + (uint32_t) vRow1[x1 * srcVPixStride] * wx;
-            du[cx * dstUPixStride] = (uint8_t) ((uTop * iwy + uBot * wy + 32768u) >> 16);
-            dv[cx * dstVPixStride] = (uint8_t) ((vTop * iwy + vBot * wy + 32768u) >> 16);
+            uint8_t u8 = (uint8_t) ((uTop * iwy + uBot * wy + 32768u) >> 16);
+            uint8_t v8 = (uint8_t) ((vTop * iwy + vBot * wy + 32768u) >> 16);
+            du[cx * dstUPixStride] = useVib ? g_vib_uv8_lut[u8] : u8;
+            dv[cx * dstVPixStride] = useVib ? g_vib_uv8_lut[v8] : v8;
         }
     }
     return JNI_TRUE;

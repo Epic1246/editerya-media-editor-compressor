@@ -85,9 +85,36 @@ internal object NativeTurboYuv {
         return stdBits or trcBits or rngBits
     }
 
-    fun setSurfaceDataSpace(surface: Surface, dataSpace: Int): Boolean {
-        if (!ensureLoaded()) return false
-        return runCatching { nativeSetSurfaceDataSpace(surface, dataSpace) == 0 }.getOrDefault(false)
+    fun setSurfaceDataSpace(surface: Surface, dataSpace: Int): Boolean =
+        setSurfaceDataSpaceWithCode(surface, dataSpace) == 0
+
+    fun setSurfaceDataSpaceWithCode(surface: Surface, dataSpace: Int): Int {
+        if (!ensureLoaded()) return -99
+        return runCatching { nativeSetSurfaceDataSpace(surface, dataSpace) }.getOrDefault(-98)
+    }
+
+    /** Pure-Kotlin mirror of `turbo_yuv_native.c` 10-bit limited-range vibrancy luma LUT (`[64..940] -> [16..235]`). */
+    internal fun mapVibrancyLuma10To8(y10: Int): Int {
+        val t = ((y10.coerceIn(0, 1023) - 64.0) / 876.0).coerceIn(0.0, 1.0)
+        if (t <= 0.0) return 16
+        if (t >= 1.0) return 235
+        val p = Math.pow(t, 1.07)
+        val out = ((p * 1.10) / (1.0 + 0.10 * p)).coerceIn(0.0, 1.0)
+        return Math.round(16.0 + 219.0 * out).toInt().coerceIn(16, 235)
+    }
+
+    /** Pure-Kotlin mirror of `turbo_yuv_native.c` 10-bit limited-range vibrancy chroma LUT (`512 -> 128`, `1.22x` + soft knee). */
+    internal fun mapVibrancyChroma10To8(c10: Int): Int {
+        val d8 = (c10.coerceIn(0, 1023) - 512.0) / 4.0
+        if (d8 == 0.0) return 128
+        var boosted = d8 * 1.22
+        val mag = kotlin.math.abs(boosted)
+        if (mag > 84.0) {
+            val excess = mag - 84.0
+            val comp = 84.0 + 28.0 * (excess / (excess + 28.0))
+            boosted = if (boosted < 0.0) -comp else comp
+        }
+        return Math.round(128.0 + boosted).toInt().coerceIn(16, 240)
     }
 
     fun copyPackedNv12ToImage(
@@ -123,7 +150,8 @@ internal object NativeTurboYuv {
         srcImage: Image,
         dstImage: Image,
         dstWidth: Int,
-        dstHeight: Int
+        dstHeight: Int,
+        applyVibrancyBoost: Boolean = false
     ): Boolean {
         val srcPlanes = srcImage.planes
         val dstPlanes = dstImage.planes
@@ -152,7 +180,8 @@ internal object NativeTurboYuv {
                 dy.buffer, dy.rowStride,
                 du.buffer, du.rowStride, du.pixelStride,
                 dv.buffer, dv.rowStride, dv.pixelStride,
-                dstWidth, dstHeight
+                dstWidth, dstHeight,
+                applyVibrancyBoost
             )
         }
         return false
@@ -162,7 +191,8 @@ internal object NativeTurboYuv {
         srcImage: Image,
         dstImage: Image,
         dstWidth: Int,
-        dstHeight: Int
+        dstHeight: Int,
+        applyVibrancyBoost: Boolean = false
     ): Boolean {
         val srcPlanes = srcImage.planes
         val dstPlanes = dstImage.planes
@@ -191,7 +221,8 @@ internal object NativeTurboYuv {
                 dy.buffer, dy.rowStride,
                 du.buffer, du.rowStride, du.pixelStride,
                 dv.buffer, dv.rowStride, dv.pixelStride,
-                dstWidth, dstHeight
+                dstWidth, dstHeight,
+                applyVibrancyBoost
             )
         }
         return false
@@ -320,7 +351,8 @@ internal object NativeTurboYuv {
         dstVStride: Int,
         dstVPixStride: Int,
         dstWidth: Int,
-        dstHeight: Int
+        dstHeight: Int,
+        applyVibrancyBoost: Boolean
     ): Boolean
 
     @JvmStatic
@@ -347,7 +379,8 @@ internal object NativeTurboYuv {
         dstVStride: Int,
         dstVPixStride: Int,
         dstWidth: Int,
-        dstHeight: Int
+        dstHeight: Int,
+        applyVibrancyBoost: Boolean
     ): Boolean
 
     @JvmStatic

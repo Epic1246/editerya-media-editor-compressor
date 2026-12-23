@@ -85,7 +85,8 @@ data class Media3TurboResult(
     val errorDetail: String? = null,
     val elapsedSec: Double = 0.0,
     val outputHasAudio: Boolean? = null,
-    val outputIs10Bit: Boolean? = null
+    val outputIs10Bit: Boolean? = null,
+    val diagnosticTrace: String? = null
 )
 
 data class TurboBitratePlan(
@@ -1476,6 +1477,8 @@ object Media3TurboEngine {
             if (attempt1.errorCodeName != "ERROR_CODE_10BIT_NOT_PRESERVED" && !isRecoverableAttemptError(attempt1)) {
                 return attempt1
             }
+            val tier1FailTrace = attempt1.diagnosticTrace
+                ?: "Tier1(${if (preferDirectColor) "Direct" else "Media3"}):${attempt1.errorCodeName ?: "ERR"}(${attempt1.errorDetail?.take(120).orEmpty()})"
 
             // Wait for Qualcomm/OEM C2 HAL (e.g. vendor.qti.media.c2) to finish asynchronously
             // releasing Attempt 1's 4K VPU session + EGL surface before launching fallback tier.
@@ -1529,7 +1532,9 @@ object Media3TurboEngine {
                     )
                     val verified2 = verifyTenBitSatisfied(rawAttempt2)
                     if (verified2.success || verified2.cancelled) {
-                        return verified2
+                        return verified2.copy(
+                            diagnosticTrace = "[Turbo] Tier2:Media3(OPTIMIZED_HW,10bit=${verified2.outputIs10Bit}) | Tier1Failed=[$tier1FailTrace]"
+                        )
                     }
                     verified2
                 }
@@ -1555,7 +1560,9 @@ object Media3TurboEngine {
                     )
                     val verified2 = verifyTenBitSatisfied(rawAttempt2)
                     if (verified2.success || verified2.cancelled) {
-                        return verified2
+                        return verified2.copy(
+                            diagnosticTrace = "${verified2.diagnosticTrace ?: "[Turbo] Tier2:Direct"} | Tier1Failed=[$tier1FailTrace]"
+                        )
                     }
                     verified2
                 }
@@ -1605,7 +1612,9 @@ object Media3TurboEngine {
                 )
                 val attempt3Direct30 = verifyTenBitSatisfied(rawAttempt3Direct30)
                 if (attempt3Direct30.success || attempt3Direct30.cancelled) {
-                    return attempt3Direct30
+                    return attempt3Direct30.copy(
+                        diagnosticTrace = "${attempt3Direct30.diagnosticTrace ?: "[Turbo] Tier3:Direct30"} | Tier1Failed=[$tier1FailTrace]"
+                    )
                 }
                 onProgress(-1, 0.0, fallbackPlan.effectiveDurationSec)
                 runCatching { if (outputFile.exists()) outputFile.delete() }
@@ -1629,7 +1638,9 @@ object Media3TurboEngine {
             )
             val attemptMedia3OpenGl = verifyTenBitSatisfied(rawAttemptMedia3OpenGl)
             if (attemptMedia3OpenGl.success || attemptMedia3OpenGl.cancelled) {
-                return attemptMedia3OpenGl
+                return attemptMedia3OpenGl.copy(
+                    diagnosticTrace = "[Turbo] Tier3:Media3(${tier3Mode.name},10bit=${attemptMedia3OpenGl.outputIs10Bit}) | Tier1Failed=[$tier1FailTrace]"
+                )
             }
             if (wants10BitHevc && (attempt1.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
                     attempt2.errorCodeName == "ERROR_CODE_10BIT_NOT_PRESERVED" ||
@@ -1643,10 +1654,13 @@ object Media3TurboEngine {
                     errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
                     errorDetail = attemptMedia3OpenGl.errorDetail ?: attempt1.errorDetail,
                     elapsedSec = attemptMedia3OpenGl.elapsedSec,
-                    outputIs10Bit = false
+                    outputIs10Bit = false,
+                    diagnosticTrace = "[Turbo] 10BIT_BLOCKED | Tier1=[$tier1FailTrace] | Tier2=${attempt2.errorCodeName}:${attempt2.errorDetail?.take(120)}"
                 )
             }
-            return attempt1
+            return attempt1.copy(
+                diagnosticTrace = "[Turbo] ALL_TIERS_FAILED | Tier1=[$tier1FailTrace] | Tier2=${attempt2.errorCodeName}:${attempt2.errorDetail?.take(100)} | Tier3=${attemptMedia3OpenGl.errorCodeName}:${attemptMedia3OpenGl.errorDetail?.take(100)}"
+            )
         } finally {
             runCatching { preEncodedAudioFile?.delete() }
         }

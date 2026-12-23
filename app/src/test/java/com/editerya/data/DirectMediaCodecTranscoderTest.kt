@@ -543,14 +543,12 @@ class DirectMediaCodecTranscoderTest {
         )
 
         // 3. Non-HDR 10-bit BT.709 SDR (like El Camino) -> 8-bit H.264/H.265:
-        //    Offscreen Studio Perceptual 10-Bit Vibrancy Preservation (mode == 4) -> Exact BT.709 Limited NV12
-        //    -> COLOR_FormatYUV420Flexible FIRST (preserving 10-bit vibrancy inside 8-bit while bypassing OEM BT.601 CSC),
-        //    then explicit-dataspace Surface fallback, then pure-YUV NEON fallback.
+        //    Pure-YUV Native C/NEON P010 -> YUV420 with calibrated 10-Bit Perceptual Vibrancy LUT FIRST
+        //    (zero OpenGL, zero PBO, zero OEM BT.601 CSC), then zero-copy Surface mode == 4 fallback.
         assertEquals(
             listOf(
-                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
-                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE,
-                DirectVideoPipelineKind.PURE_YUV_TO_SDR8
+                DirectVideoPipelineKind.PURE_YUV_TO_SDR8,
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
             ),
             DirectMediaCodecTranscoder.resolvePipelineCascade(
                 wants10BitHevc = false,
@@ -565,11 +563,12 @@ class DirectMediaCodecTranscoderTest {
         )
 
         // 4. 10-bit HDR PQ / HLG / Wide-Gamut BT.2020 SDR -> 8-bit H.264/H.265:
-        //    Offscreen ES 3.0 Studio BT.2390-9 -> Exact BT.709 Limited NV12 -> COLOR_FormatYUV420Flexible FIRST!
+        //    Fast zero-copy ES 3.0 Studio ITU-R BT.2390-9 Surface FIRST (no 52 MB 4K FBO/PBO stall),
+        //    with offscreen NV12 packing as secondary fallback when <= 1080p.
         assertEquals(
             listOf(
-                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
-                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE,
+                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE
             ),
             DirectMediaCodecTranscoder.resolvePipelineCascade(
                 wants10BitHevc = false,
@@ -584,8 +583,8 @@ class DirectMediaCodecTranscoderTest {
         )
         assertEquals(
             listOf(
-                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
-                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE,
+                DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE
             ),
             DirectMediaCodecTranscoder.resolvePipelineCascade(
                 wants10BitHevc = false,
@@ -598,6 +597,88 @@ class DirectMediaCodecTranscoderTest {
                 canUseNv12Packing = true
             )
         )
+    }
+
+    @Test
+    fun surfacePipelinesAlwaysConfigureColorFormatSurfaceNeverAbgr2101010() {
+        val colorFormatSurface = 0x7F000789
+        val colorFormatAbgr2101010 = 0x7F00AAA2
+        val colorFormatYuvP010 = 0x36
+        val colorFormatYuv420Flexible = 0x7F420888
+
+        assertEquals(
+            colorFormatSurface,
+            DirectMediaCodecTranscoder.resolveEncoderInputColorFormat(DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE)
+        )
+        assertEquals(
+            colorFormatSurface,
+            DirectMediaCodecTranscoder.resolveEncoderInputColorFormat(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
+        )
+        assertTrue(
+            "GPU_SURFACE_WITH_DATASPACE must NEVER pass COLOR_Format32bitABGR2101010 to MediaCodec.configure before createInputSurface()",
+            DirectMediaCodecTranscoder.resolveEncoderInputColorFormat(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE) != colorFormatAbgr2101010
+        )
+        assertEquals(
+            colorFormatYuvP010,
+            DirectMediaCodecTranscoder.resolveEncoderInputColorFormat(DirectVideoPipelineKind.PURE_P010_TO_P010)
+        )
+        assertEquals(
+            colorFormatYuv420Flexible,
+            DirectMediaCodecTranscoder.resolveEncoderInputColorFormat(DirectVideoPipelineKind.PURE_YUV_TO_SDR8)
+        )
+        assertEquals(
+            colorFormatYuv420Flexible,
+            DirectMediaCodecTranscoder.resolveEncoderInputColorFormat(DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE)
+        )
+    }
+
+    @Test
+    fun native10BitVibrancyLutsPreserveNeutralEndpointsAndBoostMidtoneChromaWithoutClipping() {
+        // Luma endpoints remain strictly in Limited BT.709 [16..235]
+        assertEquals(16, NativeTurboYuv.mapVibrancyLuma10To8(0))
+        assertEquals(16, NativeTurboYuv.mapVibrancyLuma10To8(64))
+        assertEquals(235, NativeTurboYuv.mapVibrancyLuma10To8(940))
+        assertEquals(235, NativeTurboYuv.mapVibrancyLuma10To8(1023))
+
+        // Shadows deepen slightly while mid-gray stays balanced (no crushed blacks, no blown highlights)
+        val shadowRaw = Math.round(16.0 + 219.0 * 0.15).toInt() // 49
+        val shadowVib = NativeTurboYuv.mapVibrancyLuma10To8(64 + Math.round(876.0 * 0.15).toInt())
+        assertTrue("Shadow ($shadowVib) should stay rich and slightly deeper than linear ($shadowRaw)", shadowVib in 42..shadowRaw)
+        val midVib = NativeTurboYuv.mapVibrancyLuma10To8(64 + 438)
+        assertTrue("Midtone ($midVib) must remain near neutral 125", midVib in 123..128)
+
+        // Chroma neutral 512 MUST map to exact 128 (zero color cast on grays/whites/blacks)
+        assertEquals(128, NativeTurboYuv.mapVibrancyChroma10To8(512))
+
+        // Midtone chroma (+20 in 8-bit units = 512 + 80) gets clean ~1.22x vibrancy lift
+        val boostedPos = NativeTurboYuv.mapVibrancyChroma10To8(512 + 80)
+        val boostedNeg = NativeTurboYuv.mapVibrancyChroma10To8(512 - 80)
+        assertEquals(152, boostedPos)
+        assertEquals(104, boostedNeg)
+
+        // Extreme chroma (960 / 64) smoothly compresses via soft-knee inside [16..240] without hard clipping
+        val hiPos = NativeTurboYuv.mapVibrancyChroma10To8(960)
+        val hiNeg = NativeTurboYuv.mapVibrancyChroma10To8(64)
+        assertTrue("High chroma ($hiPos) must stay cleanly below 240 via soft knee", hiPos in 225..238)
+        assertTrue("Low chroma ($hiNeg) must stay cleanly above 16 via soft knee", hiNeg in 18..31)
+    }
+
+    @Test
+    fun turboIpcCodecRoundTripsDiagnosticTraceCleanly() {
+        val sampleTrace = "[Turbo] Direct:PURE_P010_TO_P010 | Enc=c2.qti.hevc.encoder | In=3840x1600 -> Out=1920x800(10bit=true)"
+        val encoded = com.editerya.service.TurboIpcCodec.encodeResult(
+            Media3TurboResult(
+                success = true,
+                elapsedSec = 4.2,
+                outputHasAudio = true,
+                outputIs10Bit = true,
+                diagnosticTrace = sampleTrace
+            )
+        )
+        val decoded = com.editerya.service.TurboIpcCodec.decodeResult(encoded)
+        assertTrue(decoded.success)
+        assertEquals(true, decoded.outputIs10Bit)
+        assertEquals(sampleTrace, decoded.diagnosticTrace)
     }
 
     @Test

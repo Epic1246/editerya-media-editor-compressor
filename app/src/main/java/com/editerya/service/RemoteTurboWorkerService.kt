@@ -425,7 +425,7 @@ internal object TurboIpcCodec {
     }
 
     fun encodeResult(result: Media3TurboResult): ByteArray {
-        val baos = ByteArrayOutputStream(160)
+        val baos = ByteArrayOutputStream(256)
         DataOutputStream(baos).use { out ->
             out.writeInt(MAGIC_RESULT)
             out.writeBoolean(result.success)
@@ -436,6 +436,7 @@ internal object TurboIpcCodec {
             out.writeDouble(result.elapsedSec)
             writeNullableBoolean(out, result.outputHasAudio)
             writeNullableBoolean(out, result.outputIs10Bit)
+            writeNullableUtf8(out, result.diagnosticTrace?.take(2_048))
         }
         return baos.toByteArray()
     }
@@ -444,15 +445,25 @@ internal object TurboIpcCodec {
         DataInputStream(ByteArrayInputStream(bytes)).use { input ->
             val magic = input.readInt()
             require(magic == MAGIC_RESULT) { "Invalid turbo result payload" }
+            val success = input.readBoolean()
+            val cancelled = input.readBoolean()
+            val isUnsupportedFormat = input.readBoolean()
+            val errorCodeName = readNullableUtf8(input)
+            val errorDetail = readNullableUtf8(input)
+            val elapsedSec = input.readDouble()
+            val outputHasAudio = readNullableBoolean(input)
+            val outputIs10Bit = readNullableBoolean(input)
+            val diagnosticTrace = if (input.available() > 0) readNullableUtf8(input) else null
             return Media3TurboResult(
-                success = input.readBoolean(),
-                cancelled = input.readBoolean(),
-                isUnsupportedFormat = input.readBoolean(),
-                errorCodeName = readNullableUtf8(input),
-                errorDetail = readNullableUtf8(input),
-                elapsedSec = input.readDouble(),
-                outputHasAudio = readNullableBoolean(input),
-                outputIs10Bit = readNullableBoolean(input)
+                success = success,
+                cancelled = cancelled,
+                isUnsupportedFormat = isUnsupportedFormat,
+                errorCodeName = errorCodeName,
+                errorDetail = errorDetail,
+                elapsedSec = elapsedSec,
+                outputHasAudio = outputHasAudio,
+                outputIs10Bit = outputIs10Bit,
+                diagnosticTrace = diagnosticTrace
             )
         }
     }

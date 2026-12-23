@@ -495,6 +495,17 @@ fun TurboProcessingScreen(
                                     onShare = { onShareOutput(output) }
                                 )
                             }
+                            if (success.logs.isNotEmpty()) {
+                                item {
+                                    var showTurboLogs by remember(success.logs) { mutableStateOf(false) }
+                                    LogConsoleCard(
+                                        logs = success.logs,
+                                        expanded = showTurboLogs,
+                                        onToggle = { showTurboLogs = !showTurboLogs },
+                                        commandText = null
+                                    )
+                                }
+                            }
                         }
                     }
 

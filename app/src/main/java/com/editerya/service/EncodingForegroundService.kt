@@ -3863,6 +3863,8 @@ class EncodingForegroundService : Service() {
                 return
             }
 
+            val turboDiagnosticLogs = listOfNotNull(result.diagnosticTrace?.takeIf { it.isNotBlank() })
+
             if (!result.success) {
                 val curS = AppLanguageController.currentStrings()
                 val curDiag = formatDiagnosisSummary(compatReport, curS)
@@ -3912,7 +3914,7 @@ class EncodingForegroundService : Service() {
                         modeTitle = modeTitle,
                         errorMessage = errorMessage,
                         hint = hint,
-                        logs = emptyList(),
+                        logs = turboDiagnosticLogs,
                         wasCancelled = false,
                         isHardwareTurbo = true,
                         isUnsupportedFormat = !isTenBitBlocked && (result.isUnsupportedFormat || hasTriedRemux || nextStep != TurboRecoveryStep.EXHAUSTED),
@@ -3951,7 +3953,7 @@ class EncodingForegroundService : Service() {
                         modeTitle = modeTitle,
                         errorMessage = if (hasTriedRemux) curS.turboAfterRemuxFailedBody else curS.errOutputNotCreated,
                         hint = if (hasTriedRemux) curS.turboAfterRemuxFastHint else curS.turboErrorGenericHint,
-                        logs = emptyList(),
+                        logs = turboDiagnosticLogs,
                         isHardwareTurbo = true,
                         isUnsupportedFormat = hasTriedRemux || nextStep != TurboRecoveryStep.EXHAUSTED,
                         hasTriedRemux = hasTriedRemux,
@@ -4014,7 +4016,7 @@ class EncodingForegroundService : Service() {
                                 modeTitle = modeTitle,
                                 errorMessage = failS.turboAudioLostBody,
                                 hint = failS.turboUnsupportedHint,
-                                logs = emptyList(),
+                                logs = turboDiagnosticLogs,
                                 wasCancelled = false,
                                 isHardwareTurbo = true,
                                 isUnsupportedFormat = true,
@@ -4086,7 +4088,7 @@ class EncodingForegroundService : Service() {
                     outputs = listOf(completed),
                     modeTitle = modeTitle,
                     summaryMessage = curS.successOutputSize(FfmpegMath.formatSizeBytes(saved.sizeBytes)),
-                    logs = emptyList(),
+                    logs = turboDiagnosticLogs,
                     isHardwareTurbo = true,
                     elapsedSec = result.elapsedSec
                 )
