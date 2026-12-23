@@ -90,12 +90,21 @@ class DirectMediaCodecTranscoderTest {
                 mime = "video/hevc"
             )
         )
-        // BT.2020 color standard = 6
+        // BT.2020 color standard = 6 with untagged transfer defaults to HDR
         assertTrue(
             DirectTranscodeMath.isHdrColorMetadata(
                 colorTransfer = null,
                 colorStandard = 6,
                 profile = null,
+                mime = "video/hevc"
+            )
+        )
+        // Wide-Gamut BT.2020 SDR (explicit COLOR_TRANSFER_SDR_VIDEO = 3) must NOT be misclassified as PQ HDR
+        assertFalse(
+            DirectTranscodeMath.isHdrColorMetadata(
+                colorTransfer = 3,
+                colorStandard = 6,
+                profile = 2, // HEVCProfileMain10
                 mime = "video/hevc"
             )
         )
@@ -405,5 +414,37 @@ class DirectMediaCodecTranscoderTest {
             minRequestedBps >= (controller.avgTargetVideoBps * 0.49).toInt()
         )
         assertTrue("Low-BPP 4K ABR must emit <= 8 smooth updates (got $updates)", updates in 1..8)
+    }
+
+    @Test
+    fun studioShadersStartAtByteZeroAndIncludeMedia3YuvHeader() {
+        val shaders = DirectMediaCodecTranscoder.studioShaderSourcesForTest()
+        assertEquals(4, shaders.size)
+        for ((idx, shader) in shaders.withIndex()) {
+            assertTrue(
+                "Studio shader #$idx must start at byte 0 with '#version 300 es' (got: ${shader.take(32).replace("\n", "\\n")})",
+                shader.startsWith("#version 300 es\n")
+            )
+            assertTrue(
+                "Studio shader #$idx must include mapStudioColorToBt709Sdr",
+                shader.contains("mapStudioColorToBt709Sdr(")
+            )
+            assertTrue(
+                "Studio shader #$idx must guard pqEotfScalar against pow(0.0, ...) NaN",
+                shader.contains("if (e <= 1e-6) return 0.0;")
+            )
+        }
+        // Primary YUV shader matches Media3 / Khronos EXT_YUV_target (Adreno & Mali)
+        assertTrue(shaders[0].contains("#extension GL_OES_EGL_image_external : require"))
+        assertTrue(shaders[0].contains("#extension GL_EXT_YUV_target : require"))
+        assertTrue(shaders[0].contains("uniform __samplerExternal2DY2YEXT sTexture;"))
+        // Secondary YUV shader supports strict ESSL 3.00 without GL_OES_EGL_image_external
+        assertFalse(shaders[1].contains("GL_OES_EGL_image_external"))
+        assertTrue(shaders[1].contains("#extension GL_EXT_YUV_target : require"))
+        // Tertiary YUV shader supports ANGLE / Samsung Xclipse
+        assertTrue(shaders[2].contains("#extension GL_OES_EGL_image_external_essl3 : enable"))
+        assertTrue(shaders[2].contains("#extension GL_EXT_YUV_target : require"))
+        // Last-resort OES fallback
+        assertTrue(shaders[3].contains("uniform samplerExternalOES sTexture;"))
     }
 }

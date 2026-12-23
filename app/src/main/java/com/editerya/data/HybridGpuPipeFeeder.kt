@@ -645,6 +645,10 @@ object HybridGpuPipeFeeder {
                     "GL_EXT_YUV_target unavailable; falling back to 16-bit CPU LUT to prevent OES double tone-mapping"
                 }
                 hdrProgram = runCatching {
+                    createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3_MEDIA3).also {
+                        usesYuvSampler = true
+                    }
+                }.recoverCatching {
                     createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_HDR_YUV_ES3).also {
                         usesYuvSampler = true
                     }
@@ -947,66 +951,88 @@ object HybridGpuPipeFeeder {
                 }
             """.trimIndent()
 
-            private val FRAGMENT_SHADER_HDR_YUV_ES3 = """
-                #version 300 es
-                #extension GL_EXT_YUV_target : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform __samplerExternal2DY2YEXT sTexture;
-                uniform mat3 uYuvToRgbMatrix;
-                uniform vec3 uYuvOffset;
-                uniform int uColorMode;
-                uniform float uPeakNits;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
+            private const val HDR_YUV_MAIN_BODY = """
                 void main() {
                     vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
                     vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
                     vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
                     fragColor = vec4(sdr709, 1.0);
                 }
-            """.trimIndent()
+            """
 
-            private val FRAGMENT_SHADER_HDR_YUV_ES3_ALT = """
-                #version 300 es
-                #extension GL_OES_EGL_image_external_essl3 : enable
-                #extension GL_EXT_YUV_target : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform __samplerExternal2DY2YEXT sTexture;
-                uniform mat3 uYuvToRgbMatrix;
-                uniform vec3 uYuvOffset;
-                uniform int uColorMode;
-                uniform float uPeakNits;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
-                void main() {
-                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
-                    vec3 elecRgb2020 = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
-                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
-                    fragColor = vec4(sdr709, 1.0);
-                }
-            """.trimIndent()
+            private val FRAGMENT_SHADER_HDR_YUV_ES3_MEDIA3 = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_OES_EGL_image_external : require
+                    #extension GL_EXT_YUV_target : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform __samplerExternal2DY2YEXT sTexture;
+                    uniform mat3 uYuvToRgbMatrix;
+                    uniform vec3 uYuvOffset;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = HDR_YUV_MAIN_BODY
+            )
 
-            private val FRAGMENT_SHADER_HDR_OES_ES3 = """
-                #version 300 es
-                #extension GL_OES_EGL_image_external_essl3 : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform samplerExternalOES sTexture;
-                uniform int uColorMode;
-                uniform float uPeakNits;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
-                void main() {
-                    vec3 elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
-                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
-                    fragColor = vec4(sdr709, 1.0);
-                }
-            """.trimIndent()
+            private val FRAGMENT_SHADER_HDR_YUV_ES3 = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_EXT_YUV_target : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform __samplerExternal2DY2YEXT sTexture;
+                    uniform mat3 uYuvToRgbMatrix;
+                    uniform vec3 uYuvOffset;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = HDR_YUV_MAIN_BODY
+            )
+
+            private val FRAGMENT_SHADER_HDR_YUV_ES3_ALT = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_OES_EGL_image_external_essl3 : enable
+                    #extension GL_EXT_YUV_target : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform __samplerExternal2DY2YEXT sTexture;
+                    uniform mat3 uYuvToRgbMatrix;
+                    uniform vec3 uYuvOffset;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = HDR_YUV_MAIN_BODY
+            )
+
+            private val FRAGMENT_SHADER_HDR_OES_ES3 = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_OES_EGL_image_external_essl3 : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform samplerExternalOES sTexture;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = """
+                    void main() {
+                        vec3 elecRgb2020 = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
+                        vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb2020, uColorMode, uPeakNits, uDitherStrength);
+                        fragColor = vec4(sdr709, 1.0);
+                    }
+                """
+            )
 
             private val VERTEX_SHADER_NV12_ES3 = """
                 #version 300 es
@@ -1086,11 +1112,18 @@ object HybridGpuPipeFeeder {
 
             private fun createProgram(vsSrc: String, fsSrc: String): Int {
                 val vs = loadShader(GLES20.GL_VERTEX_SHADER, vsSrc)
-                val fs = loadShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
+                val fs = try {
+                    loadShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
+                } catch (t: Throwable) {
+                    GLES20.glDeleteShader(vs)
+                    throw t
+                }
                 val prog = GLES20.glCreateProgram()
                 GLES20.glAttachShader(prog, vs)
                 GLES20.glAttachShader(prog, fs)
                 GLES20.glLinkProgram(prog)
+                GLES20.glDeleteShader(vs)
+                GLES20.glDeleteShader(fs)
                 val linked = IntArray(1)
                 GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linked, 0)
                 if (linked[0] != GLES20.GL_TRUE) {

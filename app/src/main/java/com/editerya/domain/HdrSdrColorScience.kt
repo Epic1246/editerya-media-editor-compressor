@@ -561,24 +561,27 @@ object HdrSdrColorScience {
         const float SDR_WHITE_NITS = 203.0;
 
         float pqOetfScalar(float nits) {
+            if (nits <= 1e-6) return 0.0;
             const float m1 = 2610.0 / 16384.0;
             const float m2 = (2523.0 / 4096.0) * 128.0;
             const float c1 = 3424.0 / 4096.0;
             const float c2 = (2413.0 / 4096.0) * 32.0;
             const float c3 = (2392.0 / 4096.0) * 32.0;
             float y = clamp(nits / 10000.0, 0.0, 1.0);
-            float ym1 = pow(max(y, 0.0), m1);
-            return pow(max((c1 + c2 * ym1) / (1.0 + c3 * ym1), 0.0), m2);
+            float ym1 = pow(y, m1);
+            return pow(max((c1 + c2 * ym1) / (1.0 + c3 * ym1), 1e-7), m2);
         }
 
         float pqEotfScalar(float e) {
+            if (e <= 1e-6) return 0.0;
             const float m1 = 2610.0 / 16384.0;
             const float m2 = (2523.0 / 4096.0) * 128.0;
             const float c1 = 3424.0 / 4096.0;
             const float c2 = (2413.0 / 4096.0) * 32.0;
             const float c3 = (2392.0 / 4096.0) * 32.0;
             float ep = pow(clamp(e, 0.0, 1.0), 1.0 / m2);
-            float num = max(ep - c1, 0.0);
+            float num = ep - c1;
+            if (num <= 1e-7) return 0.0;
             float den = max(c2 - c3 * ep, 1e-6);
             return 10000.0 * pow(num / den, 1.0 / m1);
         }
@@ -723,6 +726,20 @@ object HdrSdrColorScience {
             return applyTriangularDither(bt709OetfRgb(c7), ditherStrength);
         }
     """
+
+    /**
+     * Assembles a GLSL ES 3.00 fragment shader containing [STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS]
+     * with each section independently `trimIndent()`ed so `#version 300 es` is guaranteed to begin
+     * at byte 0, column 0 (never retaining leftover leading spaces from mixed indentation levels).
+     */
+    fun buildStudioFragmentShader(header: String, mainBody: String): String =
+        buildString {
+            append(header.trimIndent().trimStart())
+            append('\n')
+            append(STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.trimIndent())
+            append('\n')
+            append(mainBody.trimIndent())
+        }
 
     /**
      * Writes a minimal identity 2x2x2 `.cube` file for fast capability probing in `FfmpegEngine`.

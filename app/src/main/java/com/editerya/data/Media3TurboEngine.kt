@@ -1138,8 +1138,8 @@ object Media3TurboEngine {
             config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB &&
             config.subtitleCues.isNotEmpty()
 
-        val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
-        val sourceIsWideGamutSdr = media.isWideGamutSdr
+        val sourceIsHdr = probe.sourceIsHdr || media.needsHdrToSdrTonemap
+        val sourceIsWideGamutSdr = media.isWideGamutSdr && !sourceIsHdr
         val sourceIs10Bit = media.bitDepthIn != "8bit"
         val sourceIsHlg = probe.sourceIsHlg ||
             media.colorTransfer?.lowercase(Locale.US)?.contains("arib-std-b67") == true ||
@@ -1671,7 +1671,7 @@ object Media3TurboEngine {
                 config.bitDepth == BitDepthOption.BIT_10 &&
                 hwCaps.supportsHevc10Bit
             val wantsSdrToneMap = !wants10BitHevc
-            val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
+            val sourceIsHdr = probe.sourceIsHdr || media.needsHdrToSdrTonemap
             val sourceIs10Bit = media.bitDepthIn != "8bit"
             val targetSizeBytes = resolveTargetMb(config)?.let { (it * 1_000_000.0).toLong() }
             val codecHardCeiling = if (config.codec == VideoCodecOption.H264) 28_000_000 else 34_000_000
@@ -1842,7 +1842,7 @@ object Media3TurboEngine {
                 val wants10BitHevc = config.codec == VideoCodecOption.H265 &&
                     config.bitDepth == BitDepthOption.BIT_10 &&
                     hwCaps.supportsHevc10Bit
-                val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo || media.needsHdrToSdrTonemap
+                val sourceIsHdr = probe.sourceIsHdr || media.needsHdrToSdrTonemap
 
                 // 2. Build zero-copy OpenGL video effects only when strictly needed
                 val videoEffects = mutableListOf<Effect>()
@@ -2408,7 +2408,7 @@ object Media3TurboEngine {
         var audioChannels: Int? = fallbackMedia.audioChannels
         var audioSampleRate: Int? = null
         var videoFps: Double? = fallbackMedia.fps
-        var sourceIsHdr: Boolean = fallbackMedia.isHdrVideo
+        var sourceIsHdr: Boolean = fallbackMedia.needsHdrToSdrTonemap
         var sourceIsHlg: Boolean = fallbackMedia.colorTransfer?.lowercase(Locale.US)?.let {
             it.contains("arib-std-b67") || it.contains("hlg")
         } == true

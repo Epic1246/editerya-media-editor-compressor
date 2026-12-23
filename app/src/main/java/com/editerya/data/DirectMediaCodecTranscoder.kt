@@ -39,6 +39,7 @@ import kotlin.math.roundToInt
  * Pure-Kotlin timing, frame-rate cadence, and HDR metadata helpers for [DirectMediaCodecTranscoder].
  */
 internal object DirectTranscodeMath {
+    private const val COLOR_TRANSFER_SDR_VIDEO = 3
     private const val COLOR_TRANSFER_ST2084 = 6
     private const val COLOR_TRANSFER_HLG = 7
     private const val COLOR_STANDARD_BT2020 = 6
@@ -63,7 +64,7 @@ internal object DirectTranscodeMath {
         if (colorTransfer == COLOR_TRANSFER_ST2084 || colorTransfer == COLOR_TRANSFER_HLG) {
             return true
         }
-        if (colorStandard == COLOR_STANDARD_BT2020) {
+        if (colorStandard == COLOR_STANDARD_BT2020 && colorTransfer != COLOR_TRANSFER_SDR_VIDEO) {
             return true
         }
         if (profile != null && !mime.isNullOrBlank()) {
@@ -2851,6 +2852,10 @@ internal object DirectMediaCodecTranscoder {
                         val hasYuvTarget = glExts.contains("GL_EXT_YUV_target")
                         if (hasYuvTarget) {
                             runCatching {
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_MEDIA3).also {
+                                    usesYuvSampler = true
+                                }
+                            }.recoverCatching {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3).also {
                                     usesYuvSampler = true
                                 }
@@ -2933,12 +2938,12 @@ internal object DirectMediaCodecTranscoder {
                         activeColorModeInt = DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
                     }
                     colorStandard == MediaFormat.COLOR_STANDARD_BT2020 &&
+                        colorTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> {
+                        activeColorModeInt = DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
+                    }
+                    colorStandard == MediaFormat.COLOR_STANDARD_BT2020 &&
                         activeColorModeInt == DirectShaderColorMode.TENBIT_SDR_DITHER.glModeInt -> {
-                        activeColorModeInt = if (colorTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
-                            DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
-                        } else {
-                            DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
-                        }
+                        activeColorModeInt = DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
                     }
                 }
             }
@@ -3084,66 +3089,91 @@ internal object DirectMediaCodecTranscoder {
                 }
             """.trimIndent()
 
-            private val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3 = """
-                #version 300 es
-                #extension GL_EXT_YUV_target : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform __samplerExternal2DY2YEXT sTexture;
-                uniform mat3 uYuvToRgbMatrix;
-                uniform vec3 uYuvOffset;
-                uniform int uColorMode;
-                uniform float uPeakNits;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
+            private const val STUDIO_YUV_MAIN_BODY = """
                 void main() {
                     vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
                     vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
                     vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
                     fragColor = vec4(sdr709, 1.0);
                 }
-            """.trimIndent()
+            """
 
-            private val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT = """
-                #version 300 es
-                #extension GL_OES_EGL_image_external_essl3 : enable
-                #extension GL_EXT_YUV_target : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform __samplerExternal2DY2YEXT sTexture;
-                uniform mat3 uYuvToRgbMatrix;
-                uniform vec3 uYuvOffset;
-                uniform int uColorMode;
-                uniform float uPeakNits;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
-                void main() {
-                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
-                    vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
-                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
-                    fragColor = vec4(sdr709, 1.0);
-                }
-            """.trimIndent()
+            // Exact Media3 / Khronos EXT_YUV_target primary variant (required by Qualcomm Adreno & Mali drivers)
+            internal val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_MEDIA3 = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_OES_EGL_image_external : require
+                    #extension GL_EXT_YUV_target : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform __samplerExternal2DY2YEXT sTexture;
+                    uniform mat3 uYuvToRgbMatrix;
+                    uniform vec3 uYuvOffset;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = STUDIO_YUV_MAIN_BODY
+            )
 
-            private val FRAGMENT_SHADER_STUDIO_HDR_OES_ES3 = """
-                #version 300 es
-                #extension GL_OES_EGL_image_external_essl3 : require
-                precision highp float;
-                in vec2 vTextureCoord;
-                uniform samplerExternalOES sTexture;
-                uniform int uColorMode;
-                uniform float uPeakNits;
-                uniform float uDitherStrength;
-                out vec4 fragColor;
-                ${HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS}
-                void main() {
-                    vec3 elecRgb = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
-                    vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
-                    fragColor = vec4(sdr709, 1.0);
-                }
-            """.trimIndent()
+            // Strict ESSL 3.00 variant without GL_OES_EGL_image_external
+            internal val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3 = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_EXT_YUV_target : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform __samplerExternal2DY2YEXT sTexture;
+                    uniform mat3 uYuvToRgbMatrix;
+                    uniform vec3 uYuvOffset;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = STUDIO_YUV_MAIN_BODY
+            )
+
+            // ANGLE / Samsung Xclipse ESSL 3.00 variant
+            internal val FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_OES_EGL_image_external_essl3 : enable
+                    #extension GL_EXT_YUV_target : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform __samplerExternal2DY2YEXT sTexture;
+                    uniform mat3 uYuvToRgbMatrix;
+                    uniform vec3 uYuvOffset;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = STUDIO_YUV_MAIN_BODY
+            )
+
+            internal val FRAGMENT_SHADER_STUDIO_HDR_OES_ES3 = HdrSdrColorScience.buildStudioFragmentShader(
+                header = """
+                    #version 300 es
+                    #extension GL_OES_EGL_image_external_essl3 : require
+                    precision highp float;
+                    in vec2 vTextureCoord;
+                    uniform samplerExternalOES sTexture;
+                    uniform int uColorMode;
+                    uniform float uPeakNits;
+                    uniform float uDitherStrength;
+                    out vec4 fragColor;
+                """,
+                mainBody = """
+                    void main() {
+                        vec3 elecRgb = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
+                        vec3 sdr709 = mapStudioColorToBt709Sdr(elecRgb, uColorMode, uPeakNits, uDitherStrength);
+                        fragColor = vec4(sdr709, 1.0);
+                    }
+                """
+            )
 
             private fun loadShader(shaderType: Int, source: String): Int {
                 val shader = GLES20.glCreateShader(shaderType)
@@ -3161,11 +3191,18 @@ internal object DirectMediaCodecTranscoder {
 
             private fun createProgram(vertexSource: String, fragmentSource: String): Int {
                 val vs = loadShader(GLES20.GL_VERTEX_SHADER, vertexSource)
-                val fs = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+                val fs = try {
+                    loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+                } catch (t: Throwable) {
+                    GLES20.glDeleteShader(vs)
+                    throw t
+                }
                 val program = GLES20.glCreateProgram()
                 GLES20.glAttachShader(program, vs)
                 GLES20.glAttachShader(program, fs)
                 GLES20.glLinkProgram(program)
+                GLES20.glDeleteShader(vs)
+                GLES20.glDeleteShader(fs)
                 val linkStatus = IntArray(1)
                 GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
                 if (linkStatus[0] != GLES20.GL_TRUE) {
@@ -3177,4 +3214,11 @@ internal object DirectMediaCodecTranscoder {
             }
         }
     }
+
+    internal fun studioShaderSourcesForTest(): List<String> = listOf(
+        CodecOutputSurface.FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_MEDIA3,
+        CodecOutputSurface.FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3,
+        CodecOutputSurface.FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT,
+        CodecOutputSurface.FRAGMENT_SHADER_STUDIO_HDR_OES_ES3
+    )
 }
