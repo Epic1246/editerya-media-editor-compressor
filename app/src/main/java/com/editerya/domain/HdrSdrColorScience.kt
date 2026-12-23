@@ -733,9 +733,29 @@ object HdrSdrColorScience {
         }
 
         vec3 mapStudioColorToBt709Sdr(vec3 elecRgb, int mode, float peakNits, float ditherStrength) {
-            if (mode == 0 || mode == 4) {
-                // Standard BT.709 8-bit/10-bit SDR -> BT.709 8-bit SDR (matrix-locked, optional IGN dither)
+            if (mode == 0) {
+                // Standard 8-bit SDR -> 8-bit SDR passthrough (optional IGN dither)
                 return applyTriangularDither(elecRgb, ditherStrength);
+            }
+            if (mode == 4) {
+                // Non-HDR 10-bit SDR -> 8-bit BT.709 SDR perceptual vibrancy preservation:
+                // Compensates for 10-bit OLED wide-gamut / contrast loss when down-converting to
+                // 8-bit Rec.709 while protecting blacks, skin tones, and bright highlights.
+                vec3 lin10 = vec3(bt709EotfScalar(elecRgb.r), bt709EotfScalar(elecRgb.g), bt709EotfScalar(elecRgb.b));
+                float y10 = clamp(dot(lin10, LUMA_709), 0.0, 1.0);
+                if (y10 > 1e-5) {
+                    float yPow = pow(y10, 1.07);
+                    float yOut = clamp((yPow * 1.10) / (1.0 + 0.10 * yPow), 0.0, 1.0);
+                    lin10 *= (yOut / y10);
+                    float satWeight = 1.0 - smoothstep(0.75, 1.0, yOut);
+                    float satGain = 1.0 + 0.18 * satWeight;
+                    lin10 = max(vec3(0.0), vec3(yOut) + (lin10 - vec3(yOut)) * satGain);
+                    float hi10 = max(lin10.r, max(lin10.g, lin10.b));
+                    if (hi10 > 1.0) {
+                        lin10 /= hi10;
+                    }
+                }
+                return applyTriangularDither(bt709OetfRgb(lin10), ditherStrength);
             }
             if (mode == 3) {
                 // Wide-gamut BT.2020 SDR (BT.709 transfer) -> BT.709 SDR

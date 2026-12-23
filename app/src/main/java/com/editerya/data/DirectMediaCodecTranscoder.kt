@@ -618,11 +618,14 @@ internal object DirectMediaCodecTranscoder {
             }
             add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
         } else if (sourceIs10Bit) {
-            add(DirectVideoPipelineKind.PURE_YUV_TO_SDR8)
+            // Non-HDR 10-bit -> 8-bit: run Studio Perceptual 10-Bit Vibrancy Preservation (mode == 4)
+            // + our own exact BT.709 Limited NV12 packer -> COLOR_FormatYUV420Flexible FIRST
+            // (preserving 10-bit OLED richness inside 8-bit Rec.709 while bypassing OEM BT.601 CSC).
             if (canUseNv12Packing) {
                 add(DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE)
             }
             add(DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE)
+            add(DirectVideoPipelineKind.PURE_YUV_TO_SDR8)
         } else {
             if (isSameCodedSize) {
                 add(DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE)
@@ -1635,7 +1638,7 @@ internal object DirectMediaCodecTranscoder {
                 pipeline == DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
 
             // 6. Wire Surface / Offscreen GPU / Pure-YUV Image bridge + start encoder
-            val targetDataSpace = if (jobCtx.wants10BitHevc) {
+            val yuvSurfaceDataSpace = if (jobCtx.wants10BitHevc) {
                 NativeTurboYuv.resolveDataSpace(
                     colorStandard = jobCtx.effectiveColorStandard,
                     colorTransfer = jobCtx.effectiveColorTransfer,
@@ -1648,6 +1651,22 @@ internal object DirectMediaCodecTranscoder {
                     colorRange = MediaFormat.COLOR_RANGE_LIMITED
                 )
             }
+            // OpenGL ES fragment shaders ALWAYS write full-range [0.0..1.0] RGB into RGBA8/RGBA1010102
+            // surfaces, so ANativeWindow dataspace for GPU Surface input MUST specify RANGE_FULL while
+            // MediaFormat.KEY_COLOR_RANGE = LIMITED instructs the hardware encoder to emit Limited YUV.
+            val rgbSurfaceDataSpace = if (jobCtx.wants10BitHevc) {
+                NativeTurboYuv.resolveDataSpace(
+                    colorStandard = jobCtx.effectiveColorStandard,
+                    colorTransfer = jobCtx.effectiveColorTransfer,
+                    colorRange = MediaFormat.COLOR_RANGE_FULL
+                )
+            } else {
+                NativeTurboYuv.resolveDataSpace(
+                    colorStandard = outputSdrStandard,
+                    colorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                    colorRange = MediaFormat.COLOR_RANGE_FULL
+                )
+            }
 
             var decoderTargetSurface: Surface? = null
             var isUsingYuvGpuSampler = false
@@ -1656,18 +1675,18 @@ internal object DirectMediaCodecTranscoder {
                 DirectVideoPipelineKind.DIRECT_SURFACE_TO_SURFACE -> {
                     val encSurf = encoder.createInputSurface()
                     directEncoderSurface = encSurf
-                    NativeTurboYuv.setSurfaceDataSpace(encSurf, targetDataSpace)
+                    NativeTurboYuv.setSurfaceDataSpace(encSurf, yuvSurfaceDataSpace)
                     encoder.start()
                     decoderTargetSurface = encSurf
                 }
                 DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE -> {
                     val encSurf = encoder.createInputSurface()
-                    NativeTurboYuv.setSurfaceDataSpace(encSurf, targetDataSpace)
                     val needsEs3Context = used10BitSurface || jobCtx.shaderColorMode != DirectShaderColorMode.PASSTHROUGH_8BIT
                     val inSurf = CodecInputSurface(
                         surface = encSurf,
                         use10BitEgl = used10BitSurface,
-                        useEs3Context = needsEs3Context
+                        useEs3Context = needsEs3Context,
+                        surfaceDataSpace = rgbSurfaceDataSpace
                     )
                     eglInputSurface = inSurf
                     inSurf.makeCurrent()
@@ -2672,7 +2691,9 @@ internal object DirectMediaCodecTranscoder {
                         null,
                         MediaCodec.CONFIGURE_FLAG_ENCODE
                     )
-                    val is10BitEglSurface = attempt.colorFormat == COLOR_FORMAT_32BIT_ABGR2101010
+                    val is10BitEglSurface = attempt.colorFormat == COLOR_FORMAT_32BIT_ABGR2101010 ||
+                        (attempt.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                     return Triple(codec, is10BitEglSurface, false)
                 } catch (t: Throwable) {
                     lastErr = t
@@ -3150,7 +3171,8 @@ internal object DirectMediaCodecTranscoder {
     private class CodecInputSurface(
         private val surface: Surface,
         private val use10BitEgl: Boolean = false,
-        private val useEs3Context: Boolean = use10BitEgl
+        private val useEs3Context: Boolean = use10BitEgl,
+        private val surfaceDataSpace: Int? = null
     ) {
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -3195,6 +3217,11 @@ internal object DirectMediaCodecTranscoder {
                         0
                     )
                     require(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL window surface" }
+                }
+                // MUST be called AFTER eglCreateWindowSurface(..., {EGL_NONE}), because Android
+                // libEGL resets ANativeWindow dataspace to HAL_DATASPACE_UNKNOWN during window creation!
+                if (surfaceDataSpace != null) {
+                    NativeTurboYuv.setSurfaceDataSpace(surface, surfaceDataSpace)
                 }
             } catch (t: Throwable) {
                 runCatching { release() }

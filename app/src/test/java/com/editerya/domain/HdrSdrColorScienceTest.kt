@@ -233,7 +233,9 @@ class HdrSdrColorScienceTest {
         assertEquals(1.0f, fg, 1e-4f)
         assertEquals(1.0f, fb, 1e-4f)
 
-        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("mode == 0 || mode == 4"))
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("if (mode == 0)"))
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("if (mode == 4)"))
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("pow(y10, 1.07)"))
         assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("bt709OetfRgb"))
         assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("0.50 * y2020 + 0.50 * m2020"))
         assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("pow(y7c, 1.06)"))

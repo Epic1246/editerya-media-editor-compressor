@@ -543,13 +543,14 @@ class DirectMediaCodecTranscoderTest {
         )
 
         // 3. Non-HDR 10-bit BT.709 SDR (like El Camino) -> 8-bit H.264/H.265:
-        //    Pure-YUV NEON P010->YUV420 FIRST (identical to FFmpeg), then Offscreen Exact BT.709 NV12 Flexible,
-        //    then explicit-dataspace Surface fallback — NEVER opaque BT.601 RGB->YUV!
+        //    Offscreen Studio Perceptual 10-Bit Vibrancy Preservation (mode == 4) -> Exact BT.709 Limited NV12
+        //    -> COLOR_FormatYUV420Flexible FIRST (preserving 10-bit vibrancy inside 8-bit while bypassing OEM BT.601 CSC),
+        //    then explicit-dataspace Surface fallback, then pure-YUV NEON fallback.
         assertEquals(
             listOf(
-                DirectVideoPipelineKind.PURE_YUV_TO_SDR8,
                 DirectVideoPipelineKind.GPU_STUDIO_TO_NV12_FLEXIBLE,
-                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE
+                DirectVideoPipelineKind.GPU_SURFACE_WITH_DATASPACE,
+                DirectVideoPipelineKind.PURE_YUV_TO_SDR8
             ),
             DirectMediaCodecTranscoder.resolvePipelineCascade(
                 wants10BitHevc = false,
