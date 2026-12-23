@@ -245,15 +245,10 @@ object Media3CompatibilityAdvisor {
     fun resolveSafeAudioConvertChannels(
         sourceChannels: Int?,
         targetBitrateKbps: Int
-    ): Int? {
-        val ch = sourceChannels ?: return null
-        if (ch <= 2) return null
-        return when {
-            targetBitrateKbps <= 192 -> 2
-            ch > 6 -> 6
-            else -> null
-        }
-    }
+    ): Int? = FfmpegMath.resolveSafeAacTargetChannels(
+        sourceChannels = sourceChannels,
+        targetBitrateKbps = targetBitrateKbps
+    )
 
     /**
      * Quick chip choices offered in the Turbo Audio-Only recovery picker, mirroring

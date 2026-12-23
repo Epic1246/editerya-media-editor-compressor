@@ -252,6 +252,14 @@ object HdrKeyframePeakAnalyzer {
                     val outIdx = dec.dequeueOutputBuffer(info, DECODE_TIMEOUT_US)
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val outFmt = dec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                            val tr = runCatching { outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+                            // If the decoder silently tone-mapped PQ -> SDR for byte-buffer output,
+                            // abort pre-scan so SDR white (235/255) is never misread as 10,000-nit PQ.
+                            if (tr == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                                return null
+                            }
+                        }
                         if (outFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
                             val cr = runCatching { outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
                             if (cr == MediaFormat.COLOR_RANGE_FULL) isFullRange = true
@@ -302,6 +310,11 @@ object HdrKeyframePeakAnalyzer {
         val stepY = max(4, h / 68)
         val isP010 = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && image.format == IMAGE_FORMAT_YCBCR_P010) ||
             (pixelStride >= 2 && image.format != ImageFormat.YUV_420_888)
+        // On Android 12+ (API 31+), byte-buffer decoders that downgrade 10-bit PQ to 8-bit YUV_420_888
+        // frequently tone-map to SDR; ignore non-P010 frames so peakNits is never poisoned to 4000 nits.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isP010) {
+            return 0L
+        }
         val limit = buf.limit()
         var samples = 0L
 

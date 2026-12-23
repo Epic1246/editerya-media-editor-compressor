@@ -2849,9 +2849,6 @@ internal object DirectMediaCodecTranscoder {
                     wantsStudioColorShader -> {
                         val glExts = runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
                         val hasYuvTarget = glExts.contains("GL_EXT_YUV_target")
-                        val needsRawYuvForHdrOrGamut = shaderColorMode == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709 ||
-                            shaderColorMode == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709 ||
-                            shaderColorMode == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
                         if (hasYuvTarget) {
                             runCatching {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3).also {
@@ -2861,25 +2858,13 @@ internal object DirectMediaCodecTranscoder {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_ALT).also {
                                     usesYuvSampler = true
                                 }
-                            }.getOrElse { err ->
-                                if (needsRawYuvForHdrOrGamut) {
-                                    // NEVER apply HDR PQ/HLG/BT.2020 shader on top of samplerExternalOES
-                                    // (driver already tone-maps/converts OES RGB -> causes severe double tone-mapping).
-                                    throw UnsupportedOperationException(
-                                        "GL_EXT_YUV_target compile/link failed; delegating HDR->SDR to Media3 OpenGL",
-                                        err
-                                    )
-                                }
+                            }.getOrElse {
                                 usesYuvSampler = false
-                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
                             }
-                        } else if (needsRawYuvForHdrOrGamut) {
-                            throw UnsupportedOperationException(
-                                "GL_EXT_YUV_target unavailable; delegating HDR->SDR to Media3 OpenGL"
-                            )
                         } else {
                             usesYuvSampler = false
-                            createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
+                            createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
                         }
                     }
                     use10BitEgl -> {

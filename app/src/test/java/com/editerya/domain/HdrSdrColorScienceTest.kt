@@ -59,10 +59,10 @@ class HdrSdrColorScienceTest {
         assertEquals(0.0, out[1], 1e-6)
         assertEquals(0.0, out[2], 1e-6)
 
-        // 2) Deep shadow (~2 nits PQ ≈ 0.181) remains deep rich shadow (< 45/255), never milky grey
+        // 2) Deep shadow (~2 nits PQ ≈ 0.181) remains deep rich shadow (< 0.06 under exact BT.709 OETF), never milky grey
         val pq2Nit = HdrSdrColorScience.pqOetfFromNits(2.0)
         HdrSdrColorScience.mapHdrElectricalToSdrBt709(pq2Nit, pq2Nit, pq2Nit, isHlg = false, peakNits = 1000.0, outRgb = out)
-        assertTrue("2-nit shadow must stay deep (<0.18), got ${out[0]}", out[0] in 0.01..0.18)
+        assertTrue("2-nit shadow must stay deep (<0.07), got ${out[0]}", out[0] in 0.01..0.07)
 
         // 3) Reference diffuse white (203 nits, PQ ≈ 0.581) maps brightly around 0.85..0.95 (NOT 0.66 grey!)
         val pq203Nit = HdrSdrColorScience.pqOetfFromNits(203.0)
@@ -234,9 +234,20 @@ class HdrSdrColorScienceTest {
         assertEquals(1.0f, fb, 1e-4f)
 
         assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("mode == 0 || mode == 4"))
-        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("srgbDisplayOetfRgb"))
-        assertEquals(0.0, HdrSdrColorScience.srgbDisplayOetfChannel(0.0), 1e-6)
-        assertEquals(1.0, HdrSdrColorScience.srgbDisplayOetfChannel(1.0), 1e-5)
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("bt709OetfRgb"))
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("0.50 * y2020 + 0.50 * m2020"))
+        assertTrue(HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("pow(y7c, 1.06)"))
+        assertTrue(!HdrSdrColorScience.STUDIO_HDR_TO_SDR_GLSL_FUNCTIONS.contains("srgbDisplayOetfRgb"))
+        assertEquals(0.0, HdrSdrColorScience.bt709OetfChannel(0.0), 1e-6)
+        assertEquals(0.045, HdrSdrColorScience.bt709OetfChannel(0.01), 1e-4)
+        assertEquals(1.0, HdrSdrColorScience.bt709OetfChannel(1.0), 1e-5)
+
+        // Wide-gamut BT.2020 SDR neutral ramp maps identically back to exact BT.709 OETF without milky shadow lift
+        val wgOut = DoubleArray(3)
+        HdrSdrColorScience.mapWideGamutSdrToBt709(0.045, 0.045, 0.045, wgOut)
+        assertEquals(0.045, wgOut[0], 0.005)
+        assertEquals(wgOut[0], wgOut[1], 1e-4)
+        assertEquals(wgOut[1], wgOut[2], 1e-4)
     }
 
     @Test
