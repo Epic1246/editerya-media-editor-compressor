@@ -447,4 +447,42 @@ class DirectMediaCodecTranscoderTest {
         // Last-resort OES fallback
         assertTrue(shaders[3].contains("uniform samplerExternalOES sTexture;"))
     }
+
+    @Test
+    fun tenBitPassthroughShadersUseYuvSamplerWithoutEotfRoundTripAndDistinctModeId() {
+        // Every DirectShaderColorMode must carry a distinct glModeInt (PASSTHROUGH_10BIT_HDR must never collide with PASSTHROUGH_8BIT)
+        val allModes = DirectShaderColorMode.values()
+        assertEquals(allModes.size, allModes.map { it.glModeInt }.toSet().size)
+        assertTrue(
+            DirectShaderColorMode.PASSTHROUGH_10BIT_HDR.glModeInt != DirectShaderColorMode.PASSTHROUGH_8BIT.glModeInt
+        )
+
+        val tenBitShaders = DirectMediaCodecTranscoder.tenBitPassthroughShaderSourcesForTest()
+        assertEquals(3, tenBitShaders.size)
+        for ((idx, shader) in tenBitShaders.withIndex()) {
+            assertTrue(
+                "10-bit passthrough shader #$idx must start at byte 0 with '#version 300 es'",
+                shader.startsWith("#version 300 es\n")
+            )
+            assertTrue(
+                "10-bit passthrough shader #$idx must require GL_EXT_YUV_target",
+                shader.contains("#extension GL_EXT_YUV_target : require")
+            )
+            assertTrue(
+                "10-bit passthrough shader #$idx must use __samplerExternal2DY2YEXT",
+                shader.contains("uniform __samplerExternal2DY2YEXT sTexture;")
+            )
+            assertTrue(
+                "10-bit passthrough shader #$idx must apply uYuvToRgbMatrix * (srcYuv - uYuvOffset)",
+                shader.contains("uYuvToRgbMatrix * (srcYuv - uYuvOffset)")
+            )
+            assertFalse(
+                "10-bit passthrough shader #$idx must NOT invoke HDR->SDR tone-mapping",
+                shader.contains("mapStudioColorToBt709Sdr") || shader.contains("pqEotf") || shader.contains("hlgEotf")
+            )
+        }
+        assertTrue(tenBitShaders[0].contains("#extension GL_OES_EGL_image_external : require"))
+        assertFalse(tenBitShaders[1].contains("GL_OES_EGL_image_external"))
+        assertTrue(tenBitShaders[2].contains("#extension GL_OES_EGL_image_external_essl3 : enable"))
+    }
 }

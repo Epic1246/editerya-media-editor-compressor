@@ -1,6 +1,8 @@
 package com.editerya.data
 
 import android.content.Context
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.editerya.R
@@ -1199,6 +1201,105 @@ class Media3TurboEngineTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun tenBitHevcRoutingLevelColorMetadataAndLinearRestoreShaderPreventColorCorruption() {
+        // 1. 10-bit HEVC with RGBA1010102 surface routes to DirectMediaCodec Tier 1 unless Hardsub is active
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = true,
+                sourceIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = false,
+                supportsDirect10BitSurface = true
+            )
+        )
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = true,
+                sourceIsHdr = false,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = false,
+                supportsDirect10BitSurface = true
+            )
+        )
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectColorPipeline(
+                wants10BitHevc = true,
+                sourceIsHdr = true,
+                sourceIsWideGamutSdr = false,
+                sourceIs10Bit = true,
+                hasHardsubOverlay = true,
+                supportsDirect10BitSurface = true
+            )
+        )
+
+        // 2. HEVC Main10 spec levels are capped cleanly by resolution/FPS (never forcing Level 6.2)
+        val hevcLevel62 = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel62
+        assertEquals(
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4,
+            Media3TurboEngine.resolveSafeHevc10Level(1920, 1080, 30, hevcLevel62)
+        )
+        assertEquals(
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41,
+            Media3TurboEngine.resolveSafeHevc10Level(1920, 1080, 60, hevcLevel62)
+        )
+        assertEquals(
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5,
+            Media3TurboEngine.resolveSafeHevc10Level(3840, 2160, 30, hevcLevel62)
+        )
+        assertEquals(
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51,
+            Media3TurboEngine.resolveSafeHevc10Level(3840, 2160, 60, hevcLevel62)
+        )
+        assertEquals(null, Media3TurboEngine.resolveSafeHevc10Level(1920, 1080, 30, -1))
+
+        // 3. resolveSourceColorMetadata recovers full HDR10 PQ + 25-byte CTA-861.3 static info from MediaInfo
+        val emptyProbe = SourceTrackProbe(null, 12.0, null, null, null, 2, 48_000, 24.0)
+        val hdr10Media = sampleMedia(
+            width = 3840,
+            height = 2160,
+            durationSec = 12.0,
+            fps = 24.0,
+            pixFmt = "yuv420p10le"
+        ).copy(
+            videoCodec = "hevc",
+            colorSpace = "bt2020nc",
+            colorPrimaries = "bt2020",
+            colorTransfer = "smpte2084",
+            colorRange = "tv",
+            hdrMasterDisplay = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)",
+            hdrMaxCll = "1000,300"
+        )
+        val resolvedHdr10 = Media3TurboEngine.resolveSourceColorMetadata(hdr10Media, emptyProbe)
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, resolvedHdr10.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_ST2084, resolvedHdr10.colorTransfer)
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, resolvedHdr10.colorRange)
+        assertEquals(25, resolvedHdr10.hdrStaticInfo?.size)
+
+        // 10-bit BT.709 SDR (like bundled El Camino) keeps BT.709 + SDR_VIDEO + LIMITED without HDR static info
+        val tenBitSdrMedia = hdr10Media.copy(
+            colorSpace = "bt709",
+            colorPrimaries = "bt709",
+            colorTransfer = "bt709",
+            hdrMasterDisplay = null,
+            hdrMaxCll = null
+        )
+        val resolvedSdr10 = Media3TurboEngine.resolveSourceColorMetadata(tenBitSdrMedia, emptyProbe)
+        assertEquals(MediaFormat.COLOR_STANDARD_BT709, resolvedSdr10.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, resolvedSdr10.colorTransfer)
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, resolvedSdr10.colorRange)
+        assertEquals(null, resolvedSdr10.hdrStaticInfo)
+
+        // 4. Media3HdrSdrRestoreGlEffect MUST operate strictly in WORKING_COLOR_SPACE_LINEAR
+        //    (never double-gamma pow(..., 2.2) and never double-OETF bt709Oetf before FinalShaderProgramWrapper)
+        val restoreShader = Media3TurboEngine.media3HdrSdrRestoreFragmentShaderForTest()
+        assertFalse("Must NOT apply pow(..., 2.2) to Media3 linear pixels", restoreShader.contains("vec3(2.2)"))
+        assertFalse("Must NOT apply bt709Oetf before Media3 FinalShaderProgramWrapper", restoreShader.contains("bt709Oetf"))
+        assertTrue("Must output linear optical RGB to Media3", restoreShader.contains("gl_FragColor = vec4(lin, src.a);"))
     }
 }
 

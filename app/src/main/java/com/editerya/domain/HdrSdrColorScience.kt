@@ -130,6 +130,76 @@ object HdrSdrColorScience {
 
     // Android ICU4C-safe regexes (no unescaped curly braces)
     private val MASTER_DISPLAY_LUM_REGEX = Regex("L\\((\\d+),(\\d+)\\)")
+    private val MASTER_DISPLAY_G_REGEX = Regex("G\\((\\d+),(\\d+)\\)")
+    private val MASTER_DISPLAY_B_REGEX = Regex("B\\((\\d+),(\\d+)\\)")
+    private val MASTER_DISPLAY_R_REGEX = Regex("R\\((\\d+),(\\d+)\\)")
+    private val MASTER_DISPLAY_WP_REGEX = Regex("WP\\((\\d+),(\\d+)\\)")
+
+    /**
+     * Encodes FFmpeg/x265 mastering display (`G(gx,gy)B(bx,by)R(rx,ry)WP(wx,wy)L(max,min)`) and
+     * MaxCLL/MaxFALL (`maxCll,maxFall`) strings into the exact 25-byte CTA-861.3 Static Metadata
+     * Descriptor Type 1 format expected by Android `MediaFormat.KEY_HDR_STATIC_INFO` (little-endian:
+     * byte 0 = 0x00, followed by R, G, B, WP chromaticities in 0.00002 units, maxMasteringLum in
+     * 1 cd/m^2, minMasteringLum in 0.0001 cd/m^2, MaxCLL in 1 cd/m^2, MaxFALL in 1 cd/m^2).
+     * Returns `null` if neither mastering display nor MaxCLL metadata is available.
+     */
+    fun buildHdr10StaticInfoBytes(
+        hdrMasterDisplay: String?,
+        hdrMaxCll: String?
+    ): ByteArray? {
+        val rawMaster = hdrMasterDisplay?.trim().orEmpty()
+        val rawCll = hdrMaxCll?.trim().orEmpty()
+        if (rawMaster.isEmpty() && rawCll.isEmpty()) return null
+
+        val rMatch = MASTER_DISPLAY_R_REGEX.find(rawMaster)
+        val gMatch = MASTER_DISPLAY_G_REGEX.find(rawMaster)
+        val bMatch = MASTER_DISPLAY_B_REGEX.find(rawMaster)
+        val wpMatch = MASTER_DISPLAY_WP_REGEX.find(rawMaster)
+        val lumMatch = MASTER_DISPLAY_LUM_REGEX.find(rawMaster)
+
+        val cllParts = rawCll.split(',')
+        val maxCll = cllParts.getOrNull(0)?.trim()?.toIntOrNull()?.coerceIn(0, 65535) ?: 0
+        val maxFall = cllParts.getOrNull(1)?.trim()?.toIntOrNull()?.coerceIn(0, 65535) ?: 0
+
+        val hasMaster = rMatch != null && gMatch != null && bMatch != null && wpMatch != null && lumMatch != null
+        if (!hasMaster && maxCll <= 0 && maxFall <= 0) return null
+
+        // Default to standard Display P3-D65 mastering primaries (in 0.00002 units) if only MaxCLL exists
+        val rx = rMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 50000) ?: 34000
+        val ry = rMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 50000) ?: 16000
+        val gx = gMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 50000) ?: 13250
+        val gy = gMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 50000) ?: 34500
+        val bx = bMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 50000) ?: 7500
+        val by = bMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 50000) ?: 3000
+        val wx = wpMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 50000) ?: 15635
+        val wy = wpMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 50000) ?: 16450
+        val maxMasterNits = lumMatch?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?.let { (it / 10_000L).toInt().coerceIn(0, 65535) }
+            ?: if (maxCll > 0) maxCll.coerceIn(1000, 4000) else 1000
+        val minMasterScaled = lumMatch?.groupValues?.getOrNull(2)?.toLongOrNull()
+            ?.toInt()?.coerceIn(0, 65535)
+            ?: 50 // 0.005 nits
+
+        val out = ByteArray(25)
+        fun putLeShort(offset: Int, value: Int) {
+            out[offset] = (value and 0xFF).toByte()
+            out[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        }
+        out[0] = 0 // Static Metadata Type 1
+        putLeShort(1, rx)
+        putLeShort(3, ry)
+        putLeShort(5, gx)
+        putLeShort(7, gy)
+        putLeShort(9, bx)
+        putLeShort(11, by)
+        putLeShort(13, wx)
+        putLeShort(15, wy)
+        putLeShort(17, maxMasterNits)
+        putLeShort(19, minMasterScaled)
+        putLeShort(21, maxCll)
+        putLeShort(23, maxFall)
+        return out
+    }
 
     /**
      * Resolves a calibrated source peak luminance (in nits) from probed HDR10 static metadata.
@@ -543,6 +613,16 @@ object HdrSdrColorScience {
         1.1689f, 1.1689f, 1.1689f,
         0.0000f, -0.2141f, 2.1207f,
         1.7998f, -0.5350f, 0.0000f
+    )
+    val BT601_FULL_RANGE_YUV_TO_RGB = floatArrayOf(
+        1.0000f, 1.0000f, 1.0000f,
+        0.0000f, -0.3441f, 1.7720f,
+        1.4020f, -0.7141f, 0.0000f
+    )
+    val BT601_LIMITED_RANGE_YUV_TO_RGB = floatArrayOf(
+        1.1689f, 1.1689f, 1.1689f,
+        0.0000f, -0.3929f, 2.0231f,
+        1.6007f, -0.8153f, 0.0000f
     )
 
     /**

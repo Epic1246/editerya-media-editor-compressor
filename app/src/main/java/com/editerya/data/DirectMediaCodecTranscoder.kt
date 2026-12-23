@@ -472,11 +472,11 @@ data class AudioPreTranscodeResult(
 
 internal enum class DirectShaderColorMode(val glModeInt: Int) {
     PASSTHROUGH_8BIT(0),
-    PASSTHROUGH_10BIT_HDR(0),
     HDR_PQ_TO_SDR_BT709(1),
     HDR_HLG_TO_SDR_BT709(2),
     WIDE_GAMUT_BT2020_SDR_TO_BT709(3),
-    TENBIT_SDR_DITHER(4)
+    TENBIT_SDR_DITHER(4),
+    PASSTHROUGH_10BIT_HDR(5)
 }
 
 data class DirectTranscodeRequest(
@@ -503,12 +503,17 @@ data class DirectTranscodeRequest(
     val hdrEncoderName: String? = null,
     val highestAvcHighLevel: Int = -1,
     val highestHevcMainLevel: Int = -1,
+    val highestHevc10Level: Int = -1,
     val vbrFallbackBitrateBps: Int = videoBitrateBps,
     val sourceIsHdr: Boolean = false,
     val sourceIs10Bit: Boolean = false,
     val sourceIsWideGamutSdr: Boolean = false,
     val sourceIsHlg: Boolean = false,
     val sourceColorRangeFull: Boolean = false,
+    val sourceColorStandard: Int? = null,
+    val sourceColorTransfer: Int? = null,
+    val sourceColorRange: Int? = null,
+    val sourceHdrStaticInfo: ByteArray? = null,
     val hdrPeakNits: Double = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS,
     val preEncodedAudioFile: File? = null,
     val preEncodedSharedBaselineUs: Long? = null,
@@ -529,7 +534,8 @@ data class DirectTranscodeRequest(
  *
  * Mirrors the exact minimal MediaFormat architecture used by standalone Android MediaCodec
  * compressors while supporting:
- * - True 10-bit HEVC Main10 / Main10HDR10 encoding via EGL ES 3.0 RGBA1010102 + COLOR_Format32bitABGR2101010
+ * - True 10-bit HEVC Main10 / Main10HDR10 encoding via `GL_EXT_YUV_target` (`__samplerExternal2DY2YEXT`)
+ *   + EGL ES 3.0 RGBA1010102 (`EGL_NONE` encoder surface attribs) + `COLOR_Format32bitABGR2101010`
  * - Studio ITU-R BT.2390-9 OpenGL ES 3.0 HDR->SDR + BT.2020->BT.709 tone-mapping & triangular dithering
  * - Audio-First AAC pre-transcoding & verification (failing fast at 0% if source audio is unreadable)
  * - Strict monotonic PTS sanitization for FFmpeg lossless-cut clips
@@ -540,9 +546,6 @@ internal object DirectMediaCodecTranscoder {
     private const val TIMEOUT_US = 10_000L
     private const val EGL_RECORDABLE_ANDROID = 0x3142
     private const val EGL_OPENGL_ES3_BIT = 0x0040
-    private const val EGL_GL_COLORSPACE_KHR = 0x309D
-    private const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
-    private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
     private const val COLOR_FORMAT_32BIT_ABGR2101010 = 0x7F00AAA2
     const val ERROR_HDR_NEEDS_OPENGL = "DIRECT_HDR_NEEDS_OPENGL"
 
@@ -808,7 +811,11 @@ internal object DirectMediaCodecTranscoder {
         videoOnlyFile: File,
         audioFile: File,
         outputFile: File,
-        cancelFlag: AtomicBoolean
+        cancelFlag: AtomicBoolean,
+        fallbackColorStandard: Int? = null,
+        fallbackColorTransfer: Int? = null,
+        fallbackColorRange: Int? = null,
+        fallbackHdrStaticInfo: ByteArray? = null
     ): Boolean {
         var vExt: MediaExtractor? = null
         var aExt: MediaExtractor? = null
@@ -824,6 +831,22 @@ internal object DirectMediaCodecTranscoder {
             val vIdx = findTrackIndex(videoExtractor, "video/")
             if (vIdx < 0) return false
             val vFmt = videoExtractor.getTrackFormat(vIdx)
+            if (fallbackColorStandard != null && !vFmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                runCatching { vFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, fallbackColorStandard) }
+            }
+            if (fallbackColorTransfer != null && !vFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                runCatching { vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, fallbackColorTransfer) }
+            }
+            if (fallbackColorRange != null && !vFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                runCatching { vFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, fallbackColorRange) }
+            }
+            if (fallbackHdrStaticInfo != null && fallbackHdrStaticInfo.size >= 25 &&
+                !vFmt.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+            ) {
+                runCatching {
+                    vFmt.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(fallbackHdrStaticInfo.copyOf()))
+                }
+            }
             val rotation = if (vFmt.containsKey(MediaFormat.KEY_ROTATION)) {
                 runCatching { vFmt.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
             } else 0
@@ -963,22 +986,63 @@ internal object DirectMediaCodecTranscoder {
                 )
 
             // Resolve color pipeline:
-            // - 10-bit HEVC on HDR requires Android 13+ RGBA1010102 surface (else hand off to Media3 HDR).
+            // - 10-bit HEVC uses true 10-bit RGBA1010102 + GL_EXT_YUV_target (__samplerExternal2DY2YEXT)
+            //   passthrough with exact source YUV->RGB matrix (BT.2020/BT.709/BT.601), EGL_NONE encoder
+            //   surface attribs (never overriding Limited range to Full!), and complete colr/HDR10 tags.
             // - 8-bit SDR from 10-bit HDR (PQ/HLG) or wide-gamut BT.2020 SDR runs directly through our
             //   own Studio ITU-R BT.2390-9 OpenGL ES 3.0 shader (bypassing both OEM decoder tone-map
             //   no-ops AND Media3's dim sdrMax=500 / green-channel-.y shader bugs!).
+            val inColorStandard = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+            } else null
             val inColorTransfer = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                 runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
             } else null
             val inColorRange = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
                 runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
             } else null
+            val inHdrStaticInfoBytes = if (inVideoFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                runCatching {
+                    inVideoFormat.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.let { buf ->
+                        val dup = buf.duplicate()
+                        dup.rewind()
+                        ByteArray(dup.remaining()).also { dup.get(it) }
+                    }
+                }.getOrNull()?.takeIf { it.size >= 25 }
+            } else null
+
             val inputIsHdr = DirectTranscodeMath.isMediaFormatHdr(inVideoFormat) || request.sourceIsHdr
-            val inputIsHlg = inColorTransfer == MediaFormat.COLOR_TRANSFER_HLG || request.sourceIsHlg
-            val inputRangeFull = inColorRange == MediaFormat.COLOR_RANGE_FULL || request.sourceColorRangeFull
+            val inputIsHlg = inColorTransfer == MediaFormat.COLOR_TRANSFER_HLG ||
+                request.sourceColorTransfer == MediaFormat.COLOR_TRANSFER_HLG ||
+                request.sourceIsHlg
+            val inputRangeFull = when {
+                inColorRange == MediaFormat.COLOR_RANGE_FULL -> true
+                inColorRange == MediaFormat.COLOR_RANGE_LIMITED -> false
+                request.sourceColorRange == MediaFormat.COLOR_RANGE_FULL -> true
+                request.sourceColorRange == MediaFormat.COLOR_RANGE_LIMITED -> false
+                else -> request.sourceColorRangeFull
+            }
+            val effectiveColorStandard = inColorStandard
+                ?: request.sourceColorStandard
+                ?: when {
+                    inputIsHdr || request.sourceIsWideGamutSdr -> MediaFormat.COLOR_STANDARD_BT2020
+                    else -> MediaFormat.COLOR_STANDARD_BT709
+                }
+            val effectiveColorTransfer = inColorTransfer
+                ?: request.sourceColorTransfer
+                ?: when {
+                    inputIsHlg -> MediaFormat.COLOR_TRANSFER_HLG
+                    inputIsHdr -> MediaFormat.COLOR_TRANSFER_ST2084
+                    else -> MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                }
+            val effectiveColorRange = inColorRange
+                ?: request.sourceColorRange
+                ?: if (inputRangeFull) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED
+            val effectiveHdrStaticInfo = inHdrStaticInfoBytes ?: request.sourceHdrStaticInfo
+
             val wants10BitHevc = request.wants10BitHevc &&
                 request.videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
-            val canUse10BitSurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            val canUse10BitSurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 request.supportsAbgr2101010
 
             if (wants10BitHevc && inputIsHdr && !canUse10BitSurface) {
@@ -986,7 +1050,7 @@ internal object DirectMediaCodecTranscoder {
                     success = false,
                     isUnsupportedFormat = false,
                     errorCodeName = ERROR_HDR_NEEDS_OPENGL,
-                    errorDetail = "10-bit HDR source requires 10-bit surface / Media3 OpenGL HDR pipeline",
+                    errorDetail = "10-bit HDR source requires Android 12+ RGBA1010102 surface",
                     elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                 )
             }
@@ -1198,8 +1262,13 @@ internal object DirectMediaCodecTranscoder {
                 inputIsHdr = inputIsHdr,
                 sourceIs10Bit = request.sourceIs10Bit,
                 sourceIsWideGamutSdr = request.sourceIsWideGamutSdr,
+                resolvedColorStandard = effectiveColorStandard,
+                resolvedColorTransfer = effectiveColorTransfer,
+                resolvedColorRange = effectiveColorRange,
+                resolvedHdrStaticInfo = effectiveHdrStaticInfo,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
+                highestHevc10Level = request.highestHevc10Level,
                 vbrFallbackBitrateBps = pass2VbrFallbackBitrateBps,
                 iFrameIntervalSec = request.iFrameIntervalSec,
                 isTargetSizeMode = request.isTargetSizeMode,
@@ -1211,11 +1280,13 @@ internal object DirectMediaCodecTranscoder {
 
             val needsEs3Context = used10BitSurface || shaderColorMode != DirectShaderColorMode.PASSTHROUGH_8BIT
             val encoderSurface = encoder.createInputSurface()
+            // Encoder input surfaces MUST always use EGL_NONE window attributes (never
+            // EGL_GL_COLORSPACE_BT2020_PQ_EXT / HLG_EXT, which Media3 GlUtil documents overrides
+            // MediaFormat COLOR_RANGE_LIMITED to FULL range and corrupts HDR contrast/blacks).
             val inSurf = CodecInputSurface(
                 surface = encoderSurface,
                 use10BitEgl = used10BitSurface,
-                useEs3Context = needsEs3Context,
-                colorTransfer = if (used10BitSurface) inColorTransfer else null
+                useEs3Context = needsEs3Context
             )
             inputSurface = inSurf
             inSurf.makeCurrent()
@@ -1242,11 +1313,26 @@ internal object DirectMediaCodecTranscoder {
                 sourceCodedHeight = srcCodedH,
                 use10BitEgl = used10BitSurface,
                 shaderColorMode = shaderColorMode,
+                initialColorStandard = effectiveColorStandard,
                 isFullColorRange = inputRangeFull,
                 hdrPeakNits = request.hdrPeakNits.toFloat(),
-                ditherStrength = ditherStrength
+                ditherStrength = ditherStrength,
+                eglGlVersion = inSurf.activeGlVersion
             )
             outputSurface = outSurf
+
+            // For 10-bit HDR passthrough, GL_EXT_YUV_target (__samplerExternal2DY2YEXT) is
+            // mandatory: sampling P010 BT.2020 HDR via samplerExternalOES corrupts colors through
+            // implicit driver BT.601/709 or 8-bit SDR conversion.
+            if (wants10BitHevc && inputIsHdr && !outSurf.isUsingYuvSampler) {
+                return Media3TurboResult(
+                    success = false,
+                    isUnsupportedFormat = false,
+                    errorCodeName = ERROR_HDR_NEEDS_OPENGL,
+                    errorDetail = "10-bit HDR passthrough requires GL_EXT_YUV_target YUV sampling",
+                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                )
+            }
 
             // Clear KEY_ROTATION on decoder input format so SurfaceTexture does NOT auto-rotate
             // decoded frames into the raw coded encW x encH surface before MediaMuxer applies
@@ -1255,10 +1341,87 @@ internal object DirectMediaCodecTranscoder {
                 runCatching { inVideoFormat.setInteger(MediaFormat.KEY_ROTATION, 0) }
             }
 
-            val decoder = MediaCodec.createDecoderByType(inVideoMime)
+            // If GPU lacks GL_EXT_YUV_target on HDR -> 8-bit SDR, NEVER run PQ/HLG EOTF on top of
+            // driver-converted samplerExternalOES RGB (causes double tone-mapping / crushed colors).
+            // Instead request API 31+ hardware decoder SDR tone-mapping and verify acceptance.
+            val needsDecoderSdrToneMap = !wants10BitHevc && inputIsHdr && !outSurf.isUsingYuvSampler
+            val isDolbyVision = inVideoMime.equals("video/dolby-vision", ignoreCase = true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                when {
+                    needsDecoderSdrToneMap -> {
+                        runCatching {
+                            inVideoFormat.setInteger(
+                                MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                                MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                            )
+                        }
+                    }
+                    isDolbyVision && wants10BitHevc -> {
+                        runCatching {
+                            inVideoFormat.setInteger(
+                                MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                                MediaFormat.COLOR_TRANSFER_HLG
+                            )
+                        }
+                    }
+                    isDolbyVision && !wants10BitHevc -> {
+                        runCatching {
+                            inVideoFormat.setInteger(
+                                MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                                MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                            )
+                        }
+                    }
+                }
+            } else if (needsDecoderSdrToneMap) {
+                return Media3TurboResult(
+                    success = false,
+                    isUnsupportedFormat = false,
+                    errorCodeName = ERROR_HDR_NEEDS_OPENGL,
+                    errorDetail = "HDR->SDR requires GL_EXT_YUV_target or API 31+ decoder tone-mapping",
+                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                )
+            }
+
+            val decoder = if (isDolbyVision) {
+                runCatching { MediaCodec.createDecoderByType(inVideoMime) }
+                    .getOrElse {
+                        // Fall back cleanly to HEVC Main 10 base layer for Dolby Vision Profile 8.1/8.4/7
+                        inVideoFormat.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC)
+                        MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    }
+            } else {
+                MediaCodec.createDecoderByType(inVideoMime)
+            }
             videoDecoder = decoder
             decoder.configure(inVideoFormat, outSurf.surface, null, 0)
+
+            var decoderAcceptedSdrToneMap = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (needsDecoderSdrToneMap || (isDolbyVision && !wants10BitHevc))
+            ) {
+                decoderAcceptedSdrToneMap = runCatching {
+                    val decInFmt = decoder.inputFormat
+                    decInFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST) &&
+                        decInFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST) == MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                }.getOrDefault(false)
+                if (decoderAcceptedSdrToneMap) {
+                    outSurf.switchToPassthroughSdr()
+                } else if (needsDecoderSdrToneMap) {
+                    return Media3TurboResult(
+                        success = false,
+                        isUnsupportedFormat = false,
+                        errorCodeName = ERROR_HDR_NEEDS_OPENGL,
+                        errorDetail = "Decoder rejected KEY_COLOR_TRANSFER_REQUEST SDR tone-mapping",
+                        elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                    )
+                }
+            }
             decoder.start()
+
+            var runtimeDecStandard: Int? = null
+            var runtimeDecTransfer: Int? = null
+            var runtimeDecRange: Int? = null
 
             // 5. Initialize MediaMuxer with orientation hint
             if (request.outputFile.exists()) {
@@ -1358,7 +1521,36 @@ internal object DirectMediaCodecTranscoder {
                         encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
                                 val muxVideoFormat = encoder.outputFormat
-                                if (!wants10BitHevc) {
+                                if (wants10BitHevc) {
+                                    // Guarantee MP4 colr + mdcv/clli atoms are ALWAYS written on 10-bit
+                                    // HEVC outputs even when hardware encoders omit color keys from
+                                    // encoder.outputFormat (preventing players from rendering BT.2020
+                                    // PQ/HLG as washed-out BT.709 SDR!).
+                                    val finalStd = runtimeDecStandard ?: effectiveColorStandard
+                                    val finalTrc = runtimeDecTransfer ?: effectiveColorTransfer
+                                    val finalRng = runtimeDecRange ?: effectiveColorRange
+                                    if (!muxVideoFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                                        runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, finalStd) }
+                                    }
+                                    if (!muxVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                        runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, finalTrc) }
+                                    }
+                                    if (!muxVideoFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                                        runCatching { muxVideoFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, finalRng) }
+                                    }
+                                    if (finalTrc == MediaFormat.COLOR_TRANSFER_ST2084 &&
+                                        effectiveHdrStaticInfo != null &&
+                                        effectiveHdrStaticInfo.size >= 25 &&
+                                        !muxVideoFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+                                    ) {
+                                        runCatching {
+                                            muxVideoFormat.setByteBuffer(
+                                                MediaFormat.KEY_HDR_STATIC_INFO,
+                                                ByteBuffer.wrap(effectiveHdrStaticInfo.copyOf())
+                                            )
+                                        }
+                                    }
+                                } else {
                                     val forceBt709 = inputIsHdr || request.sourceIsWideGamutSdr || request.sourceIs10Bit
                                     if (forceBt709) {
                                         // Studio ES 3.0 shader always outputs exact BT.709 Limited SDR
@@ -1537,9 +1729,9 @@ internal object DirectMediaCodecTranscoder {
                             drainEncoder(endOfStream = false)
                         }
                     } else if (decStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        // Sync exact bitstream color transfer (PQ vs HLG), standard (BT.2020 vs BT.709),
-                        // and range (Limited vs Full) detected by the hardware decoder into our Studio
-                        // ES 3.0 GPU tone-mapping shader.
+                        // Sync exact bitstream color transfer (PQ vs HLG vs SDR), standard (BT.2020
+                        // vs BT.709 vs BT.601), and range (Limited vs Full) detected by the hardware
+                        // decoder into both our ES 3.0 GPU shader and 10-bit mux fallback tags.
                         val decFmt = decoder.outputFormat
                         val decTransfer = if (decFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                             runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
@@ -1550,11 +1742,16 @@ internal object DirectMediaCodecTranscoder {
                         val decRange = if (decFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
                             runCatching { decFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
                         } else null
-                        outSurf.updateRuntimeColorParams(
-                            colorTransfer = decTransfer,
-                            colorStandard = decStandard,
-                            colorRange = decRange
-                        )
+                        if (decStandard != null && decStandard > 0) runtimeDecStandard = decStandard
+                        if (decTransfer != null && decTransfer > 0) runtimeDecTransfer = decTransfer
+                        if (decRange != null && decRange > 0) runtimeDecRange = decRange
+                        if (!decoderAcceptedSdrToneMap) {
+                            outSurf.updateRuntimeColorParams(
+                                colorTransfer = decTransfer,
+                                colorStandard = decStandard,
+                                colorRange = decRange
+                            )
+                        }
                         drainEncoder(endOfStream = false)
                     } else if (decStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         drainEncoder(endOfStream = false)
@@ -1720,8 +1917,7 @@ internal object DirectMediaCodecTranscoder {
             val cIn = CodecInputSurface(
                 surface = encSurface,
                 use10BitEgl = false,
-                useEs3Context = false,
-                colorTransfer = null
+                useEs3Context = false
             )
             inSurf = cIn
             cIn.makeCurrent()
@@ -1736,7 +1932,8 @@ internal object DirectMediaCodecTranscoder {
                 shaderColorMode = DirectShaderColorMode.PASSTHROUGH_8BIT,
                 isFullColorRange = false,
                 hdrPeakNits = 1000f,
-                ditherStrength = 0f
+                ditherStrength = 0f,
+                eglGlVersion = cIn.activeGlVersion
             )
             outSurf = cOut
 
@@ -1949,8 +2146,13 @@ internal object DirectMediaCodecTranscoder {
         inputIsHdr: Boolean,
         sourceIs10Bit: Boolean = false,
         sourceIsWideGamutSdr: Boolean = false,
+        resolvedColorStandard: Int? = null,
+        resolvedColorTransfer: Int? = null,
+        resolvedColorRange: Int? = null,
+        resolvedHdrStaticInfo: ByteArray? = null,
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
+        highestHevc10Level: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps,
         iFrameIntervalSec: Int = 2,
         isTargetSizeMode: Boolean = false,
@@ -2021,7 +2223,31 @@ internal object DirectMediaCodecTranscoder {
                     }
                 }
                 if (wants10BitHevc) {
-                    copyColorMetadata(this, includeHdrStaticInfo = true)
+                    // Always stamp complete, explicit colorimetry so the hardware RGB->P010 CSC
+                    // uses the exact matrix (BT.2020 vs BT.709 vs BT.601) and range (Limited vs Full)
+                    // even when the source container omitted colr tags.
+                    val targetStd = resolvedColorStandard
+                        ?: if (inputIsHdr || sourceIsWideGamutSdr) MediaFormat.COLOR_STANDARD_BT2020
+                        else MediaFormat.COLOR_STANDARD_BT709
+                    val targetTrc = resolvedColorTransfer
+                        ?: if (inputIsHdr) MediaFormat.COLOR_TRANSFER_ST2084
+                        else MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                    val targetRng = resolvedColorRange ?: MediaFormat.COLOR_RANGE_LIMITED
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, targetStd)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, targetTrc)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, targetRng)
+                    if (targetTrc == MediaFormat.COLOR_TRANSFER_ST2084) {
+                        if (resolvedHdrStaticInfo != null && resolvedHdrStaticInfo.size >= 25) {
+                            runCatching {
+                                setByteBuffer(
+                                    MediaFormat.KEY_HDR_STATIC_INFO,
+                                    ByteBuffer.wrap(resolvedHdrStaticInfo.copyOf())
+                                )
+                            }
+                        } else {
+                            copyColorMetadata(this, includeHdrStaticInfo = true)
+                        }
+                    }
                 } else if (inputIsHdr || sourceIsWideGamutSdr || sourceIs10Bit) {
                     // Studio OpenGL ES 3.0 BT.2390 HDR->SDR / BT.2020->BT.709 / 10-bit->8-bit
                     // ALWAYS outputs exact BT.709 Limited SDR regardless of target resolution
@@ -2069,37 +2295,56 @@ internal object DirectMediaCodecTranscoder {
         }
 
         if (wants10BitHevc) {
-            val inTransfer = if (sourceFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+            val effectiveTransfer = resolvedColorTransfer ?: if (sourceFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                 runCatching { sourceFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
             } else null
-            val primaryProfile = if (inTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+            val primaryProfile = if (effectiveTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
                 MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
             } else {
                 MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
             }
-            val attempts = buildList<Triple<Int?, Int, Boolean>> {
+            val safeHevc10Level = Media3TurboEngine.resolveSafeHevc10Level(
+                width = width,
+                height = height,
+                fps = fps,
+                highestHevc10Level = highestHevc10Level
+            )
+            data class TenBitAttempt(
+                val bitrateMode: Int?,
+                val profile: Int,
+                val level: Int?,
+                val surf10: Boolean
+            )
+            val attempts = buildList {
                 if (allow10BitSurface) {
-                    if (useCbr) add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, primaryProfile, true))
-                    add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, primaryProfile, true))
-                    add(Triple(null, primaryProfile, true))
+                    if (useCbr) add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, primaryProfile, safeHevc10Level, true))
+                    if (useCbr) add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, primaryProfile, null, true))
+                    add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, primaryProfile, safeHevc10Level, true))
+                    add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, primaryProfile, null, true))
+                    add(TenBitAttempt(null, primaryProfile, null, true))
                     if (primaryProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10) {
-                        add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, true))
-                        add(Triple(null, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, true))
+                        add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, true))
+                        add(TenBitAttempt(null, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, true))
                     }
                 }
                 // For 10-bit SDR sources (or devices accepting Main10 with standard Surface), try Main10
                 if (!inputIsHdr) {
-                    if (useCbr) add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
-                    add(Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
-                    add(Triple(null, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
+                    if (useCbr) add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, safeHevc10Level, false))
+                    add(TenBitAttempt(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, false))
+                    add(TenBitAttempt(null, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, null, false))
                 }
             }
             var lastErr: Throwable? = null
-            for ((bm, prof, surf10) in attempts) {
+            for (attempt in attempts) {
                 val codec = openCodec()
                 try {
-                    codec.configure(buildFormat(bm, prof, null, surf10), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    return Triple(codec, surf10, false)
+                    codec.configure(
+                        buildFormat(attempt.bitrateMode, attempt.profile, attempt.level, attempt.surf10),
+                        null,
+                        null,
+                        MediaCodec.CONFIGURE_FLAG_ENCODE
+                    )
+                    return Triple(codec, attempt.surf10, false)
                 } catch (t: Throwable) {
                     lastErr = t
                     runCatching { codec.release() }
@@ -2572,17 +2817,22 @@ internal object DirectMediaCodecTranscoder {
 
     /**
      * EGL14 window surface wrapping MediaCodec's input Surface for zero-copy GPU frame delivery.
-     * Supports both 8-bit ES 2.0 surfaces and 10-bit ES 3.0 RGBA1010102 (+ BT.2020 PQ/HLG) surfaces.
+     * Supports both 8-bit ES 2.0/3.0 surfaces and 10-bit ES 3.0 RGBA1010102 surfaces.
+     *
+     * Always passes `EGL_NONE` window surface attributes to `eglCreateWindowSurface`: per Media3
+     * `GlUtil.java`, setting `EGL_GL_COLORSPACE_BT2020_PQ_EXT` / `HLG_EXT` on a MediaCodec encoder
+     * input surface overrides `COLOR_RANGE_LIMITED` to FULL range and washes out blacks/contrast.
      */
     private class CodecInputSurface(
         private val surface: Surface,
         private val use10BitEgl: Boolean = false,
-        private val useEs3Context: Boolean = use10BitEgl,
-        private val colorTransfer: Int? = null
+        private val useEs3Context: Boolean = use10BitEgl
     ) {
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+        var activeGlVersion: Int = 2
+            private set
 
         init {
             try {
@@ -2607,44 +2857,24 @@ internal object DirectMediaCodecTranscoder {
                         0
                     )
                     require(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGL context" }
+                    activeGlVersion = 2
                     eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg2, surface, intArrayOf(EGL14.EGL_NONE), 0)
                     require(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL window surface" }
                 } else {
                     require(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGL context" }
-                    val surfaceAttribs = buildWindowSurfaceAttribs(eglDisplay, use10BitEgl, colorTransfer)
-                    eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, surface, surfaceAttribs, 0)
-                    if (eglSurface == EGL14.EGL_NO_SURFACE && surfaceAttribs.size > 1) {
-                        eglSurface = EGL14.eglCreateWindowSurface(
-                            eglDisplay,
-                            config,
-                            surface,
-                            intArrayOf(EGL14.EGL_NONE),
-                            0
-                        )
-                    }
+                    activeGlVersion = glVersion
+                    eglSurface = EGL14.eglCreateWindowSurface(
+                        eglDisplay,
+                        config,
+                        surface,
+                        intArrayOf(EGL14.EGL_NONE),
+                        0
+                    )
                     require(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL window surface" }
                 }
             } catch (t: Throwable) {
                 runCatching { release() }
                 throw t
-            }
-        }
-
-        private fun buildWindowSurfaceAttribs(
-            display: EGLDisplay,
-            wants10Bit: Boolean,
-            transfer: Int?
-        ): IntArray {
-            if (!wants10Bit || transfer == null) return intArrayOf(EGL14.EGL_NONE)
-            val extensions = runCatching { EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS) }.getOrNull().orEmpty()
-            return when {
-                transfer == MediaFormat.COLOR_TRANSFER_ST2084 &&
-                    extensions.contains("EGL_EXT_gl_colorspace_bt2020_pq") ->
-                    intArrayOf(EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL14.EGL_NONE)
-                transfer == MediaFormat.COLOR_TRANSFER_HLG &&
-                    extensions.contains("EGL_EXT_gl_colorspace_bt2020_hlg") ->
-                    intArrayOf(EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_HLG_EXT, EGL14.EGL_NONE)
-                else -> intArrayOf(EGL14.EGL_NONE)
             }
         }
 
@@ -2656,33 +2886,58 @@ internal object DirectMediaCodecTranscoder {
             val configs = arrayOfNulls<EGLConfig>(1)
             val numConfigs = IntArray(1)
             if (wants10Bit) {
-                val tenBitRecordable = intArrayOf(
-                    EGL14.EGL_RED_SIZE, 10,
-                    EGL14.EGL_GREEN_SIZE, 10,
-                    EGL14.EGL_BLUE_SIZE, 10,
-                    EGL14.EGL_ALPHA_SIZE, 2,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-                    EGL_RECORDABLE_ANDROID, 1,
-                    EGL14.EGL_NONE
+                val tenBitCandidates = listOf(
+                    intArrayOf(
+                        EGL14.EGL_RED_SIZE, 10,
+                        EGL14.EGL_GREEN_SIZE, 10,
+                        EGL14.EGL_BLUE_SIZE, 10,
+                        EGL14.EGL_ALPHA_SIZE, 2,
+                        EGL14.EGL_DEPTH_SIZE, 0,
+                        EGL14.EGL_STENCIL_SIZE, 0,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                        EGL_RECORDABLE_ANDROID, 1,
+                        EGL14.EGL_NONE
+                    ),
+                    intArrayOf(
+                        EGL14.EGL_RED_SIZE, 10,
+                        EGL14.EGL_GREEN_SIZE, 10,
+                        EGL14.EGL_BLUE_SIZE, 10,
+                        EGL14.EGL_ALPHA_SIZE, 2,
+                        EGL14.EGL_DEPTH_SIZE, 0,
+                        EGL14.EGL_STENCIL_SIZE, 0,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                        EGL14.EGL_NONE
+                    ),
+                    intArrayOf(
+                        EGL14.EGL_RED_SIZE, 10,
+                        EGL14.EGL_GREEN_SIZE, 10,
+                        EGL14.EGL_BLUE_SIZE, 10,
+                        EGL14.EGL_ALPHA_SIZE, 2,
+                        EGL14.EGL_DEPTH_SIZE, 0,
+                        EGL14.EGL_STENCIL_SIZE, 0,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL_RECORDABLE_ANDROID, 1,
+                        EGL14.EGL_NONE
+                    ),
+                    intArrayOf(
+                        EGL14.EGL_RED_SIZE, 10,
+                        EGL14.EGL_GREEN_SIZE, 10,
+                        EGL14.EGL_BLUE_SIZE, 10,
+                        EGL14.EGL_ALPHA_SIZE, 2,
+                        EGL14.EGL_DEPTH_SIZE, 0,
+                        EGL14.EGL_STENCIL_SIZE, 0,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_NONE
+                    )
                 )
-                if (EGL14.eglChooseConfig(display, tenBitRecordable, 0, configs, 0, configs.size, numConfigs, 0) &&
-                    numConfigs[0] > 0 && configs[0] != null
-                ) {
-                    return configs[0]!! to 3
-                }
-                val tenBitPlain = intArrayOf(
-                    EGL14.EGL_RED_SIZE, 10,
-                    EGL14.EGL_GREEN_SIZE, 10,
-                    EGL14.EGL_BLUE_SIZE, 10,
-                    EGL14.EGL_ALPHA_SIZE, 2,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-                    EGL14.EGL_NONE
-                )
-                require(
-                    EGL14.eglChooseConfig(display, tenBitPlain, 0, configs, 0, configs.size, numConfigs, 0) &&
+                for (attribs in tenBitCandidates) {
+                    if (EGL14.eglChooseConfig(display, attribs, 0, configs, 0, configs.size, numConfigs, 0) &&
                         numConfigs[0] > 0 && configs[0] != null
-                ) { "Unable to choose 10-bit RGBA1010102 EGLConfig" }
-                return configs[0]!! to 3
+                    ) {
+                        return configs[0]!! to 3
+                    }
+                }
+                throw IllegalArgumentException("Unable to choose 10-bit RGBA1010102 EGLConfig")
             }
             if (wantsEs3) {
                 val es3Recordable = intArrayOf(
@@ -2690,6 +2945,8 @@ internal object DirectMediaCodecTranscoder {
                     EGL14.EGL_GREEN_SIZE, 8,
                     EGL14.EGL_BLUE_SIZE, 8,
                     EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_DEPTH_SIZE, 0,
+                    EGL14.EGL_STENCIL_SIZE, 0,
                     EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                     EGL_RECORDABLE_ANDROID, 1,
                     EGL14.EGL_NONE
@@ -2704,6 +2961,8 @@ internal object DirectMediaCodecTranscoder {
                     EGL14.EGL_GREEN_SIZE, 8,
                     EGL14.EGL_BLUE_SIZE, 8,
                     EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_DEPTH_SIZE, 0,
+                    EGL14.EGL_STENCIL_SIZE, 0,
                     EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                     EGL14.EGL_NONE
                 )
@@ -2718,6 +2977,8 @@ internal object DirectMediaCodecTranscoder {
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
                 EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, 0,
+                EGL14.EGL_STENCIL_SIZE, 0,
                 EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
                 EGL_RECORDABLE_ANDROID, 1,
                 EGL14.EGL_NONE
@@ -2732,6 +2993,8 @@ internal object DirectMediaCodecTranscoder {
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
                 EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, 0,
+                EGL14.EGL_STENCIL_SIZE, 0,
                 EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
                 EGL14.EGL_NONE
             )
@@ -2771,7 +3034,11 @@ internal object DirectMediaCodecTranscoder {
 
     /**
      * External OES SurfaceTexture receiver + OpenGL ES 2.0/3.0 quad renderer with dedicated Looper
-     * thread and Studio ITU-R BT.2390-9 HDR->SDR / BT.2020->BT.709 tone-mapping + IGN dithering.
+     * thread. Handles BOTH:
+     * - 10-bit HEVC passthrough (`PASSTHROUGH_10BIT_HDR`) via `__samplerExternal2DY2YEXT`
+     *   (`GL_EXT_YUV_target`) + exact BT.2020/BT.709/BT.601 YUV->RGB matrix directly into
+     *   `RGBA1010102` (zero EOTF/OETF round-trip, never invoking broken `samplerExternalOES` on HDR).
+     * - 8-bit SDR Studio ITU-R BT.2390-9 HDR->SDR / BT.2020->BT.709 tone-mapping + IGN dithering.
      */
     private class CodecOutputSurface(
         width: Int,
@@ -2780,9 +3047,11 @@ internal object DirectMediaCodecTranscoder {
         private val sourceCodedHeight: Int = height,
         use10BitEgl: Boolean = false,
         shaderColorMode: DirectShaderColorMode = DirectShaderColorMode.PASSTHROUGH_8BIT,
+        initialColorStandard: Int = MediaFormat.COLOR_STANDARD_BT709,
         isFullColorRange: Boolean = false,
         private val hdrPeakNits: Float = HdrSdrColorScience.DEFAULT_HDR_PEAK_NITS.toFloat(),
-        private val ditherStrength: Float = 1.0f
+        private val ditherStrength: Float = 1.0f,
+        private val eglGlVersion: Int = 3
     ) : SurfaceTexture.OnFrameAvailableListener {
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         private val frameSyncObject = Object()
@@ -2812,6 +3081,12 @@ internal object DirectMediaCodecTranscoder {
         private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
         private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
+        private val isTenBitPassthrough: Boolean =
+            shaderColorMode == DirectShaderColorMode.PASSTHROUGH_10BIT_HDR
+
+        @Volatile
+        private var activeColorStandard: Int = initialColorStandard
+
         @Volatile
         private var activeColorModeInt: Int = shaderColorMode.glModeInt
 
@@ -2819,18 +3094,20 @@ internal object DirectMediaCodecTranscoder {
         private var activeFullRange: Boolean = isFullColorRange
 
         private var usesYuvSampler: Boolean = false
+        val isUsingYuvSampler: Boolean get() = usesYuvSampler
+
         private var program: Int = 0
         private var textureId: Int = 0
-        private val mvpMatrixHandle: Int
-        private val stMatrixHandle: Int
-        private val positionHandle: Int
-        private val textureHandle: Int
-        private val texSamplerHandle: Int
-        private val yuvMatrixHandle: Int
-        private val yuvOffsetHandle: Int
-        private val colorModeHandle: Int
-        private val peakNitsHandle: Int
-        private val ditherStrengthHandle: Int
+        private var mvpMatrixHandle: Int = -1
+        private var stMatrixHandle: Int = -1
+        private var positionHandle: Int = -1
+        private var textureHandle: Int = -1
+        private var texSamplerHandle: Int = -1
+        private var yuvMatrixHandle: Int = -1
+        private var yuvOffsetHandle: Int = -1
+        private var colorModeHandle: Int = -1
+        private var peakNitsHandle: Int = -1
+        private var ditherStrengthHandle: Int = -1
 
         private val surfaceTexture: SurfaceTexture
         val surface: Surface
@@ -2845,11 +3122,44 @@ internal object DirectMediaCodecTranscoder {
                     shaderColorMode == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709 ||
                     shaderColorMode == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709 ||
                     shaderColorMode == DirectShaderColorMode.TENBIT_SDR_DITHER
+                val isHdrToneMapMode = shaderColorMode == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709 ||
+                    shaderColorMode == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709
+                val glExts = if (eglGlVersion >= 3) {
+                    runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
+                } else ""
+                val hasYuvTarget = eglGlVersion >= 3 && glExts.contains("GL_EXT_YUV_target")
 
                 createdProgram = when {
+                    isTenBitPassthrough -> {
+                        if (hasYuvTarget) {
+                            runCatching {
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH_MEDIA3).also {
+                                    usesYuvSampler = true
+                                }
+                            }.recoverCatching {
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH).also {
+                                    usesYuvSampler = true
+                                }
+                            }.recoverCatching {
+                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH_ALT).also {
+                                    usesYuvSampler = true
+                                }
+                            }.getOrElse {
+                                usesYuvSampler = false
+                                runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
+                                    .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
+                            }
+                        } else {
+                            usesYuvSampler = false
+                            if (eglGlVersion >= 3) {
+                                runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
+                                    .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
+                            } else {
+                                createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+                            }
+                        }
+                    }
                     wantsStudioColorShader -> {
-                        val glExts = runCatching { GLES20.glGetString(GLES20.GL_EXTENSIONS) }.getOrNull().orEmpty()
-                        val hasYuvTarget = glExts.contains("GL_EXT_YUV_target")
                         if (hasYuvTarget) {
                             runCatching {
                                 createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_MEDIA3).also {
@@ -2865,30 +3175,20 @@ internal object DirectMediaCodecTranscoder {
                                 }
                             }.getOrElse {
                                 usesYuvSampler = false
-                                createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
+                                compileNonYuvStudioFallback(isHdrToneMapMode)
                             }
                         } else {
                             usesYuvSampler = false
-                            createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3)
+                            compileNonYuvStudioFallback(isHdrToneMapMode)
                         }
                     }
-                    use10BitEgl -> {
+                    use10BitEgl && eglGlVersion >= 3 -> {
                         runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
                             .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
                     }
                     else -> createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
                 }
-                program = createdProgram
-                positionHandle = GLES20.glGetAttribLocation(program, "aPosition")
-                textureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
-                mvpMatrixHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
-                stMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
-                texSamplerHandle = GLES20.glGetUniformLocation(program, "sTexture")
-                yuvMatrixHandle = GLES20.glGetUniformLocation(program, "uYuvToRgbMatrix")
-                yuvOffsetHandle = GLES20.glGetUniformLocation(program, "uYuvOffset")
-                colorModeHandle = GLES20.glGetUniformLocation(program, "uColorMode")
-                peakNitsHandle = GLES20.glGetUniformLocation(program, "uPeakNits")
-                ditherStrengthHandle = GLES20.glGetUniformLocation(program, "uDitherStrength")
+                bindProgramHandles(createdProgram)
 
                 val textures = IntArray(1)
                 GLES20.glGenTextures(1, textures, 0)
@@ -2922,13 +3222,76 @@ internal object DirectMediaCodecTranscoder {
             }
         }
 
+        /**
+         * When `GL_EXT_YUV_target` is unavailable:
+         * - For HDR PQ/HLG tone-mapping, NEVER run PQ/HLG EOTF on top of driver-converted
+         *   `samplerExternalOES` RGB (causes double tone-mapping / crushed colors). Compile clean
+         *   passthrough so the caller routes HDR through API 31+ `KEY_COLOR_TRANSFER_REQUEST` or
+         *   defers to Media3 OpenGL.
+         * - For non-HDR 10-bit SDR / wide-gamut BT.2020 SDR on ES 3.0+, use the OES studio shader
+         *   or clean ES 2.0 passthrough if context fell back to ES 2.0.
+         */
+        private fun compileNonYuvStudioFallback(isHdrToneMapMode: Boolean): Int {
+            if (isHdrToneMapMode || eglGlVersion < 3) {
+                return if (eglGlVersion >= 3) {
+                    runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3) }
+                        .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
+                } else {
+                    createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+                }
+            }
+            return runCatching { createProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_STUDIO_HDR_OES_ES3) }
+                .getOrElse { createProgram(VERTEX_SHADER, FRAGMENT_SHADER) }
+        }
+
+        private fun bindProgramHandles(prog: Int) {
+            program = prog
+            positionHandle = GLES20.glGetAttribLocation(program, "aPosition")
+            textureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
+            mvpMatrixHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
+            stMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
+            texSamplerHandle = GLES20.glGetUniformLocation(program, "sTexture")
+            yuvMatrixHandle = GLES20.glGetUniformLocation(program, "uYuvToRgbMatrix")
+            yuvOffsetHandle = GLES20.glGetUniformLocation(program, "uYuvOffset")
+            colorModeHandle = GLES20.glGetUniformLocation(program, "uColorMode")
+            peakNitsHandle = GLES20.glGetUniformLocation(program, "uPeakNits")
+            ditherStrengthHandle = GLES20.glGetUniformLocation(program, "uDitherStrength")
+        }
+
+        /**
+         * Switches to neutral BT.709 Limited SDR passthrough once the hardware decoder confirms
+         * `KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO` (e.g. Dolby Vision -> SDR or
+         * no-`GL_EXT_YUV_target` HDR -> SDR), avoiding double tone-mapping.
+         */
+        fun switchToPassthroughSdr() {
+            activeColorModeInt = DirectShaderColorMode.PASSTHROUGH_8BIT.glModeInt
+            activeColorStandard = MediaFormat.COLOR_STANDARD_BT709
+            activeFullRange = false
+        }
+
         fun updateRuntimeColorParams(
             colorTransfer: Int?,
             colorStandard: Int? = null,
             colorRange: Int? = null
         ) {
-            // Upgrade dynamically whenever the hardware decoder's SPS/VUI parser reveals true HDR
-            // (PQ / HLG) or wide-gamut BT.2020 on a 10-bit stream whose container omitted color tags.
+            if (colorStandard == MediaFormat.COLOR_STANDARD_BT2020 ||
+                colorStandard == MediaFormat.COLOR_STANDARD_BT709 ||
+                colorStandard == MediaFormat.COLOR_STANDARD_BT601_NTSC ||
+                colorStandard == MediaFormat.COLOR_STANDARD_BT601_PAL
+            ) {
+                activeColorStandard = colorStandard
+            }
+            if (colorRange == MediaFormat.COLOR_RANGE_FULL) {
+                activeFullRange = true
+            } else if (colorRange == MediaFormat.COLOR_RANGE_LIMITED) {
+                activeFullRange = false
+            }
+
+            // 10-bit HEVC passthrough only updates matrix standard & range; never mutates mode.
+            if (isTenBitPassthrough) return
+
+            // Upgrade or safely correct 8-bit studio shader mode when hardware decoder SPS/VUI
+            // reports the real bitstream transfer & primaries.
             if (activeColorModeInt != DirectShaderColorMode.PASSTHROUGH_8BIT.glModeInt) {
                 when {
                     colorTransfer == MediaFormat.COLOR_TRANSFER_HLG -> {
@@ -2941,16 +3304,16 @@ internal object DirectMediaCodecTranscoder {
                         colorTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> {
                         activeColorModeInt = DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
                     }
+                    colorTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO &&
+                        colorStandard != null &&
+                        colorStandard != MediaFormat.COLOR_STANDARD_BT2020 -> {
+                        activeColorModeInt = DirectShaderColorMode.TENBIT_SDR_DITHER.glModeInt
+                    }
                     colorStandard == MediaFormat.COLOR_STANDARD_BT2020 &&
                         activeColorModeInt == DirectShaderColorMode.TENBIT_SDR_DITHER.glModeInt -> {
                         activeColorModeInt = DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt
                     }
                 }
-            }
-            if (colorRange == MediaFormat.COLOR_RANGE_FULL) {
-                activeFullRange = true
-            } else if (colorRange == MediaFormat.COLOR_RANGE_LIMITED) {
-                activeFullRange = false
             }
         }
 
@@ -2992,20 +3355,30 @@ internal object DirectMediaCodecTranscoder {
             }
 
             if (usesYuvSampler && yuvMatrixHandle >= 0) {
-                val isBt2020Mode = activeColorModeInt == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt ||
-                    activeColorModeInt == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt ||
-                    activeColorModeInt == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
+                val useBt2020 = if (isTenBitPassthrough) {
+                    activeColorStandard == MediaFormat.COLOR_STANDARD_BT2020
+                } else {
+                    activeColorModeInt == DirectShaderColorMode.HDR_PQ_TO_SDR_BT709.glModeInt ||
+                        activeColorModeInt == DirectShaderColorMode.HDR_HLG_TO_SDR_BT709.glModeInt ||
+                        activeColorModeInt == DirectShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709.glModeInt
+                }
+                val useBt601 = !useBt2020 && (
+                    activeColorStandard == MediaFormat.COLOR_STANDARD_BT601_NTSC ||
+                        activeColorStandard == MediaFormat.COLOR_STANDARD_BT601_PAL
+                    )
                 val matrix = when {
-                    isBt2020Mode && activeFullRange -> HdrSdrColorScience.BT2020_FULL_RANGE_YUV_TO_RGB
-                    isBt2020Mode -> HdrSdrColorScience.BT2020_LIMITED_RANGE_YUV_TO_RGB
+                    useBt2020 && activeFullRange -> HdrSdrColorScience.BT2020_FULL_RANGE_YUV_TO_RGB
+                    useBt2020 -> HdrSdrColorScience.BT2020_LIMITED_RANGE_YUV_TO_RGB
+                    useBt601 && activeFullRange -> HdrSdrColorScience.BT601_FULL_RANGE_YUV_TO_RGB
+                    useBt601 -> HdrSdrColorScience.BT601_LIMITED_RANGE_YUV_TO_RGB
                     activeFullRange -> HdrSdrColorScience.BT709_FULL_RANGE_YUV_TO_RGB
                     else -> HdrSdrColorScience.BT709_LIMITED_RANGE_YUV_TO_RGB
                 }
                 GLES20.glUniformMatrix3fv(yuvMatrixHandle, 1, false, matrix, 0)
                 if (yuvOffsetHandle >= 0) {
-                    val yOff = if (activeFullRange) 0.0f else (64.0f / 1023.0f)
-                    val uvOff = 512.0f / 1023.0f
-                    GLES20.glUniform3f(yuvOffsetHandle, yOff, uvOff, uvOff)
+                    // Exact Media3 / ITU-R BT.2020 & BT.709 10-bit/8-bit offsets (64/1024 = 0.0625, 512/1024 = 0.5)
+                    val yOff = if (activeFullRange) 0.0f else 0.0625f
+                    GLES20.glUniform3f(yuvOffsetHandle, yOff, 0.5f, 0.5f)
                 }
             }
             if (colorModeHandle >= 0) {
@@ -3088,6 +3461,58 @@ internal object DirectMediaCodecTranscoder {
                     fragColor = texture(sTexture, vTextureCoord);
                 }
             """.trimIndent()
+
+            // Pure 10-bit YUV->RGB passthrough shaders (zero EOTF/OETF round-trip) for 10-bit HEVC
+            // HDR10 PQ / HLG / BT.2020 / BT.709 into RGBA1010102 encoder surfaces.
+            internal val FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH_MEDIA3 = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external : require
+                #extension GL_EXT_YUV_target : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform __samplerExternal2DY2YEXT sTexture;
+                uniform mat3 uYuvToRgbMatrix;
+                uniform vec3 uYuvOffset;
+                out vec4 fragColor;
+                void main() {
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
+                    vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    fragColor = vec4(elecRgb, 1.0);
+                }
+            """.trimIndent().trimStart()
+
+            internal val FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH = """
+                #version 300 es
+                #extension GL_EXT_YUV_target : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform __samplerExternal2DY2YEXT sTexture;
+                uniform mat3 uYuvToRgbMatrix;
+                uniform vec3 uYuvOffset;
+                out vec4 fragColor;
+                void main() {
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
+                    vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    fragColor = vec4(elecRgb, 1.0);
+                }
+            """.trimIndent().trimStart()
+
+            internal val FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH_ALT = """
+                #version 300 es
+                #extension GL_OES_EGL_image_external_essl3 : enable
+                #extension GL_EXT_YUV_target : require
+                precision highp float;
+                in vec2 vTextureCoord;
+                uniform __samplerExternal2DY2YEXT sTexture;
+                uniform mat3 uYuvToRgbMatrix;
+                uniform vec3 uYuvOffset;
+                out vec4 fragColor;
+                void main() {
+                    vec3 srcYuv = texture(sTexture, vTextureCoord).xyz;
+                    vec3 elecRgb = clamp(uYuvToRgbMatrix * (srcYuv - uYuvOffset), 0.0, 1.0);
+                    fragColor = vec4(elecRgb, 1.0);
+                }
+            """.trimIndent().trimStart()
 
             private const val STUDIO_YUV_MAIN_BODY = """
                 void main() {
@@ -3214,6 +3639,12 @@ internal object DirectMediaCodecTranscoder {
             }
         }
     }
+
+    internal fun tenBitPassthroughShaderSourcesForTest(): List<String> = listOf(
+        CodecOutputSurface.FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH_MEDIA3,
+        CodecOutputSurface.FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH,
+        CodecOutputSurface.FRAGMENT_SHADER_10BIT_YUV_PASSTHROUGH_ALT
+    )
 
     internal fun studioShaderSourcesForTest(): List<String> = listOf(
         CodecOutputSurface.FRAGMENT_SHADER_STUDIO_HDR_YUV_ES3_MEDIA3,

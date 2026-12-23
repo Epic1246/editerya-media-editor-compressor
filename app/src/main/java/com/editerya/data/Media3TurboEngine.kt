@@ -42,11 +42,13 @@ import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.EncoderSelector
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.google.common.collect.ImmutableList
 import com.editerya.domain.BitDepthOption
 import com.editerya.domain.FfmpegMath
 import com.editerya.domain.FpsOption
@@ -190,7 +192,17 @@ internal data class SourceTrackProbe(
     val sourceVideoFps: Double?,
     val sourceIsHdr: Boolean = false,
     val sourceIsHlg: Boolean = false,
-    val sourceColorRangeFull: Boolean = false
+    val sourceColorRangeFull: Boolean = false,
+    val sourceColorStandard: Int? = null,
+    val sourceColorTransfer: Int? = null,
+    val sourceColorRange: Int? = null
+)
+
+internal class ResolvedSourceColor(
+    val colorStandard: Int?,
+    val colorTransfer: Int?,
+    val colorRange: Int?,
+    val hdrStaticInfo: ByteArray?
 )
 
 private enum class EncoderAttemptMode {
@@ -331,6 +343,89 @@ object Media3TurboEngine {
             }
             else -> null
         }
+    }
+
+    /**
+     * Resolves a resolution- and FPS-appropriate HEVC Main10 / Main10HDR10 spec level capped by
+     * device capabilities (never forcing an oversized Level 6.2 onto 1080p/4K streams).
+     */
+    internal fun resolveSafeHevc10Level(
+        width: Int,
+        height: Int,
+        fps: Int,
+        highestHevc10Level: Int
+    ): Int? {
+        if (highestHevc10Level <= 0) return null
+        val pixels = width.toLong().coerceAtLeast(16L) * height.toLong().coerceAtLeast(16L)
+        val desiredLevel = when {
+            pixels <= 1920L * 1080L && fps <= 31 -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
+            pixels <= 1920L * 1080L -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
+            pixels <= 3840L * 2160L && fps <= 31 -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5
+            else -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+        }
+        return minOf(highestHevc10Level, desiredLevel)
+    }
+
+    /**
+     * Resolves canonical Android `MediaFormat` colorimetry (`KEY_COLOR_STANDARD`,
+     * `KEY_COLOR_TRANSFER`, `KEY_COLOR_RANGE`) and 25-byte CTA-861.3 `KEY_HDR_STATIC_INFO` by
+     * combining runtime `MediaExtractor`/`MediaMetadataRetriever` probe values with FFprobe
+     * [MediaInfo] (including first-frame probed VUI on untagged 10-bit MKV containers).
+     */
+    internal fun resolveSourceColorMetadata(
+        media: MediaInfo,
+        probe: SourceTrackProbe
+    ): ResolvedSourceColor {
+        val transferStr = media.colorTransfer?.lowercase(Locale.US).orEmpty()
+        val primariesStr = media.colorPrimaries?.lowercase(Locale.US).orEmpty()
+        val spaceStr = media.colorSpace?.lowercase(Locale.US).orEmpty()
+        val rangeStr = media.colorRange?.lowercase(Locale.US).orEmpty()
+
+        val colorStandard = probe.sourceColorStandard ?: when {
+            primariesStr.contains("bt2020") || spaceStr.contains("bt2020") ->
+                MediaFormat.COLOR_STANDARD_BT2020
+            primariesStr.contains("bt709") || spaceStr.contains("bt709") ->
+                MediaFormat.COLOR_STANDARD_BT709
+            primariesStr.contains("smpte170m") || spaceStr.contains("smpte170m") ->
+                MediaFormat.COLOR_STANDARD_BT601_NTSC
+            primariesStr.contains("bt470bg") || spaceStr.contains("bt470bg") ->
+                MediaFormat.COLOR_STANDARD_BT601_PAL
+            probe.sourceIsHdr || media.needsHdrToSdrTonemap || media.isWideGamutSdr ->
+                MediaFormat.COLOR_STANDARD_BT2020
+            else -> MediaFormat.COLOR_STANDARD_BT709
+        }
+
+        val colorTransfer = probe.sourceColorTransfer ?: when {
+            probe.sourceIsHlg || transferStr.contains("arib-std-b67") || transferStr.contains("hlg") ->
+                MediaFormat.COLOR_TRANSFER_HLG
+            transferStr.contains("smpte2084") || transferStr.contains("pq") ->
+                MediaFormat.COLOR_TRANSFER_ST2084
+            probe.sourceIsHdr || media.needsHdrToSdrTonemap ->
+                MediaFormat.COLOR_TRANSFER_ST2084
+            else -> MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+        }
+
+        val colorRange = probe.sourceColorRange ?: when {
+            rangeStr == "pc" || rangeStr == "jpeg" || rangeStr == "full" || probe.sourceColorRangeFull ->
+                MediaFormat.COLOR_RANGE_FULL
+            else -> MediaFormat.COLOR_RANGE_LIMITED
+        }
+
+        val hdrStaticInfo = if (colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+            HdrSdrColorScience.buildHdr10StaticInfoBytes(
+                hdrMasterDisplay = media.hdrMasterDisplay,
+                hdrMaxCll = media.hdrMaxCll
+            )
+        } else {
+            null
+        }
+
+        return ResolvedSourceColor(
+            colorStandard = colorStandard,
+            colorTransfer = colorTransfer,
+            colorRange = colorRange,
+            hdrStaticInfo = hdrStaticInfo
+        )
     }
 
     /**
@@ -1316,19 +1411,25 @@ object Media3TurboEngine {
                 }
             }
 
-            // Route 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs AND 8-bit H.264
-            // Target-Size encodes (without Hardsub overlay) to DirectMediaCodecTranscoder as Tier 1:
-            // - 10-bit/HDR sources use our Studio ITU-R BT.2390-9 ES 3.0 GPU shader (bypassing
-            //   Media3's sdrMax=500 dimming bug and guaranteeing identical color at all resolutions).
-            // - H.264 Target-Size uses our fast hardware 2-Pass ABR complexity profiler + real-time
-            //   closed-loop budget controller (preventing opening VBV starvation and MB overshoots).
+            // Route:
+            // 1. 10-bit HEVC (HDR10 PQ, HLG, BT.2020 SDR, and 10-bit BT.709 SDR) without Hardsub
+            //    when the encoder advertises RGBA1010102 input -> DirectMediaCodecTranscoder Tier 1
+            //    (zero-roundtrip GL_EXT_YUV_target YUV->RGB -> RGBA1010102 with EGL_NONE + complete
+            //    BT.2020/BT.709 VUI + CTA-861.3 HDR10 static metadata), with Media3 as Tier 2.
+            // 2. 10-bit / HDR / Wide-Gamut BT.2020 SDR -> 8-bit outputs (without Hardsub) ->
+            //    DirectMediaCodecTranscoder Studio ITU-R BT.2390-9 ES 3.0 GPU shader.
+            // 3. 8-bit H.264 Target-Size (without Hardsub) -> DirectMediaCodecTranscoder closed-loop ABR.
+            val supportsDirect10BitSurface = wants10BitHevc &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                hwCaps.supportsAbgr2101010
             val preferDirectColor = shouldPreferDirectColorPipeline(
                 wants10BitHevc = wants10BitHevc,
                 sourceIsHdr = sourceIsHdr,
                 sourceIsWideGamutSdr = sourceIsWideGamutSdr,
                 sourceIs10Bit = sourceIs10Bit,
                 hasHardsubOverlay = hasHardsubOverlay,
-                isH264TargetSize = activePlan.isTargetSizeMode && config.codec == VideoCodecOption.H264
+                isH264TargetSize = activePlan.isTargetSizeMode && config.codec == VideoCodecOption.H264,
+                supportsDirect10BitSurface = supportsDirect10BitSurface
             )
 
             // Tier 1
@@ -1557,10 +1658,12 @@ object Media3TurboEngine {
         sourceIsWideGamutSdr: Boolean,
         sourceIs10Bit: Boolean,
         hasHardsubOverlay: Boolean,
-        isH264TargetSize: Boolean = false
-    ): Boolean = !wants10BitHevc &&
-        !hasHardsubOverlay &&
-        (sourceIsHdr || sourceIsWideGamutSdr || sourceIs10Bit || isH264TargetSize)
+        isH264TargetSize: Boolean = false,
+        supportsDirect10BitSurface: Boolean = false
+    ): Boolean = !hasHardsubOverlay && (
+        (wants10BitHevc && supportsDirect10BitSurface) ||
+            (!wants10BitHevc && (sourceIsHdr || sourceIsWideGamutSdr || sourceIs10Bit || isH264TargetSize))
+        )
 
     internal fun shouldPreTranscodeAudioFirst(
         hasAudio: Boolean,
@@ -1673,6 +1776,7 @@ object Media3TurboEngine {
             val wantsSdrToneMap = !wants10BitHevc
             val sourceIsHdr = probe.sourceIsHdr || media.needsHdrToSdrTonemap
             val sourceIs10Bit = media.bitDepthIn != "8bit"
+            val resolvedSourceColor = resolveSourceColorMetadata(media, probe)
             val targetSizeBytes = resolveTargetMb(config)?.let { (it * 1_000_000.0).toLong() }
             val codecHardCeiling = if (config.codec == VideoCodecOption.H264) 28_000_000 else 34_000_000
             val maxEncBps = minOf(hwCaps.maxBitrateBps, codecHardCeiling).coerceAtLeast(2_000_000)
@@ -1701,12 +1805,17 @@ object Media3TurboEngine {
                 hdrEncoderName = hwCaps.hdrCodecName,
                 highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
+                highestHevc10Level = hwCaps.highestHevc10Level,
                 vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan),
                 sourceIsHdr = sourceIsHdr,
                 sourceIs10Bit = sourceIs10Bit,
                 sourceIsWideGamutSdr = media.isWideGamutSdr,
                 sourceIsHlg = sourceIsHlg,
                 sourceColorRangeFull = sourceColorRangeFull,
+                sourceColorStandard = resolvedSourceColor.colorStandard,
+                sourceColorTransfer = resolvedSourceColor.colorTransfer,
+                sourceColorRange = resolvedSourceColor.colorRange,
+                sourceHdrStaticInfo = resolvedSourceColor.hdrStaticInfo,
                 hdrPeakNits = hdrPeakNits,
                 preEncodedAudioFile = preEncodedAudioFile,
                 preEncodedSharedBaselineUs = preEncodedSharedBaselineUs,
@@ -1983,6 +2092,28 @@ object Media3TurboEngine {
                         highestHevcMainLevel = hwCaps.highestHevcMainLevel
                     )
                 } else null
+                val resolvedSourceColor = resolveSourceColorMetadata(media, probe)
+                val safeHevc10Level = if (wants10BitHevc) {
+                    resolveSafeHevc10Level(
+                        width = encProfileW,
+                        height = encProfileH,
+                        fps = targetFrameRate.roundToInt().coerceIn(15, 120),
+                        highestHevc10Level = hwCaps.highestHevc10Level
+                    )
+                } else null
+                val hdrPreferredEncoderSelector: EncoderSelector? =
+                    if (wants10BitHevc && !hwCaps.hdrCodecName.isNullOrBlank()) {
+                        val preferredName = hwCaps.hdrCodecName
+                        EncoderSelector { mime ->
+                            val defaults = EncoderSelector.DEFAULT.selectEncoderInfos(mime)
+                            val matching = defaults.filter { it.name.equals(preferredName, ignoreCase = true) }
+                            if (matching.isEmpty()) {
+                                defaults
+                            } else {
+                                ImmutableList.copyOf(matching + defaults.filterNot { it.name.equals(preferredName, ignoreCase = true) })
+                            }
+                        }
+                    } else null
 
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
@@ -1996,15 +2127,23 @@ object Media3TurboEngine {
                                 } else if (hwCaps.supportsVbr) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                                 }
-                                if (!sourceIsHdr && hwCaps.highestHevc10Level > 0) {
+                                if (!sourceIsHdr && safeHevc10Level != null && safeHevc10Level > 0) {
                                     settingsBuilder.setEncodingProfileLevel(
                                         MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                                        hwCaps.highestHevc10Level
+                                        safeHevc10Level
                                     )
                                 }
+                                // enableFallback=true is mandatory in Media3 DefaultEncoderFactory so
+                                // filterEncodersByHdrEditingSupport() and filterEncodersByResolution()
+                                // actually execute instead of picking filteredEncoderInfos[0] blindly.
                                 return DefaultEncoderFactory.Builder(context)
+                                    .apply {
+                                        if (hdrPreferredEncoderSelector != null) {
+                                            setVideoEncoderSelector(hdrPreferredEncoderSelector)
+                                        }
+                                    }
                                     .setRequestedVideoEncoderSettings(settingsBuilder.build())
-                                    .setEnableFallback(false)
+                                    .setEnableFallback(true)
                                     .build()
                             }
                             val primary10BitFactory = build10BitFactory(canUseCbr, plan.videoBitrateBps)
@@ -2019,7 +2158,8 @@ object Media3TurboEngine {
                                 targetVideoBitrateBps = plan.videoBitrateBps,
                                 vbrFallbackBitrateBps = vbrFallbackBps,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
-                                aacCaps = aacCaps
+                                aacCaps = aacCaps,
+                                preserveColorInfo = true
                             )
                         } else {
                             // Never pass high KEY_OPERATING_RATE (240/480 fps) or oversized
@@ -2114,17 +2254,22 @@ object Media3TurboEngine {
                                 if (hwCaps.supportsVbr) {
                                     setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                                 }
-                                if (wants10BitHevc && !sourceIsHdr && hwCaps.highestHevc10Level > 0) {
+                                if (wants10BitHevc && !sourceIsHdr && safeHevc10Level != null && safeHevc10Level > 0) {
                                     setEncodingProfileLevel(
                                         MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                                        hwCaps.highestHevc10Level
+                                        safeHevc10Level
                                     )
                                 }
                             }
                             .build()
                         val audioAndFallbackDelegate = DefaultEncoderFactory.Builder(context)
+                            .apply {
+                                if (hdrPreferredEncoderSelector != null) {
+                                    setVideoEncoderSelector(hdrPreferredEncoderSelector)
+                                }
+                            }
                             .setRequestedVideoEncoderSettings(fallbackVideoSettings)
-                            .setEnableFallback(!wants10BitHevc)
+                            .setEnableFallback(true)
                             .build()
 
                         if (wants10BitHevc) {
@@ -2136,7 +2281,8 @@ object Media3TurboEngine {
                                 targetVideoBitrateBps = cappedBitrate,
                                 vbrFallbackBitrateBps = cappedBitrate,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
-                                aacCaps = aacCaps
+                                aacCaps = aacCaps,
+                                preserveColorInfo = true
                             )
                         } else {
                             val cleanTier3 = CleanHardwareEncoderFactory(
@@ -2194,7 +2340,27 @@ object Media3TurboEngine {
                                     videoOnlyFile = videoOnlyTempFile,
                                     audioFile = preEncodedAudioFile,
                                     outputFile = outputFile,
-                                    cancelFlag = cancelledFlag
+                                    cancelFlag = cancelledFlag,
+                                    fallbackColorStandard = if (wants10BitHevc) {
+                                        resolvedSourceColor.colorStandard
+                                    } else {
+                                        MediaFormat.COLOR_STANDARD_BT709
+                                    },
+                                    fallbackColorTransfer = if (wants10BitHevc) {
+                                        resolvedSourceColor.colorTransfer
+                                    } else {
+                                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                                    },
+                                    fallbackColorRange = if (wants10BitHevc) {
+                                        resolvedSourceColor.colorRange
+                                    } else {
+                                        MediaFormat.COLOR_RANGE_LIMITED
+                                    },
+                                    fallbackHdrStaticInfo = if (wants10BitHevc) {
+                                        resolvedSourceColor.hdrStaticInfo
+                                    } else {
+                                        null
+                                    }
                                 )
                                 val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                                 if (cancelledFlag.get()) {
@@ -2415,6 +2581,9 @@ object Media3TurboEngine {
         var sourceColorRangeFull: Boolean = fallbackMedia.colorRange?.lowercase(Locale.US)?.let {
             it == "pc" || it == "jpeg" || it == "full"
         } == true
+        var sourceColorStandard: Int? = null
+        var sourceColorTransfer: Int? = null
+        var sourceColorRange: Int? = null
 
         val retriever = MediaMetadataRetriever()
         try {
@@ -2449,6 +2618,15 @@ object Media3TurboEngine {
                 val mmrTransfer = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)?.toIntOrNull()
                 val mmrStandard = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_STANDARD)?.toIntOrNull()
                 val mmrRange = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_RANGE)?.toIntOrNull()
+                if (mmrStandard != null && mmrStandard > 0) {
+                    sourceColorStandard = mmrStandard
+                }
+                if (mmrTransfer != null && mmrTransfer > 0) {
+                    sourceColorTransfer = mmrTransfer
+                }
+                if (mmrRange == MediaFormat.COLOR_RANGE_FULL || mmrRange == MediaFormat.COLOR_RANGE_LIMITED) {
+                    sourceColorRange = mmrRange
+                }
                 if (mmrTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
                     sourceIsHdr = true
                 } else if (mmrTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
@@ -2511,8 +2689,17 @@ object Media3TurboEngine {
                     if (DirectTranscodeMath.isMediaFormatHdr(trackFormat)) {
                         sourceIsHdr = true
                     }
+                    if (trackFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                        val cs = runCatching { trackFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+                        if (cs != null && cs > 0) {
+                            sourceColorStandard = cs
+                        }
+                    }
                     if (trackFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                         val ct = runCatching { trackFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+                        if (ct != null && ct > 0) {
+                            sourceColorTransfer = ct
+                        }
                         if (ct == MediaFormat.COLOR_TRANSFER_HLG) {
                             sourceIsHlg = true
                         }
@@ -2521,8 +2708,10 @@ object Media3TurboEngine {
                         val cr = runCatching { trackFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
                         if (cr == MediaFormat.COLOR_RANGE_FULL) {
                             sourceColorRangeFull = true
+                            sourceColorRange = cr
                         } else if (cr == MediaFormat.COLOR_RANGE_LIMITED) {
                             sourceColorRangeFull = false
+                            sourceColorRange = cr
                         }
                     }
                     if (videoFps == null && trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
@@ -2551,7 +2740,10 @@ object Media3TurboEngine {
             sourceVideoFps = videoFps,
             sourceIsHdr = sourceIsHdr,
             sourceIsHlg = sourceIsHlg,
-            sourceColorRangeFull = sourceColorRangeFull
+            sourceColorRangeFull = sourceColorRangeFull,
+            sourceColorStandard = sourceColorStandard,
+            sourceColorTransfer = sourceColorTransfer,
+            sourceColorRange = sourceColorRange
         )
     }
 
@@ -2588,8 +2780,10 @@ object Media3TurboEngine {
                 return@runCatching HardwareVideoEncoderCaps(null, 100_000, 32_000_000, false, false, false, false, null)
             }
 
-            // On Snapdragon/Android 13+, devices may expose a dedicated HDR-capable HEVC encoder entry.
+            // Rank hardware 10-bit HEVC encoders strictly so a non-HDR/alias entry appearing early
+            // in MediaCodecList never shadows the true HDR-capable ABGR2101010 encoder.
             var hdrCodecName: String? = null
+            var bestHdrRank = -1
             var supportsHdrEdit = false
             var supportsAbgr10 = false
             var highestHevc10Level = -1
@@ -2616,10 +2810,22 @@ object Media3TurboEngine {
                         val hasHdrFeat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             encCaps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing)
                         if (hasAbgr) supportsAbgr10 = true
-                        if (hasHdrFeat && hasAbgr) {
-                            supportsHdrEdit = true
-                            if (hdrCodecName == null) hdrCodecName = enc.name
-                        } else if (hdrCodecName == null) {
+                        if (hasHdrFeat && hasAbgr) supportsHdrEdit = true
+
+                        val capabilityScore = when {
+                            hasHdrFeat && hasAbgr -> 4
+                            hasAbgr -> 3
+                            hasHdrFeat -> 2
+                            else -> 1
+                        }
+                        val isAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && enc.isAlias
+                        val lowerName = enc.name.lowercase(Locale.US)
+                        val isPreferredEntry = !isAlias &&
+                            !lowerName.endsWith(".cq") &&
+                            !lowerName.contains("low_latency")
+                        val rank = capabilityScore * 2 + if (isPreferredEntry) 1 else 0
+                        if (rank > bestHdrRank) {
+                            bestHdrRank = rank
                             hdrCodecName = enc.name
                         }
                     }
@@ -2810,7 +3016,8 @@ object Media3TurboEngine {
         private val targetVideoBitrateBps: Int,
         private val vbrFallbackBitrateBps: Int,
         private val targetAudioBitrateBps: Int?,
-        private val aacCaps: HardwareAudioEncoderCaps
+        private val aacCaps: HardwareAudioEncoderCaps,
+        private val preserveColorInfo: Boolean = false
     ) : Codec.EncoderFactory {
 
         private fun prepareVideoFormat(format: Format, bitrateBps: Int): Format {
@@ -2821,9 +3028,9 @@ object Media3TurboEngine {
             if (bitrateBps > 0) {
                 builder.setAverageBitrate(bitrateBps)
             }
-            // Clear non-HDR ColorInfo so strict OEM hardware encoders do not reject
-            // Media3 DefaultEncoderFactory format negotiation on standard SDR sources.
-            if (format.colorInfo == null || !ColorInfo.isTransferHdr(format.colorInfo)) {
+            // Clear non-HDR ColorInfo ONLY on 8-bit SDR encodes so strict OEM encoders do not
+            // reject format negotiation; ALWAYS keep ColorInfo intact for 10-bit HEVC encodes.
+            if (!preserveColorInfo && (format.colorInfo == null || !ColorInfo.isTransferHdr(format.colorInfo))) {
                 builder.setColorInfo(null)
             }
             return builder.build()
@@ -3093,15 +3300,25 @@ object Media3TurboEngine {
     /**
      * Lightweight OpenGL ES 2.0/3.0 post-tonemap restoration effect attached ONLY when Media3
      * Transformer itself tone-maps HDR -> 8-bit SDR (Hardsub overlay jobs or DirectMediaCodec fallback).
-     * Compensates for Media3's internal `sdrMaxLuminance = 500.0` dimming, green-channel saturation
-     * loss, and lifted gamma-2.2 shadows by restoring ITU-R BT.2408 203-nit reference contrast,
-     * hue-preserving saturation, and exact ITU-R BT.709 OETF before subtitle overlay compositing.
+     *
+     * CRITICAL: Media3 `DefaultVideoFrameProcessor` runs custom `GlEffect`s in
+     * `WORKING_COLOR_SPACE_LINEAR` (optical linear BT.709 RGB) and applies the output OETF
+     * (`gamma22Oetf`) in `FinalShaderProgramWrapper` AFTER all effects. Therefore this shader MUST
+     * operate purely in linear optical light — never applying `pow(src.rgb, 2.2)` on already-linear
+     * pixels and never applying an OETF before `FinalShaderProgramWrapper`.
+     *
+     * Compensates for Media3's internal `sdrMaxLuminance = 500.0` dimming and green-channel
+     * saturation loss with a smooth linear exposure lift, hue-preserving linear saturation restore,
+     * and soft highlight rolloff before subtitle overlay compositing.
      */
     private class Media3HdrSdrRestoreGlEffect : GlEffect {
         override fun toGlShaderProgram(context: Context, useHdr: Boolean): BaseGlShaderProgram {
             return Media3HdrSdrRestoreShaderProgram(useHdr)
         }
     }
+
+    internal fun media3HdrSdrRestoreFragmentShaderForTest(): String =
+        Media3HdrSdrRestoreShaderProgram.FRAGMENT_SHADER
 
     private class Media3HdrSdrRestoreShaderProgram(
         useHdr: Boolean
@@ -3143,7 +3360,7 @@ object Media3TurboEngine {
             }
         }
 
-        private companion object {
+        companion object {
             private const val VERTEX_SHADER = """
                 attribute vec4 aFramePosition;
                 varying vec2 vTexSamplingCoord;
@@ -3153,26 +3370,22 @@ object Media3TurboEngine {
                 }
             """
 
-            private const val FRAGMENT_SHADER = """
+            internal const val FRAGMENT_SHADER = """
                 precision highp float;
                 uniform sampler2D uTexSampler;
                 varying vec2 vTexSamplingCoord;
 
-                float bt709Oetf(float v) {
-                    float c = clamp(v, 0.0, 1.0);
-                    return (c < 0.018) ? (4.5 * c) : (1.099 * pow(c, 0.45) - 0.099);
-                }
-
                 void main() {
                     vec4 src = texture2D(uTexSampler, vTexSamplingCoord);
-                    vec3 lin = pow(max(src.rgb, vec3(0.0)), vec3(2.2));
+                    // Media3 passes optical linear BT.709 RGB in WORKING_COLOR_SPACE_LINEAR.
+                    vec3 lin = max(src.rgb, vec3(0.0));
                     float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
                     if (y > 1e-6) {
-                        float yc = pow(clamp(y, 0.0, 1.0), 1.08);
+                        float yc = pow(clamp(y, 0.0, 1.0), 1.05);
                         float yOut = (2.15 * yc) / (1.0 + 1.15 * yc);
                         vec3 scaled = lin * (yOut / y);
                         float y2 = dot(scaled, vec3(0.2126, 0.7152, 0.0722));
-                        vec3 sat = vec3(y2) + (scaled - vec3(y2)) * 1.14;
+                        vec3 sat = vec3(y2) + (scaled - vec3(y2)) * 1.12;
                         float peak = max(sat.r, max(sat.g, sat.b));
                         if (peak > 1.0) {
                             float t = clamp((peak - 0.90) / (peak - 0.90 + 0.15), 0.0, 1.0);
@@ -3182,8 +3395,8 @@ object Media3TurboEngine {
                         }
                         lin = clamp(sat, 0.0, 1.0);
                     }
-                    vec3 outSdr = vec3(bt709Oetf(lin.r), bt709Oetf(lin.g), bt709Oetf(lin.b));
-                    gl_FragColor = vec4(outSdr, src.a);
+                    // Output linear optical BT.709 RGB; FinalShaderProgramWrapper applies OETF once.
+                    gl_FragColor = vec4(lin, src.a);
                 }
             """
         }

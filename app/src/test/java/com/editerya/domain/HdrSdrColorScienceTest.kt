@@ -293,4 +293,65 @@ class HdrSdrColorScienceTest {
         assertEquals("1200,400", parsed.hdrMaxCll)
         assertTrue(parsed.hdrMasterDisplay?.contains("L(10000000,50)") == true)
     }
+
+    @Test
+    fun buildHdr10StaticInfoBytesProducesValid25ByteCta861Descriptor() {
+        fun readLeU16(bytes: ByteArray, offset: Int): Int =
+            (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+        val descriptor = HdrSdrColorScience.buildHdr10StaticInfoBytes(
+            hdrMasterDisplay = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)",
+            hdrMaxCll = "1200,400"
+        )
+        assertTrue("Descriptor must be non-null", descriptor != null)
+        assertEquals(25, descriptor!!.size)
+        assertEquals(0, descriptor[0].toInt() and 0xFF) // Static Metadata Type 1
+        assertEquals(34000, readLeU16(descriptor, 1))  // R x
+        assertEquals(16000, readLeU16(descriptor, 3))  // R y
+        assertEquals(13250, readLeU16(descriptor, 5))  // G x
+        assertEquals(34500, readLeU16(descriptor, 7))  // G y
+        assertEquals(7500, readLeU16(descriptor, 9))   // B x
+        assertEquals(3000, readLeU16(descriptor, 11))  // B y
+        assertEquals(15635, readLeU16(descriptor, 13)) // WP x
+        assertEquals(16450, readLeU16(descriptor, 15)) // WP y
+        assertEquals(1000, readLeU16(descriptor, 17))  // max mastering luminance (cd/m^2)
+        assertEquals(50, readLeU16(descriptor, 19))    // min mastering luminance (0.0001 cd/m^2)
+        assertEquals(1200, readLeU16(descriptor, 21))  // MaxCLL
+        assertEquals(400, readLeU16(descriptor, 23))   // MaxFALL
+
+        // MaxCLL-only input still produces a valid 25-byte CTA-861.3 descriptor with P3-D65 defaults
+        val cllOnly = HdrSdrColorScience.buildHdr10StaticInfoBytes(null, "1500,350")
+        assertTrue(cllOnly != null && cllOnly.size == 25)
+        assertEquals(1500, readLeU16(cllOnly!!, 21))
+        assertEquals(350, readLeU16(cllOnly, 23))
+
+        // Empty / missing metadata returns null
+        assertEquals(null, HdrSdrColorScience.buildHdr10StaticInfoBytes(null, null))
+        assertEquals(null, HdrSdrColorScience.buildHdr10StaticInfoBytes("", "0,0"))
+    }
+
+    @Test
+    fun bt601YuvMatricesMapNeutralLimitedAndFullWhiteAccurately() {
+        fun mulColMajor3x3(m: FloatArray, y: Float, u: Float, v: Float): Triple<Float, Float, Float> {
+            val r = m[0] * y + m[3] * u + m[6] * v
+            val g = m[1] * y + m[4] * u + m[7] * v
+            val b = m[2] * y + m[5] * u + m[8] * v
+            return Triple(r, g, b)
+        }
+
+        val (lr, lg, lb) = mulColMajor3x3(
+            HdrSdrColorScience.BT601_LIMITED_RANGE_YUV_TO_RGB,
+            (235f / 255f) - 0.0625f,
+            0f,
+            0f
+        )
+        assertEquals(1.0f, lr, 0.01f)
+        assertEquals(1.0f, lg, 0.01f)
+        assertEquals(1.0f, lb, 0.01f)
+
+        val (fr, fg, fb) = mulColMajor3x3(HdrSdrColorScience.BT601_FULL_RANGE_YUV_TO_RGB, 1.0f, 0f, 0f)
+        assertEquals(1.0f, fr, 1e-4f)
+        assertEquals(1.0f, fg, 1e-4f)
+        assertEquals(1.0f, fb, 1e-4f)
+    }
 }
