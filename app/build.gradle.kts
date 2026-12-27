@@ -33,15 +33,15 @@ if (!sherpaOnnxAarFile.isFile || sherpaOnnxAarFile.length() < 1_000_000L) {
 logger.lifecycle("[ai-subtitle-engine] Balbal-v2-Manas + Parakeet Ultra + Qwen3-ASR + Silero VAD + Smart-Turn v3 + Hy-MT3-1.8B (LiteRT-LM 0.20.0) ENABLED")
 
 android {
-  namespace = "com.example"
+  namespace = "com.editerya"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
     applicationId = "com.editerya"
     minSdk = 24
     targetSdk = 36
-    versionCode = 10
-    versionName = "2.4.6"
+    versionCode = 12
+    versionName = "2.4.8"
 
     buildConfigField("boolean", "CUSTOM_ARM64_SIMD_FFMPEG", useCustomSimdFfmpeg.toString())
     buildConfigField("boolean", "AI_SUBTITLE_NATIVE_BUNDLED", "true")

@@ -15,7 +15,7 @@ Editerya Media Studio builds on the work of the open-source media, speech, and m
 - **AndroidX, Jetpack Compose & Material 3** — Apache License 2.0
 - **AndroidX Media3 (Transformer & ExoPlayer)** — Apache License 2.0
 - **Kotlin & Kotlinx Coroutines** — Apache License 2.0
-- **Fonts:** Playfair Display, Space Grotesk, Plus Jakarta Sans, JetBrains Mono — SIL Open Font License 1.1
+- **Fonts:** Roboto (Apache 2.0), Ubuntu (Ubuntu Font License 1.0), Montserrat, PT Serif, Poppins, Barlow Condensed, IBM Plex Sans Arabic, Kanit, IBM Plex Mono, Playfair Display, Space Grotesk, Plus Jakarta Sans, JetBrains Mono — SIL Open Font License 1.1
 
 ## Offline Speech & Translation
 - **Sherpa-ONNX** (`https://github.com/k2-fsa/sherpa-onnx`) — Apache License 2.0

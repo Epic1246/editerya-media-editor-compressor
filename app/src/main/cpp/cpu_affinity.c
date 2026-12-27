@@ -120,7 +120,7 @@ static int is_uclamp_max_clamped(const struct fflab_sched_attr *attr) {
  * Returns 0 on success, or negative errno on failure.
  */
 JNIEXPORT jint JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeSetThreadAffinity(
+Java_com_editerya_service_NativeCpuAffinity_nativeSetThreadAffinity(
         JNIEnv *env,
         jclass clazz,
         jint tid,
@@ -175,7 +175,7 @@ Java_com_example_service_NativeCpuAffinity_nativeSetThreadAffinity(
  * Returns 0 on success, or negative errno on failure.
  */
 JNIEXPORT jint JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeResetThreadAffinity(
+Java_com_editerya_service_NativeCpuAffinity_nativeResetThreadAffinity(
         JNIEnv *env,
         jclass clazz,
         jint tid,
@@ -203,7 +203,7 @@ Java_com_example_service_NativeCpuAffinity_nativeResetThreadAffinity(
  * Returns the CPU IDs currently allowed for this process by the Linux scheduler / Android cgroup.
  */
 JNIEXPORT jintArray JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeGetProcessAllowedCpus(
+Java_com_editerya_service_NativeCpuAffinity_nativeGetProcessAllowedCpus(
         JNIEnv *env,
         jclass clazz) {
     (void) clazz;
@@ -236,7 +236,7 @@ Java_com_example_service_NativeCpuAffinity_nativeGetProcessAllowedCpus(
  * Returns the CPU IDs currently allowed for a specific thread [tid] (0 = current thread).
  */
 JNIEXPORT jintArray JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeGetThreadAllowedCpus(
+Java_com_editerya_service_NativeCpuAffinity_nativeGetThreadAllowedCpus(
         JNIEnv *env,
         jclass clazz,
         jint tid) {
@@ -278,7 +278,7 @@ Java_com_example_service_NativeCpuAffinity_nativeGetThreadAllowedCpus(
  *  - per-task `sched_util_max` (`uclamp.max`) clamped below 1024
  */
 JNIEXPORT jboolean JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeNeedsComputeNormalization(
+Java_com_editerya_service_NativeCpuAffinity_nativeNeedsComputeNormalization(
         JNIEnv *env,
         jclass clazz,
         jint tid,
@@ -322,7 +322,7 @@ Java_com_example_service_NativeCpuAffinity_nativeNeedsComputeNormalization(
  * `-benchmark` diagnostics (never called during normal encodes).
  */
 JNIEXPORT jintArray JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeGetThreadSchedInfo(
+Java_com_editerya_service_NativeCpuAffinity_nativeGetThreadSchedInfo(
         JNIEnv *env,
         jclass clazz,
         jint tid) {
@@ -365,7 +365,7 @@ Java_com_example_service_NativeCpuAffinity_nativeGetThreadSchedInfo(
  *  - bit 4 (16): `uclamp.max` remains < 1024 even after `sched_setattr` (kernel/cgroup clamp)
  */
 JNIEXPORT jint JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeNormalizeThreadForCompute(
+Java_com_editerya_service_NativeCpuAffinity_nativeNormalizeThreadForCompute(
         JNIEnv *env,
         jclass clazz,
         jint tid,
@@ -472,7 +472,7 @@ Java_com_example_service_NativeCpuAffinity_nativeNormalizeThreadForCompute(
  *  - bit 4 (16): SVE2
  */
 JNIEXPORT jint JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeGetArm64SimdMask(
+Java_com_editerya_service_NativeCpuAffinity_nativeGetArm64SimdMask(
         JNIEnv *env,
         jclass clazz) {
     (void) env;
@@ -509,7 +509,7 @@ Java_com_example_service_NativeCpuAffinity_nativeGetArm64SimdMask(
  * ever blocking. Must always be paired with `nativeEndStderrCapture`.
  */
 JNIEXPORT jboolean JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeBeginStderrCapture(
+Java_com_editerya_service_NativeCpuAffinity_nativeBeginStderrCapture(
         JNIEnv *env,
         jclass clazz) {
     (void) env;
@@ -564,7 +564,7 @@ Java_com_example_service_NativeCpuAffinity_nativeBeginStderrCapture(
  * and returns it as a Java String.
  */
 JNIEXPORT jstring JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeEndStderrCapture(
+Java_com_editerya_service_NativeCpuAffinity_nativeEndStderrCapture(
         JNIEnv *env,
         jclass clazz) {
     (void) clazz;
@@ -617,7 +617,7 @@ Java_com_example_service_NativeCpuAffinity_nativeEndStderrCapture(
  *   pages (`M_PURGE`) so native memory is immediately returned to Android OS after the job ends.
  */
 JNIEXPORT jboolean JNICALL
-Java_com_example_service_NativeCpuAffinity_nativeSetAllocatorEncodingMode(
+Java_com_editerya_service_NativeCpuAffinity_nativeSetAllocatorEncodingMode(
         JNIEnv *env,
         jclass clazz,
         jboolean encodingActive) {
