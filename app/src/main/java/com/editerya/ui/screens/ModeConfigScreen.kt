@@ -70,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -113,6 +114,7 @@ import com.editerya.ui.components.TrimVideoPreviewCard
 import com.editerya.ui.theme.LocalExtendedColors
 import com.editerya.ui.theme.MonoCodeStyle
 import com.editerya.ui.theme.MonoLabelStyle
+import com.editerya.ui.theme.SpaceGroteskFontFamily
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -399,13 +401,7 @@ fun ModeConfigScreen(
                             else -> FfmpegMath.parsePositiveDouble(config.targetMbInput) ?: 10.0
                         }
                         val dur = media.durationSec ?: FfmpegMath.parsePositiveDouble(config.manualDurationInput)
-                        val defAb = FfmpegMath.resolveDefaultAudioBitrate(
-                            baseDefaultKbps = FfmpegMath.defaultAudioBitrateForTwoPass(targetMb),
-                            sourceKbps = media.audioBitrateKbps,
-                            isLosslessSource = media.isLosslessAudio,
-                            sourceCodec = media.audioCodec
-                        )
-                        val abps = if (!media.hasAudio) 0 else FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+                        val abps = FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, targetMb)
                         val baseVkbps = if (dur != null && dur > 0.0) {
                             FfmpegMath.calculateTwoPassVideoBitrateKbps(targetMb, dur, abps)
                         } else null
@@ -423,8 +419,31 @@ fun ModeConfigScreen(
                                 sampleAspectRatio = media.sampleAspectRatio
                             ).first
                         } else null
-                        val shouldRecommend = baseVkbps != null && dur != null &&
-                            FfmpegMath.shouldRecommend30Fps720p(baseVkbps, config.codec, dur)
+                        val effectiveVkbps = adaptiveVkbps ?: baseVkbps
+                        val (recFps, recRes) = if (effectiveVkbps != null && dur != null) {
+                            FfmpegMath.recommendTargetSizeFpsAndResolutionForBitrate(
+                                width = media.width,
+                                height = media.height,
+                                sampleAspectRatio = media.sampleAspectRatio,
+                                sourceFps = media.fps,
+                                videoBitrateKbps = effectiveVkbps,
+                                codec = config.codec,
+                                fpsTouched = false,
+                                resolutionTouched = false,
+                                currentFps = com.editerya.domain.FpsOption.ORIGINAL,
+                                currentResolution = com.editerya.domain.ResolutionOption.ORIGINAL
+                            )
+                        } else {
+                            com.editerya.domain.FpsOption.ORIGINAL to com.editerya.domain.ResolutionOption.ORIGINAL
+                        }
+                        val recommendedLabel = FfmpegMath.formatRecommendedTargetLabel(recFps, recRes)
+                        val shouldRecommend = recommendedLabel != null
+                        val recSatisfied = FfmpegMath.isTargetRecommendationSatisfied(
+                            selectedFps = config.fps,
+                            selectedRes = config.resolution,
+                            recommendedFps = recFps,
+                            recommendedRes = recRes
+                        )
 
                         FpsAndResolutionSection(
                             media = media,
@@ -433,7 +452,9 @@ fun ModeConfigScreen(
                             onSelectFps = viewModel::updateFps,
                             onSelectResolution = viewModel::updateResolution,
                             recommend30Fps720p = shouldRecommend,
-                            calculatedVideoBitrateKbps = adaptiveVkbps
+                            calculatedVideoBitrateKbps = effectiveVkbps,
+                            recommendedTargetLabel = recommendedLabel,
+                            recommendationSatisfied = recSatisfied
                         )
                     }
                     if (media.hasAudio) {
@@ -458,7 +479,7 @@ fun ModeConfigScreen(
                     item {
                         PresetSection(
                             selectedPreset = config.preset,
-                            recommendedPreset = PresetOption.FAST,
+                            recommendedPreset = PresetOption.SLOW,
                             isTargetSizeMode = true,
                             onSelectPreset = viewModel::updatePreset
                         )
@@ -884,6 +905,7 @@ fun ModeConfigScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TwoPassTargetSummaryCard(
     media: MediaInfo,
@@ -899,13 +921,7 @@ private fun TwoPassTargetSummaryCard(
         else -> FfmpegMath.parsePositiveDouble(config.targetMbInput) ?: 10.0
     }
     val dur = media.durationSec ?: FfmpegMath.parsePositiveDouble(config.manualDurationInput)
-    val defAb = FfmpegMath.resolveDefaultAudioBitrate(
-        baseDefaultKbps = FfmpegMath.defaultAudioBitrateForTwoPass(targetMb),
-        sourceKbps = media.audioBitrateKbps,
-        isLosslessSource = media.isLosslessAudio,
-        sourceCodec = media.audioCodec
-    )
-    val reqAbps = if (!media.hasAudio) 0 else FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+    val reqAbps = FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, targetMb)
     val adaptivePlan = if (dur != null && dur > 0.0) {
         FfmpegMath.calculateAdaptiveTwoPassPlan(
             targetMb = targetMb,
@@ -922,6 +938,25 @@ private fun TwoPassTargetSummaryCard(
     } else null
     val vkbps = adaptivePlan?.videoBitrateKbps
     val abps = adaptivePlan?.audioBitrateKbps ?: reqAbps
+    val turboVkbps = remember(
+        media,
+        config.mode,
+        config.targetMbInput,
+        config.manualDurationInput,
+        config.codec,
+        config.bitDepth,
+        config.resolution,
+        config.fps,
+        config.audioBitrateInput
+    ) {
+        if (dur != null && dur > 0.0) {
+            runCatching {
+                (com.editerya.data.Media3TurboEngine.estimateInitialVideoBitrateBps(media, config) / 1000)
+                    .coerceAtLeast(48)
+            }.getOrNull()
+        } else null
+    }
+    val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
 
     ConfigSectionCard(
         title = strings.twoPassTitle,
@@ -963,18 +998,91 @@ private fun TwoPassTargetSummaryCard(
                 color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-                    Text(
-                        text = strings.twoPassSummaryLine(
-                            FfmpegMath.formatMbTag(targetMb),
-                            config.codec.tag,
-                            config.bitDepth.tag,
-                            vkbps,
-                            abps,
-                            config.preset.value
-                        ),
-                        style = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
+                    val summaryStyle = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold)
+                    val summaryColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    val sepColor = summaryColor.copy(alpha = 0.45f)
+                    val targetPrefix = if (isTurkish) "Hedef:" else "Target:"
+                    val audioPrefix = if (isTurkish) "Ses:" else "Audio:"
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.align(Alignment.Bottom)
+                        ) {
+                            Text(
+                                text = "$targetPrefix < ${FfmpegMath.formatMbTag(targetMb)} MB",
+                                style = summaryStyle,
+                                color = summaryColor
+                            )
+                            Text(
+                                text = "|",
+                                style = summaryStyle,
+                                color = sepColor
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.align(Alignment.Bottom)
+                        ) {
+                            Column(horizontalAlignment = Alignment.End) {
+                                if (turboVkbps != null) {
+                                    Text(
+                                        text = "MediaCodec ${turboVkbps}k",
+                                        style = TextStyle(
+                                            fontFamily = SpaceGroteskFontFamily,
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 10.sp,
+                                            lineHeight = 12.sp,
+                                            letterSpacing = 0.15.sp
+                                        ),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.testTag("two_pass_mediacodec_bitrate_caption")
+                                    )
+                                }
+                                Text(
+                                    text = "${config.codec.tag}${config.bitDepth.tag} ${vkbps}k",
+                                    style = summaryStyle,
+                                    color = summaryColor,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            Text(
+                                text = "|",
+                                style = summaryStyle,
+                                color = sepColor
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.align(Alignment.Bottom)
+                        ) {
+                            Text(
+                                text = "$audioPrefix ${abps}k",
+                                style = summaryStyle,
+                                color = summaryColor
+                            )
+                            Text(
+                                text = "|",
+                                style = summaryStyle,
+                                color = sepColor
+                            )
+                        }
+                        Text(
+                            text = config.preset.value,
+                            style = summaryStyle,
+                            color = summaryColor,
+                            modifier = Modifier.align(Alignment.Bottom)
+                        )
+                    }
                     if (FfmpegMath.isBitrateWarningLow(vkbps)) {
                         Spacer(Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {

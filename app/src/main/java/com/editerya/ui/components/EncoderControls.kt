@@ -70,6 +70,7 @@ fun ConfigSectionCard(
     title: String,
     subtitle: String? = null,
     modifier: Modifier = Modifier,
+    headerTrailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     val extColors = LocalExtendedColors.current
@@ -81,10 +82,18 @@ fun ConfigSectionCard(
         tonalElevation = 1.dp
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                headerTrailing?.invoke()
+            }
             if (!subtitle.isNullOrBlank()) {
                 Spacer(Modifier.height(2.dp))
                 Text(
@@ -281,7 +290,9 @@ fun FpsAndResolutionSection(
     onSelectFps: (FpsOption) -> Unit,
     onSelectResolution: (ResolutionOption) -> Unit,
     recommend30Fps720p: Boolean = false,
-    calculatedVideoBitrateKbps: Int? = null
+    calculatedVideoBitrateKbps: Int? = null,
+    recommendedTargetLabel: String? = null,
+    recommendationSatisfied: Boolean? = null
 ) {
     val strings = LocalAppStrings.current
     val isTurkish = strings.language == com.editerya.domain.AppLanguage.TR
@@ -306,15 +317,32 @@ fun FpsAndResolutionSection(
         )
     } else null
 
-    val needs30FpsOr720p = selectedFps != FpsOption.FPS_30 ||
-        (selectedResolution != ResolutionOption.P720 && selectedResolution != ResolutionOption.P480)
+    val isStrictlyBelow700k = calculatedVideoBitrateKbps != null &&
+        calculatedVideoBitrateKbps < FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS
+    val needsAdaptation = recommendationSatisfied?.not() ?: (
+        selectedFps != FpsOption.FPS_30 ||
+            (selectedResolution != ResolutionOption.P720 && selectedResolution != ResolutionOption.P480)
+        )
+    val showBanner = recommend30Fps720p && calculatedVideoBitrateKbps != null &&
+        (recommendedTargetLabel != null || isStrictlyBelow700k)
 
     ConfigSectionCard(
         title = strings.fpsResSectionTitle,
         subtitle = strings.fpsResSectionSub
     ) {
-        if (recommend30Fps720p && calculatedVideoBitrateKbps != null) {
-            val isWarning = needs30FpsOr720p
+        if (showBanner && calculatedVideoBitrateKbps != null) {
+            val isWarning = needsAdaptation
+            val bannerText = if (recommendedTargetLabel != null) {
+                if (isWarning) {
+                    strings.recommendSmartTargetText(calculatedVideoBitrateKbps, recommendedTargetLabel)
+                } else {
+                    strings.recommendSmartTargetAppliedText(calculatedVideoBitrateKbps, recommendedTargetLabel)
+                }
+            } else if (isWarning) {
+                strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
+            } else {
+                strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)
+            }
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -349,11 +377,7 @@ fun FpsAndResolutionSection(
                             .size(16.dp)
                     )
                     Text(
-                        text = if (isWarning) {
-                            strings.recommend30Fps720pText(calculatedVideoBitrateKbps)
-                        } else {
-                            strings.recommend30Fps720pAppliedText(calculatedVideoBitrateKbps)
-                        },
+                        text = bannerText,
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                         color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSecondaryContainer
                     )

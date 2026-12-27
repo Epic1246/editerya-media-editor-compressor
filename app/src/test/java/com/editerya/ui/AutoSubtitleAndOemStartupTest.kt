@@ -443,4 +443,93 @@ class AutoSubtitleAndOemStartupTest {
         composeRule.onNodeWithTag("ai_pinned_bottom_actions").assertDoesNotExist()
         composeRule.onNodeWithTag("start_encoding_button").assertExists()
     }
+
+    @Test
+    fun twoPassAbrDefaultsToSlowPresetWhileCrfKeepsFastPreset() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = MainViewModel(app)
+        vm.setMediaInfoForTests(sampleMedia())
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.CUSTOM_SIZE)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.DISCORD_20MB)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.WHATSAPP_100MB)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.GMAIL_25MB)
+        assertEquals(com.editerya.domain.PresetOption.SLOW, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.VIDEO_ONLY_CRF)
+        assertEquals(com.editerya.domain.PresetOption.FAST, vm.uiState.value.activeConfig?.preset)
+
+        vm.selectMode(com.editerya.domain.ProcessingMode.VIDEO_AND_AUDIO_CRF)
+        assertEquals(com.editerya.domain.PresetOption.FAST, vm.uiState.value.activeConfig?.preset)
+    }
+
+    @Test
+    fun liveTurboSizeSamplerReadsDirectAndSplitAudioFirstTempFiles() {
+        val dir = java.io.File(
+            ApplicationProvider.getApplicationContext<Application>().cacheDir,
+            "turbo_size_test_${System.currentTimeMillis()}"
+        ).apply { mkdirs() }
+        try {
+            val finalOut = java.io.File(dir, "turbo_final.mp4")
+            // 1) Empty / non-existent direct output + split Audio-First temp files -> sums latest video + audio KB
+            val videoOnly = java.io.File(dir, "video_only_1.mp4").apply { writeBytes(ByteArray(300 * 1024)) }
+            val audioFirst = java.io.File(dir, "audio_first_1.m4a").apply { writeBytes(ByteArray(120 * 1024)) }
+            assertEquals(
+                420L,
+                com.editerya.service.EncodingForegroundService.sampleLiveTurboSizeKb(finalOut)
+            )
+            // 2) Once direct output file is populated, returns direct output KB
+            finalOut.writeBytes(ByteArray(512 * 1024))
+            assertEquals(
+                512L,
+                com.editerya.service.EncodingForegroundService.sampleLiveTurboSizeKb(finalOut)
+            )
+            videoOnly.delete()
+            audioFirst.delete()
+            finalOut.delete()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoPassSummaryCardShowsInlineMediaCodecBitrateCaptionAndStrict700kGuard() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = MainViewModel(app)
+        val media4k = sampleMedia().copy(width = 3840, height = 2160, durationSec = 30.0, fps = 30.0)
+        vm.setMediaInfoForTests(media4k)
+        vm.selectMode(com.editerya.domain.ProcessingMode.DISCORD_20MB)
+        val config = vm.uiState.value.activeConfig!!
+
+        assertEquals(com.editerya.domain.PresetOption.SLOW, config.preset)
+        assertEquals(com.editerya.domain.ResolutionOption.P1080, config.resolution)
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    com.editerya.ui.screens.ModeConfigScreen(
+                        media = media4k,
+                        config = config,
+                        capabilities = com.editerya.domain.EncoderCapabilities(probed = true),
+                        validationError = null,
+                        viewModel = vm,
+                        isActiveStage = true,
+                        onStartClick = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        // Inline MediaCodec bitrate caption appears inside TwoPassTargetSummaryCard
+        composeRule.onNodeWithTag("two_pass_mediacodec_bitrate_caption").assertExists()
+        // Smart recommendation banner uses smart label copy ("1080p"), never misleading "700k altına"
+        composeRule.onNodeWithTag("recommend_30fps_720p_banner").assertExists()
+        composeRule.onNodeWithText("700k", substring = true).assertDoesNotExist()
+    }
 }

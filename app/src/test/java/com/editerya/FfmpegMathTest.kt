@@ -1245,13 +1245,235 @@ class FfmpegMathTest {
     }
 
     @Test
-    fun lowBitrateRecommendationTriggersStrictlyBelow700Kbps() {
+    fun lowBitrateRecommendationTriggersSmartResolutionAndExtremeFpsChecks() {
         assertTrue(FfmpegMath.shouldRecommend30Fps720p(699, VideoCodecOption.H264, 60.0))
         assertTrue(FfmpegMath.shouldRecommend30Fps720p(543, VideoCodecOption.H264, 216.0))
         assertTrue(FfmpegMath.shouldRecommend30Fps720p(320, VideoCodecOption.H265, 180.0))
         assertFalse(FfmpegMath.shouldRecommend30Fps720p(700, VideoCodecOption.H264, 600.0))
         assertFalse(FfmpegMath.shouldRecommend30Fps720p(850, VideoCodecOption.H265, 900.0))
         assertEquals(700, FfmpegMath.LOW_BITRATE_RECOMMEND_THRESHOLD_KBPS)
+
+        // 4K 30fps at 2895k -> proactively recommends 1080p; 4K 30fps at 12000k -> stays ORIGINAL
+        assertTrue(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 2895,
+                codec = VideoCodecOption.H264,
+                durationSec = 26.0,
+                width = 3840,
+                height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0
+            )
+        )
+        assertFalse(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 12000,
+                codec = VideoCodecOption.H264,
+                durationSec = 26.0,
+                width = 3840,
+                height = 2160,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0
+            )
+        )
+        // 1080p60 at 700k recommends resolution reduction while keeping 60fps
+        assertTrue(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 700,
+                codec = VideoCodecOption.H264,
+                durationSec = 60.0,
+                width = 1920,
+                height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 60.0
+            )
+        )
+        // 1080p30 at 2500k has healthy BPP -> stays ORIGINAL
+        assertFalse(
+            FfmpegMath.shouldRecommend30Fps720p(
+                videoBitrateKbps = 2500,
+                codec = VideoCodecOption.H264,
+                durationSec = 60.0,
+                width = 1920,
+                height = 1080,
+                resolution = ResolutionOption.ORIGINAL,
+                fpsOption = FpsOption.ORIGINAL,
+                sourceFps = 30.0
+            )
+        )
+        assertEquals("1080p", FfmpegMath.formatRecommendedTargetLabel(FpsOption.ORIGINAL, ResolutionOption.P1080))
+        assertEquals("30 FPS · 480p", FfmpegMath.formatRecommendedTargetLabel(FpsOption.FPS_30, ResolutionOption.P480))
+        assertEquals(null, FfmpegMath.formatRecommendedTargetLabel(FpsOption.ORIGINAL, ResolutionOption.ORIGINAL))
+        assertTrue(
+            FfmpegMath.isTargetRecommendationSatisfied(
+                selectedFps = FpsOption.ORIGINAL,
+                selectedRes = ResolutionOption.P1080,
+                recommendedFps = FpsOption.ORIGINAL,
+                recommendedRes = ResolutionOption.P1080
+            )
+        )
+        assertFalse(
+            FfmpegMath.isTargetRecommendationSatisfied(
+                selectedFps = FpsOption.ORIGINAL,
+                selectedRes = ResolutionOption.ORIGINAL,
+                recommendedFps = FpsOption.ORIGINAL,
+                recommendedRes = ResolutionOption.P1080
+            )
+        )
+        listOf(com.editerya.domain.TurkishStrings, com.editerya.domain.EnglishStrings).forEach { strings ->
+            val msg = strings.recommendSmartTargetText(2895, "1080p")
+            assertTrue(msg.contains("2895k"))
+            assertTrue(msg.contains("1080p"))
+            assertFalse(msg.contains("700k"))
+        }
+    }
+
+    @Test
+    fun smartTargetSizeRecommendationRespondsToCodecAudioFpsAndResolutionChanges() {
+        val media1080p60 = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "clip60.mp4",
+            baseName = "clip60",
+            extension = "mp4",
+            sizeBytes = 90_000_000L,
+            durationSec = 60.0,
+            videoCodec = "h264",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            fps = 60.0
+        )
+
+        // 1) 60s 1080p60 -> 10 MB H.264 @ 128k audio (~1152k): keeps 60 FPS (ORIGINAL) and smartly steps to 720p
+        val (fps60sH264, res60sH264) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 60.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fps60sH264)
+        assertEquals(ResolutionOption.P720, res60sH264)
+
+        // 2) 120s 1080p60 -> 10 MB H.264 @ 128k audio (~512k >= 500k): still preserves 60 FPS by stepping to 480p
+        val (fps120sLow, res120sLow) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 120.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fps120sLow)
+        assertEquals(ResolutionOption.P480, res120sLow)
+
+        // 3) 400s 1080p60 -> 10 MB H.264 @ 64k audio (~128k < 500k, extreme starvation) -> drops to 30 FPS + 480p
+        val (fpsVeryLow, resVeryLow) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 400.0,
+            audioBitrateKbps = 64,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.FPS_30, fpsVeryLow)
+        assertEquals(ResolutionOption.P480, resVeryLow)
+
+        // 4) 4K 30fps 30s -> 20 MB H.264 (~5 Mbps): proactively pre-selects 1080p while keeping ORIGINAL FPS
+        val media4k30 = media1080p60.copy(width = 3840, height = 2160, fps = 30.0)
+        val (fps4k30, res4k30) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media4k30,
+            targetMb = 20.0,
+            durationSec = 30.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fps4k30)
+        assertEquals(ResolutionOption.P1080, res4k30)
+
+        // 5) 4K 60fps 20s -> 20 MB H.264 (~7.5 Mbps): proactively pre-selects 1080p AND keeps 60 FPS (ORIGINAL)
+        val media4k60 = media1080p60.copy(width = 3840, height = 2160, fps = 60.0)
+        val (fps4k60, res4k60) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media4k60,
+            targetMb = 20.0,
+            durationSec = 20.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fps4k60)
+        assertEquals(ResolutionOption.P1080, res4k60)
+
+        // 6) 4K 30fps 10s -> 20 MB H.264 (~15 Mbps): abundant bitrate -> stays ORIGINAL (4K)
+        val (fps4kAbundant, res4kAbundant) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media4k30,
+            targetMb = 20.0,
+            durationSec = 10.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = false,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fps4kAbundant)
+        assertEquals(ResolutionOption.ORIGINAL, res4kAbundant)
+
+        // 7) Locking FPS to Original (60fps) preserves user choice while still adapting untouched resolution
+        val (fpsLocked60, resAdapted60) = FfmpegMath.recommendTargetSizeFpsAndResolution(
+            media = media1080p60,
+            targetMb = 10.0,
+            durationSec = 150.0,
+            audioBitrateKbps = 128,
+            codec = VideoCodecOption.H264,
+            fpsTouched = true,
+            resolutionTouched = false,
+            currentFps = FpsOption.ORIGINAL,
+            currentResolution = ResolutionOption.ORIGINAL
+        )
+        assertEquals(FpsOption.ORIGINAL, fpsLocked60)
+        assertEquals(ResolutionOption.P480, resAdapted60)
+
+        // 8) resolveEffectiveTargetSizeAudioBitrateKbps honors explicit user input & caps blank fallback to source
+        val lowAudioMedia = media1080p60.copy(audioBitrateKbps = 96)
+        assertEquals(
+            96,
+            FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(
+                media = lowAudioMedia,
+                config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = ""),
+                targetMb = 20.0
+            )
+        )
+        assertEquals(
+            64,
+            FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(
+                media = lowAudioMedia,
+                config = ModeConfigState(mode = ProcessingMode.DISCORD_20MB, audioBitrateInput = "64"),
+                targetMb = 20.0
+            )
+        )
     }
 
     @Test

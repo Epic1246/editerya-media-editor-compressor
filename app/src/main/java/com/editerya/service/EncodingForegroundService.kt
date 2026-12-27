@@ -661,8 +661,7 @@ class EncodingForegroundService : Service() {
                     ProcessingMode.GMAIL_25MB,
                     ProcessingMode.CUSTOM_SIZE -> {
                         val mb = Media3TurboEngine.resolveTargetMb(config) ?: 20.0
-                        val defAb = FfmpegMath.defaultAudioBitrateForTwoPass(mb)
-                        FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, defAb)
+                        FfmpegMath.resolveEffectiveTargetSizeAudioBitrateKbps(media, config, mb)
                     }
                     ProcessingMode.VIDEO_AND_AUDIO_CRF ->
                         FfmpegMath.normalizeAudioBitrate(config.audioBitrateInput, 256)
@@ -851,6 +850,47 @@ class EncodingForegroundService : Service() {
                 com.editerya.domain.PresetOption.SLOW -> "Slow"
                 com.editerya.domain.PresetOption.VERYSLOW -> "Very Slow"
             }
+        }
+
+        /**
+         * Samples live written output size (KB) for MediaCodec Turbo telemetry.
+         * Covers both direct writes to [tempOutFile] (DirectMediaCodecTranscoder / final mux)
+         * and split Audio-First writes where Media3 writes `video_only_*.mp4` alongside the
+         * pre-extracted/pre-transcoded `audio_first_*.m4a` before the final ~50 ms mux.
+         */
+        internal fun sampleLiveTurboSizeKb(tempOutFile: File): Long {
+            val directBytes = if (tempOutFile.exists()) tempOutFile.length() else 0L
+            if (directBytes > 0L) return directBytes / 1024L
+            val dir = tempOutFile.parentFile ?: return 0L
+            val files = dir.listFiles() ?: return 0L
+            var latestVideoBytes = 0L
+            var latestVideoMod = Long.MIN_VALUE
+            var latestAudioBytes = 0L
+            var latestAudioMod = Long.MIN_VALUE
+            for (f in files) {
+                if (!f.isFile) continue
+                val name = f.name
+                when {
+                    name.startsWith("video_only_") && name.endsWith(".mp4") -> {
+                        val mod = f.lastModified()
+                        val len = f.length()
+                        if (mod >= latestVideoMod) {
+                            latestVideoMod = mod
+                            latestVideoBytes = len
+                        }
+                    }
+                    name.startsWith("audio_first_") && name.endsWith(".m4a") -> {
+                        val mod = f.lastModified()
+                        val len = f.length()
+                        if (mod >= latestAudioMod) {
+                            latestAudioMod = mod
+                            latestAudioBytes = len
+                        }
+                    }
+                }
+            }
+            val combined = latestVideoBytes + latestAudioBytes
+            return if (combined > 0L) combined / 1024L else 0L
         }
 
         private const val FFMPEG_UI_EMIT_INTERVAL_MS = 450L
@@ -3376,12 +3416,13 @@ class EncodingForegroundService : Service() {
                 }
                 val speedStr = lastKnownSpeed
 
-                // Sample output size asynchronously on Dispatchers.IO (never touch filesystem on Main Thread)
+                // Sample output size asynchronously on Dispatchers.IO (never touch filesystem on Main Thread).
+                // Covers both direct outputFile writes and Audio-First video_only_*.mp4 + audio_first_*.m4a temp files.
                 if (nowMs - lastSizeSampleMs >= 500L && sizeSamplerActive.compareAndSet(false, true)) {
                     lastSizeSampleMs = nowMs
                     serviceScope.launch(Dispatchers.IO) {
                         try {
-                            cachedTurboSizeKb = if (tempOutFile.exists()) tempOutFile.length() / 1024L else 0L
+                            cachedTurboSizeKb = sampleLiveTurboSizeKb(tempOutFile)
                         } catch (_: Throwable) {
                             // Best-effort live telemetry size
                         } finally {
