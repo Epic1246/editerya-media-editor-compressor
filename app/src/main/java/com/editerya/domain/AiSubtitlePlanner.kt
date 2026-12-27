@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -39,14 +40,58 @@ object AiSubtitlePlanner {
     const val HY_MT3_MAX_BATCH_UTTERANCES = 4
     const val HY_MT3_MAX_BATCH_CHARS = 280
     const val HY_MT3_MAX_BATCH_GAP_MS = 6_000L
+    /** Safe prompt token ceiling to stay inside Hy-MT3-1.8B_int8.litertlm's fast `prefill_128` signature. */
+    const val HY_MT3_PREFILL_128_SAFE_TOKENS = 122
+    /** Maximum silence gap (ms) to prepend a 1-cue overlap anchor across adjacent batches. */
+    const val HY_MT3_CONTEXT_ANCHOR_MAX_GAP_MS = 3_800L
+    /** Maximum source character length for a 1-cue overlap context anchor. */
+    const val HY_MT3_CONTEXT_ANCHOR_MAX_CHARS = 90
 
     private val THOUGHT_BLOCK_REGEX = Regex("(?is)<(?:thought|think)>.*?</(?:thought|think)>")
     private val UNCLOSED_THOUGHT_REGEX = Regex("(?is)<(?:thought|think)>.*$")
     private val CHANNEL_THOUGHT_REGEX = Regex("(?is)<\\|channel>thought.*?<channel\\|>")
+    private val SPECIAL_TOKEN_ARTIFACT_REGEX = Regex("<\\|[^|>\\n]{1,48}\\|>")
     private val DASH_BLOCK_EXTRACT_REGEX = Regex("(?s)(?:^|\\n)\\s*---\\s*\\n(.*?)\\n\\s*---\\s*(?:\\n|$)")
     private val STANDALONE_DASH_LINE_REGEX = Regex("(?m)^\\s*-{3,}\\s*$")
     private val STRAY_XML_TAG_REGEX = Regex("(?i)</?(?:translate|target|output|subtitle|context|previous|next)>")
-    private val CONTEXT_HEADER_LINE_REGEX = Regex("(?im)^\\s*\\[(?:previous|next|context|target|background information|source text|translation tasks)[^\\]]*\\]\\s*$")
+    private val BENIGN_SOURCE_HEADER_LINE_REGEX = Regex("(?im)^\\s*\\[source\\s+text\\]\\s*$")
+    private val INLINE_SOURCE_HEADER_REGEX = Regex("(?i)\\[source\\s+text\\]")
+    private val CONTEXT_HEADER_LINE_REGEX = Regex(
+        "(?im)^\\s*(?:\\[(?:previous|next|context|target|background(?:\\s+information)?|source\\s+text|translation\\s+tasks|arka\\s+plan(?:\\s+bilgileri)?|kaynak\\s+metin|çeviri\\s+görevleri|hintergrund(?:informationen)?|quelltext|übersetzungsaufgaben|informations\\s+de\\s+contexte|texte\\s+source|información\\s+de\\s+contexto|texto\\s+fuente|справочная\\s+информация|исходный\\s+текст|背景信息|待翻译文本|背景情報|배경\\s*정보|معلومات\\s+الخلفية)[^\\]]*\\]|【(?:背景信息|待翻译文本|翻译任务|背景情報)[^】]*】)\\s*$"
+    )
+    private val LEAKED_META_HEADER_REGEX = Regex(
+        "(?i)(?:\\[(?:background(?:\\s+information)?|translation\\s+tasks|arka\\s+plan(?:\\s+bilgileri)?|kaynak\\s+metin|çeviri\\s+görevleri|hintergrund(?:informationen)?|quelltext|übersetzungsaufgaben|informations\\s+de\\s+contexte|texte\\s+source|información\\s+de\\s+contexto|texto\\s+fuente|справочная\\s+информация|исходный\\s+текст|背景信息|待翻译文本|背景情報|배경\\s*정보|معلومات\\s+الخلفية)[^\\]]*\\]|【(?:背景信息|待翻译文本|翻译任务|背景情報)[^】]*】)"
+    )
+    private val LEAKED_INSTRUCTION_REGEX = Regex(
+        "(?is)(?:" +
+            "taking\\s+the\\s+provided\\s+background\\s+information\\s+into\\s+consideration|" +
+            "please\\s+(?:accurately\\s+)?translate\\s+the\\s+following\\s+text\\s+into|" +
+            "translate\\s+the\\s+following\\s+text\\s+into\\s+[a-z][a-z\\s()-]{1,32}[.:]|" +
+            "only\\s+output\\s+the\\s+translated\\s+result|" +
+            "without\\s+any\\s+additional\\s+explanation|" +
+            "retain\\s+the\\s+exact\\s+same\\s+number\\s+of(?:\\s+\\|\\|\\|)?\\s+delimiters|" +
+            "strictly\\s+do\\s+not\\s+omit,?\\s+escape,?\\s+or\\s+translate|" +
+            "translation\\s+style\\s+(?:must\\s+)?strictly\\s+conform|" +
+            "keep\\s+the\\s+translation\\s+style\\s+strictly\\s+conforming|" +
+            "do\\s+not\\s+translate|" +
+            "arka\\s+plan\\s+bilgilerini\\s+dikkate\\s+alarak|" +
+            "verilen\\s+arka\\s+plan\\s+bilgiler|" +
+            "l[üu]tfen\\s+(?:a[şs]a[ğg][ıi]daki\\s+)?metni\\b.{0,120}\\b(?:[çc]evir|terc[üu]me)|" +
+            "a[şs]a[ğg][ıi]daki\\s+metni\\s+[^\\n]{2,48}\\b(?:[çc]evir|terc[üu]me)|" +
+            "ek\\s+a[çc][ıi]klama\\s+olmadan|" +
+            "ba[şs]ka\\s+(?:bir\\s+)?a[çc][ıi]klama\\s+olmadan|" +
+            "(?:sadece|yaln[ıi]zca)\\s+(?:[çc]evrilmi[şs]|[çc]eviri)\\s+sonuc|" +
+            "ayn[ıi]\\s+say[ıi]da\\s+(?:ay[ıi]r[ıi]c[ıi]|s[ıi]n[ıi]rlay[ıi]c[ıi])|" +
+            "[çc]eviri\\s+stili\\s+(?:kesinlikle|mutlaka)|" +
+            "将以下文本.{0,24}翻译为|" +
+            "只需要输出翻译后的结果|" +
+            "不要额外解释|" +
+            "保留等量的分隔符|" +
+            "绝对不可遗漏" +
+        ")"
+    )
+    private val BRACKETED_SEGMENT_REGEX = Regex("(?:\\[[^\\]]+\\]|【[^】]+】)")
+    private val NUMBERED_TASK_LINE_REGEX = Regex("(?m)(?:^|\\s)[1-9]\\.\\s+\\S+")
     private val HY_MT3_DELIMITER_SPLIT_REGEX = Regex("\\s*\\|\\|\\|\\s*")
     private val CODE_FENCE_REGEX = Regex("(?m)^```[a-zA-Z0-9_-]*\\s*$")
     private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
@@ -737,6 +782,15 @@ object AiSubtitlePlanner {
                 l == "th" || l.contains("thai") -> "th"
                 l == "tr" || l.contains("turkish") -> "tr"
                 l == "en" || l.contains("english") -> "en"
+                l == "de" || l.contains("german") -> "de"
+                l == "fr" || l.contains("french") -> "fr"
+                l == "es" || l.contains("spanish") -> "es"
+                l == "it" || l.contains("italian") -> "it"
+                l == "pt" || l.contains("portuguese") -> "pt"
+                l == "ru" || l.contains("russian") -> "ru"
+                l == "nl" || l.contains("dutch") -> "nl"
+                l == "pl" || l.contains("polish") -> "pl"
+                l == "uk" || l.contains("ukrainian") -> "uk"
                 else -> null
             }
         }
@@ -904,6 +958,253 @@ object AiSubtitlePlanner {
     }
 
     /**
+     * Multi-letter English function words that do NOT collide with common Japanese/Korean/Chinese
+     * romanized syllables ("no", "to", "so", "do", "in", "on", "na", "ni") when a European-only
+     * ASR model attempts to decode East Asian speech.
+     */
+    private val ENGLISH_STRONG_PROBE_WORDS = setOf(
+        "the", "and", "you", "that", "this", "with", "have", "from", "they", "what",
+        "just", "like", "know", "don't", "i'm", "it's", "about", "here", "there", "right",
+        "would", "will", "going", "because", "think", "want", "really", "something",
+        "actually", "people", "today", "thank", "please", "sorry", "good", "time",
+        "make", "take", "some", "very", "more", "when", "where", "which", "their",
+        "could", "should", "been", "were", "into", "your", "our", "out", "not", "but",
+        "are", "was", "for", "can", "come", "okay", "yeah", "hello", "everyone", "welcome"
+    )
+
+    /**
+     * Selects up to [maxClips] speech segments stratified across the ENTIRE video timeline rather
+     * than only the first few seconds, preventing a brief 3–5s English intro greeting ("Hey hello!")
+     * at the start of a Japanese/Korean/Turkish video from hijacking `AUTO` language detection.
+     */
+    fun selectStratifiedAutoProbeSegments(
+        vadSegments: List<VadSpeechSegment>,
+        maxClips: Int = 5
+    ): List<VadSpeechSegment> {
+        if (vadSegments.isEmpty()) return emptyList()
+        val safeMax = maxClips.coerceIn(1, 7)
+        val longCandidates = vadSegments.filter { it.durationMs >= 1_200L }
+        val pool = if (longCandidates.size >= minOf(3, vadSegments.size)) longCandidates else vadSegments
+        if (pool.size <= safeMax) return pool
+
+        // Spread anchors from 12%..88% of speech segments so index 0 (brief intro greeting)
+        // never dominates auto language detection on multi-segment videos.
+        val pickedIndices = LinkedHashSet<Int>(safeMax)
+        val n = pool.size
+        for (k in 0 until safeMax) {
+            val frac = if (safeMax == 1) 0.5 else 0.12 + (0.76 * k.toDouble() / (safeMax - 1).toDouble())
+            var idx = kotlin.math.round(frac * (n - 1)).toInt().coerceIn(0, n - 1)
+            while (idx in pickedIndices && idx < n - 1) idx++
+            while (idx in pickedIndices && idx > 0) idx--
+            pickedIndices.add(idx)
+        }
+        return pickedIndices.sorted().map { pool[it] }
+    }
+
+    /**
+     * Checks whether a single Parakeet Ultra probe clip transcript is genuinely high-confidence
+     * English speech (requiring >= 4 words, >= 2 distinct non-ambiguous English words, and strong
+     * English stopword density), preventing East Asian phoneme hallucinations ("no to so in") or
+     * short "hey hello" greetings from short-circuiting `AUTO` probing away from Qwen3-ASR.
+     */
+    fun isStrongEnglishAutoProbeClip(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        val nonAsciiLetters = clean.count { it.isLetter() && it.code > 127 }
+        val totalLetters = clean.count { it.isLetter() }.coerceAtLeast(1)
+        if (nonAsciiLetters.toDouble() / totalLetters.toDouble() > 0.08) return false
+
+        val tokens = clean.lowercase(Locale.US)
+            .replace(COMPARE_TOKEN_CLEAN_REGEX, " ")
+            .split(WHITESPACE_COLLAPSE_REGEX)
+            .filter { it.isNotEmpty() }
+        if (tokens.size < 4) return false
+
+        val distinctStrongHits = tokens.filter { it in ENGLISH_STRONG_PROBE_WORDS }.toSet().size
+        if (distinctStrongHits < 2) return false
+        return scoreEnglishText(clean) >= 0.55
+    }
+
+    /**
+     * Requires a strict majority (`> 50%` and `>= 2` clips on multi-clip probes) of stratified
+     * probe clips to be high-confidence English before short-circuiting `AUTO_ALL` to Parakeet
+     * Ultra without checking Balbal-v2-Manas and Qwen3-ASR.
+     */
+    fun hasStrongEnglishAutoProbeConsensus(clipTexts: List<String>): Boolean {
+        if (clipTexts.isEmpty()) return false
+        val strongCount = clipTexts.count { isStrongEnglishAutoProbeClip(it) }
+        if (clipTexts.size == 1) {
+            val words = clipTexts[0].trim().split(WHITESPACE_COLLAPSE_REGEX).count { it.isNotEmpty() }
+            return strongCount == 1 && words >= 6
+        }
+        return strongCount >= 2 && strongCount * 2 > clipTexts.size
+    }
+
+    /**
+     * Resolves the winning Asian/MENA specialist language from Qwen3-ASR's per-clip probe results.
+     * Any clip containing verified Asian/MENA specialist words wins even when other clips in the
+     * video contain English speech (since Qwen3-ASR natively understands both English and Asian/MENA
+     * languages, whereas Parakeet Ultra cannot transcribe Asian/MENA scripts at all).
+     */
+    fun resolveQwen3AutoProbeWinner(
+        clipDetectedCodes: List<String?>,
+        totalClips: Int
+    ): String? {
+        if (totalClips <= 0 || clipDetectedCodes.isEmpty()) return null
+        val specialistVotes = clipDetectedCodes.filterNotNull().filter { isQwen3SpecialistLang(it) }
+        if (specialistVotes.isEmpty()) return null
+        return specialistVotes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            ?: specialistVotes.first()
+    }
+
+    data class QwenAutoProbeDecision(
+        val targetEngine: AiAsrEngine?,
+        val detectedLangCode: String?,
+        val hasMixedEnglish: Boolean = false,
+        val needsBalbalVerification: Boolean = false
+    )
+
+    private val QWEN_EUROPEAN_LANG_CODES = setOf(
+        "de", "fr", "es", "it", "pt", "ru", "nl", "pl", "uk", "sv", "da", "fi", "cs", "el", "hu", "ro"
+    )
+
+    private fun detectNonLatinSpecialistScriptCode(text: String): String? {
+        var jpCount = 0
+        var koCount = 0
+        var hanCount = 0
+        var arCount = 0
+        var hiCount = 0
+        var thCount = 0
+        for (ch in text) {
+            when (ch.code) {
+                in 0x3040..0x30FF -> jpCount++
+                in 0xAC00..0xD7AF -> koCount++
+                in 0x4E00..0x9FFF -> hanCount++
+                in 0x0600..0x06FF -> arCount++
+                in 0x0900..0x097F -> hiCount++
+                in 0x0E00..0x0E7F -> thCount++
+            }
+        }
+        return when {
+            jpCount >= 2 || (jpCount >= 1 && hanCount >= 1) -> "ja"
+            koCount >= 2 -> "ko"
+            hanCount >= 2 -> "zh"
+            arCount >= 2 -> "ar"
+            hiCount >= 2 -> "hi"
+            thCount >= 2 -> "th"
+            else -> null
+        }
+    }
+
+    /**
+     * Specialist-priority `AUTO_ALL` decision from Qwen3-ASR probe clips `(detectedLangCode, cleanedText)`:
+     * 1. **Any** clip containing Asian/MENA specialist words or explicit Qwen3 specialist language tag
+     *    (`ja/ko/zh/yue/ar/fa/hi/id/ms/vi/th`) immediately selects [AiAsrEngine.QWEN3_ASR], even if
+     *    other clips contain English words (marks [QwenAutoProbeDecision.hasMixedEnglish] so bilingual
+     *    videos keep per-utterance auto language instead of forcing a single language option).
+     * 2. **Any** clip containing Turkish (`tr` tag or clear Turkish words/diacritics) immediately
+     *    selects [AiAsrEngine.BALBAL_MANAS_TR], even if English words are also present.
+     * 3. Only when ZERO specialist Asian/MENA or Turkish words exist across all probed clips does
+     *    routing proceed to [AiAsrEngine.PARAKEET_ULTRA] (with Balbal verification if Qwen3 returned
+     *    ambiguous/untagged Latin speech).
+     */
+    fun resolveSpecialistAutoRouteFromQwenProbe(
+        clipResults: List<Pair<String?, String>>
+    ): QwenAutoProbeDecision {
+        if (clipResults.isEmpty()) {
+            return QwenAutoProbeDecision(
+                targetEngine = null,
+                detectedLangCode = null,
+                needsBalbalVerification = true
+            )
+        }
+
+        val specialistVotes = mutableListOf<String>()
+        var turkishClipHits = 0
+        var englishClipHits = 0
+        var europeanClipHits = 0
+        val combinedTextBuilder = StringBuilder()
+
+        for ((rawCode, rawText) in clipResults) {
+            val clean = rawText.trim()
+            if (clean.isNotEmpty()) {
+                if (combinedTextBuilder.isNotEmpty()) combinedTextBuilder.append(' ')
+                combinedTextBuilder.append(clean)
+            }
+            val normCode = rawCode?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val scriptCode = detectNonLatinSpecialistScriptCode(clean)
+
+            when {
+                scriptCode != null -> specialistVotes.add(scriptCode)
+                normCode != null && isQwen3SpecialistLang(normCode) && clean.length >= 2 -> {
+                    specialistVotes.add(normCode)
+                }
+            }
+
+            val trScore = scoreTurkishText(clean)
+            val uniqueTrDiacritics = clean.count { it in "ğĞşŞıİ" }
+            val isTurkishClip = (normCode == "tr" && clean.length >= 2) ||
+                trScore >= 0.45 ||
+                (uniqueTrDiacritics >= 2 && trScore >= 0.25)
+            if (isTurkishClip) {
+                turkishClipHits++
+            }
+
+            if (normCode == "en" || isStrongEnglishAutoProbeClip(clean)) {
+                englishClipHits++
+            } else if (normCode != null && normCode in QWEN_EUROPEAN_LANG_CODES) {
+                europeanClipHits++
+            }
+        }
+
+        // Priority 1: ANY Asian/MENA specialist speech -> Qwen3-ASR (even if English is also spoken)
+        if (specialistVotes.isNotEmpty()) {
+            val winnerLang = specialistVotes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+                ?: specialistVotes.first()
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.QWEN3_ASR,
+                detectedLangCode = winnerLang,
+                hasMixedEnglish = englishClipHits > 0
+            )
+        }
+
+        // Priority 2: ANY Turkish speech -> Balbal-v2-Manas (even if English is also spoken)
+        if (turkishClipHits > 0) {
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.BALBAL_MANAS_TR,
+                detectedLangCode = "tr",
+                hasMixedEnglish = englishClipHits > 0
+            )
+        }
+
+        // Priority 3: Pure English or confirmed European -> Parakeet Ultra
+        val combined = combinedTextBuilder.toString()
+        val confirmedPureEnglish = englishClipHits >= 2 ||
+            (englishClipHits >= 1 && europeanClipHits == 0 && looksLikeEnglishText(combined))
+        if (confirmedPureEnglish) {
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.PARAKEET_ULTRA,
+                detectedLangCode = "en",
+                needsBalbalVerification = false
+            )
+        }
+        if (europeanClipHits > 0) {
+            return QwenAutoProbeDecision(
+                targetEngine = AiAsrEngine.PARAKEET_ULTRA,
+                detectedLangCode = "eu",
+                needsBalbalVerification = false
+            )
+        }
+
+        // Ambiguous/untagged Latin speech: verify with Balbal before falling back to Parakeet
+        return QwenAutoProbeDecision(
+            targetEngine = AiAsrEngine.PARAKEET_ULTRA,
+            detectedLangCode = if (looksLikeEnglishText(combined)) "en" else "eu",
+            needsBalbalVerification = true
+        )
+    }
+
+    /**
      * Builds the COMPLETE, ultra-short, editable raw system prompt sent verbatim to Gemma 4 E2B
      * for text-only subtitle translation (Thinking mode is enforced OFF via LiteRT-LM API).
      */
@@ -1040,9 +1341,110 @@ object AiSubtitlePlanner {
     }
 
     /**
+     * One planned Hy-MT3-1.8B execution batch.
+     *
+     * When [contextAnchorIndex] is non-null, [RemoteAiSubtitleService] prepends that immediately
+     * preceding cue inside Tencent's official `|||` Delimiters prompt (zero `[Background Information]`
+     * header) and drops translated index `0`, preserving cross-batch pronoun & clause continuity
+     * with zero prompt-leak risk.
+     */
+    data class HyMt3PlannedBatch(
+        val targetIndices: List<Int>,
+        val contextAnchorIndex: Int? = null
+    )
+
+    private const val HY_MT3_DELIMITER_TOKENS = 2
+
+    /**
+     * Estimates Hy-MT3-1.8B (Hunyuan 120k BPE) token count across Latin, extended Latin (Turkish/EU),
+     * Cyrillic/Greek/Arabic/Indic/Thai, and CJK/Kana/Hangul scripts so multi-cue batches stay
+     * strictly inside LiteRT-LM's fast `prefill_128` signature for every language.
+     */
+    fun estimateHyMt3Tokens(text: String): Int {
+        val clean = text.replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
+        if (clean.isEmpty()) return 0
+        var weight = 0.0
+        for (ch in clean) {
+            val code = ch.code
+            weight += when {
+                code < 0x0080 -> 0.215
+                code in 0x0080..0x024F -> 0.38
+                code in 0x0370..0x1FFF -> 0.50
+                code >= 0x2E80 -> 0.75
+                else -> 0.42
+            }
+        }
+        return ceil(weight).toInt().coerceAtLeast(1)
+    }
+
+    /**
+     * Computes a Latin-equivalent source length for leak/expansion sanity checks so dense CJK/Kana
+     * inputs (where 10 chars naturally expand into 35–45 Latin/Turkish chars) never false-positive.
+     */
+    internal fun effectiveHyMt3SourceLength(text: String): Int {
+        val clean = text.trim()
+        if (clean.isEmpty()) return 0
+        var units = 0.0
+        for (ch in clean) {
+            val code = ch.code
+            units += when {
+                code >= 0x2E80 -> 3.0
+                code in 0x0370..0x1FFF -> 1.4
+                else -> 1.0
+            }
+        }
+        return ceil(units).toInt().coerceAtLeast(clean.length)
+    }
+
+    internal fun estimateHyMt3BatchTemplateOverheadTokens(
+        styleLabel: String?,
+        effectiveCustomPrompt: String?
+    ): Int {
+        // Chat template wrapper (~6 tokens) + official Delimiters boilerplate (~44 tokens)
+        if (effectiveCustomPrompt != null) {
+            val styleExtra = if (styleLabel != null) 10 + estimateHyMt3Tokens(styleLabel) else 0
+            return 58 + estimateHyMt3Tokens(effectiveCustomPrompt) + styleExtra
+        }
+        if (styleLabel != null) {
+            return 50 + 10 + estimateHyMt3Tokens(styleLabel)
+        }
+        return 50
+    }
+
+    internal fun estimateHyMt3BatchPayloadTokens(lines: List<String>): Int {
+        if (lines.isEmpty()) return 0
+        var total = 0
+        for (idx in lines.indices) {
+            if (idx > 0) total += HY_MT3_DELIMITER_TOKENS
+            total += estimateHyMt3Tokens(lines[idx])
+        }
+        return total
+    }
+
+    /**
+     * Returns `true` when [nextText] grammatically continues [prevText] across a batch boundary
+     * (missing terminal punctuation, trailing ellipsis, or lowercase continuation start).
+     */
+    internal fun isMidSentenceContinuation(prevText: String, nextText: String): Boolean {
+        val prev = prevText.trim()
+        val next = nextText.trim()
+        if (prev.isEmpty() || next.isEmpty()) return false
+        val prevStripped = prev.trimEnd('"', '\'', '”', '’', ')', ']', '»', '」', '』')
+        if (prevStripped.isEmpty()) return false
+        val lastChar = prevStripped.last()
+        val hasTerminal = lastChar == '.' || lastChar == '?' || lastChar == '!' ||
+            lastChar == '…' || lastChar == '。' || lastChar == '？' || lastChar == '！'
+        if (!hasTerminal) return true
+        if (prevStripped.endsWith("...") || lastChar == '…') return true
+        val firstLetter = next.firstOrNull { it.isLetter() }
+        return firstLetter != null && firstLetter.isLowerCase()
+    }
+
+    /**
      * Groups consecutive ASR utterances into high-throughput batches (1–4 cues, <= [maxBatchChars]
-     * chars, <= [maxGapMs] silence gap) specifically tuned for `Hy-MT3-1.8B_int8.litertlm`:
-     * - Keeps prompt length inside LiteRT-LM's fast `prefill_128` bucket (~90–125 tokens), cutting
+     * chars, <= [maxSourceTokens] script-aware tokens, <= [maxGapMs] silence gap) tuned for
+     * `Hy-MT3-1.8B_int8.litertlm`:
+     * - Keeps prompt length inside LiteRT-LM's fast `prefill_128` bucket (~90–122 tokens), cutting
      *   conversation setup & prefill overhead by ~3x–4x while preserving natural cross-line dialogue
      *   context for pronouns without background-leak retries.
      * - Automatically isolates any utterance that already contains `|||` into a solo batch.
@@ -1051,23 +1453,28 @@ object AiSubtitlePlanner {
         utterances: List<TimedUtterance>,
         maxUtterancesPerBatch: Int = HY_MT3_MAX_BATCH_UTTERANCES,
         maxBatchChars: Int = HY_MT3_MAX_BATCH_CHARS,
-        maxGapMs: Long = HY_MT3_MAX_BATCH_GAP_MS
+        maxGapMs: Long = HY_MT3_MAX_BATCH_GAP_MS,
+        maxSourceTokens: Int = Int.MAX_VALUE
     ): List<List<Int>> {
         if (utterances.isEmpty()) return emptyList()
         val maxItems = maxUtterancesPerBatch.coerceAtLeast(1)
         val batches = ArrayList<List<Int>>((utterances.size + maxItems - 1) / maxItems)
         var current = ArrayList<Int>(maxItems)
         var currentChars = 0
+        var currentTokens = 0
 
         for (i in utterances.indices) {
             val u = utterances[i]
-            val cleanLen = u.originalText.trim().length
+            val cleanText = u.originalText.trim()
+            val cleanLen = cleanText.length
+            val lineTokens = estimateHyMt3Tokens(cleanText)
             val hasDelimiter = u.originalText.contains("|||")
             if (hasDelimiter) {
                 if (current.isNotEmpty()) {
                     batches.add(current)
                     current = ArrayList(maxItems)
                     currentChars = 0
+                    currentTokens = 0
                 }
                 batches.add(listOf(i))
                 continue
@@ -1077,18 +1484,26 @@ object AiSubtitlePlanner {
                 val prev = utterances[current.last()]
                 val gapMs = (u.startMs - prev.endMs).coerceAtLeast(0L)
                 val projectedChars = currentChars + HY_MT3_BATCH_DELIMITER.length + cleanLen
-                if (current.size >= maxItems || projectedChars > maxBatchChars || gapMs > maxGapMs) {
+                val projectedTokens = currentTokens + HY_MT3_DELIMITER_TOKENS + lineTokens
+                if (current.size >= maxItems ||
+                    projectedChars > maxBatchChars ||
+                    projectedTokens > maxSourceTokens ||
+                    gapMs > maxGapMs
+                ) {
                     batches.add(current)
                     current = ArrayList(maxItems)
                     currentChars = 0
+                    currentTokens = 0
                 }
             }
 
             current.add(i)
-            currentChars = if (current.size == 1) {
-                cleanLen
+            if (current.size == 1) {
+                currentChars = cleanLen
+                currentTokens = lineTokens
             } else {
-                currentChars + HY_MT3_BATCH_DELIMITER.length + cleanLen
+                currentChars += HY_MT3_BATCH_DELIMITER.length + cleanLen
+                currentTokens += HY_MT3_DELIMITER_TOKENS + lineTokens
             }
         }
         if (current.isNotEmpty()) {
@@ -1112,11 +1527,149 @@ object AiSubtitlePlanner {
         }
     }
 
-    private fun hyMt3OfficialStyleLabel(style: AiTranslationStyle): String? = when (style) {
-        AiTranslationStyle.NATURAL_DAILY -> null
+    /**
+     * Returns the exact English style instruction corresponding to [style] shown in the editable
+     * custom prompt box when the user picks a style preset (`NATURAL_DAILY` -> empty string).
+     */
+    fun presetPromptForStyle(style: AiTranslationStyle): String = when (style) {
+        AiTranslationStyle.NATURAL_DAILY -> ""
         AiTranslationStyle.FORMAL -> "Formal, polite, and clear subtitles"
         AiTranslationStyle.STREET_SLANG -> "Uncensored colloquial movie subtitles; never soften profanity"
     }
+
+    /**
+     * Resolves `(effectiveStyleLabel, effectiveCustomPrompt)` so selecting a preset chip (which
+     * populates the editable box with [presetPromptForStyle]) uses Hy-MT3's compact official Style
+     * template without double-injecting or bloating into `[Translation Tasks]`.
+     */
+    internal fun resolveEffectiveStyleAndCustomPrompt(
+        style: AiTranslationStyle,
+        customUserPrompt: String?
+    ): Pair<String?, String?> {
+        val cleanCustom = customUserPrompt
+            ?.replace('\r', ' ')
+            ?.replace('\n', ' ')
+            ?.replace(WHITESPACE_COLLAPSE_REGEX, " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val formalPreset = presetPromptForStyle(AiTranslationStyle.FORMAL)
+        val slangPreset = presetPromptForStyle(AiTranslationStyle.STREET_SLANG)
+        if (cleanCustom == null) {
+            return hyMt3OfficialStyleLabel(style) to null
+        }
+        if (cleanCustom.equals(formalPreset, ignoreCase = true)) {
+            return formalPreset to null
+        }
+        if (cleanCustom.equals(slangPreset, ignoreCase = true)) {
+            return slangPreset to null
+        }
+        val styleLabel = hyMt3OfficialStyleLabel(style)
+        if (styleLabel != null && cleanCustom.contains(styleLabel, ignoreCase = true)) {
+            return null to cleanCustom
+        }
+        return styleLabel to cleanCustom
+    }
+
+    /**
+     * Plans Hy-MT3-1.8B translation batches sized specifically for the active [style],
+     * [customUserPrompt], and utterance script density so prompts stay inside LiteRT-LM's fast
+     * `prefill_128` bucket instead of spilling into the ~8x-slower `prefill_1024` signature.
+     */
+    fun planHyMt3TranslationBatchesForPrompt(
+        utterances: List<TimedUtterance>,
+        style: AiTranslationStyle = AiTranslationStyle.NATURAL_DAILY,
+        customUserPrompt: String? = null
+    ): List<List<Int>> {
+        val (styleLabel, effectiveCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
+        val templateOverhead = estimateHyMt3BatchTemplateOverheadTokens(styleLabel, effectiveCustom)
+        val maxSourceTokens = (HY_MT3_PREFILL_128_SAFE_TOKENS - templateOverhead).coerceAtLeast(18)
+
+        if (effectiveCustom == null) {
+            return planHyMt3TranslationBatches(
+                utterances = utterances,
+                maxUtterancesPerBatch = HY_MT3_MAX_BATCH_UTTERANCES,
+                maxBatchChars = HY_MT3_MAX_BATCH_CHARS,
+                maxGapMs = HY_MT3_MAX_BATCH_GAP_MS,
+                maxSourceTokens = maxSourceTokens
+            )
+        }
+        val customLen = effectiveCustom.length
+        return if (customLen > 100 || maxSourceTokens < 24) {
+            // Long custom prompts (~31+ tokens) + [Translation Tasks] template (~65 tokens) leave
+            // <24 tokens in prefill_128: solo batches drop the delimiter clause (-25 tokens) and
+            // eliminate multi-line delimiter parse failures completely.
+            planHyMt3TranslationBatches(
+                utterances = utterances,
+                maxUtterancesPerBatch = 1,
+                maxBatchChars = 160
+            )
+        } else {
+            // Short custom prompt: compact 2-cue batches stay inside prefill_128 and surface the
+            // first translated cues immediately instead of stalling at 1%.
+            planHyMt3TranslationBatches(
+                utterances = utterances,
+                maxUtterancesPerBatch = 2,
+                maxBatchChars = (145 - customLen).coerceIn(70, 140),
+                maxSourceTokens = maxSourceTokens
+            )
+        }
+    }
+
+    /**
+     * Plans [HyMt3PlannedBatch]es with selective 1-cue overlap context anchoring:
+     * - Never emits `[Background Information]` prompts (zero meta-header leak surface).
+     * - Attaches `contextAnchorIndex = firstIdx - 1` ONLY when context is actually needed (solo
+     *   trailing batch OR mid-sentence boundary continuation), silence gap <= 3.8 s, no literal
+     *   `|||`, no custom `[Translation Tasks]` prompt, AND total prompt tokens with the anchor
+     *   still fit strictly inside `prefill_128` (`<= 122` tokens).
+     */
+    fun planHyMt3ExecutionBatches(
+        utterances: List<TimedUtterance>,
+        style: AiTranslationStyle = AiTranslationStyle.NATURAL_DAILY,
+        customUserPrompt: String? = null
+    ): List<HyMt3PlannedBatch> {
+        val rawBatches = planHyMt3TranslationBatchesForPrompt(utterances, style, customUserPrompt)
+        if (rawBatches.isEmpty()) return emptyList()
+
+        val (styleLabel, effectiveCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
+        val templateOverhead = estimateHyMt3BatchTemplateOverheadTokens(styleLabel, effectiveCustom)
+
+        return rawBatches.map { targetIndices ->
+            var anchorIdx: Int? = null
+            val firstIdx = targetIndices.firstOrNull() ?: -1
+            if (effectiveCustom == null &&
+                firstIdx > 0 &&
+                targetIndices.size <= HY_MT3_MAX_BATCH_UTTERANCES &&
+                targetIndices.none { utterances[it].originalText.contains("|||") }
+            ) {
+                val prevUtt = utterances[firstIdx - 1]
+                val firstUtt = utterances[firstIdx]
+                val prevText = prevUtt.originalText.trim()
+                val firstText = firstUtt.originalText.trim()
+                val gapMs = (firstUtt.startMs - prevUtt.endMs).coerceAtLeast(0L)
+                val needsAnchor = targetIndices.size == 1 || isMidSentenceContinuation(prevText, firstText)
+                if (needsAnchor &&
+                    !prevText.contains("|||") &&
+                    prevText.length in 2..HY_MT3_CONTEXT_ANCHOR_MAX_CHARS &&
+                    gapMs <= HY_MT3_CONTEXT_ANCHOR_MAX_GAP_MS
+                ) {
+                    val combinedLines = ArrayList<String>(targetIndices.size + 1)
+                    combinedLines.add(prevText)
+                    for (idx in targetIndices) {
+                        combinedLines.add(utterances[idx].originalText.trim())
+                    }
+                    val totalTokens = templateOverhead + estimateHyMt3BatchPayloadTokens(combinedLines)
+                    if (totalTokens <= HY_MT3_PREFILL_128_SAFE_TOKENS) {
+                        anchorIdx = firstIdx - 1
+                    }
+                }
+            }
+            HyMt3PlannedBatch(targetIndices = targetIndices, contextAnchorIndex = anchorIdx)
+        }
+    }
+
+    private fun hyMt3OfficialStyleLabel(style: AiTranslationStyle): String? =
+        presetPromptForStyle(style).takeIf { it.isNotEmpty() }
 
     private fun isChineseToEnglish(detectedSourceLangCode: String?, targetLangCode: String): Boolean {
         val src = detectedSourceLangCode?.trim()?.lowercase(Locale.US)
@@ -1126,9 +1679,10 @@ object AiSubtitlePlanner {
     /**
      * Builds Tencent's EXACT fine-tuned single-utterance user prompt for `Hy-MT3-1.8B` (which has
      * NO default system prompt per `tencent/Hy-MT3-1.8B` & `litert-community/Hy-MT3-1.8B`):
-     * - Non-empty [customUserPrompt] -> Official **Personalization** (`[Source Text]` + `[Translation Tasks]`)
+     * - Non-empty custom [customUserPrompt] -> Official **Personalization** (`[Source Text]` + `[Translation Tasks]`)
      * - Non-default [style] (`FORMAL`/`STREET_SLANG`) -> Official **Style** (`[{target_style}]`)
-     * - Non-null [previousLineForContext] -> Official **Structured Data 2** (`[Background Information]` + `[Source Text]`)
+     * - Non-null [previousLineForContext] (legacy/test path; runtime Stage 3 passes `null` and
+     *   uses official Delimiters overlap anchors instead) -> Official **Structured Data 2**
      * - Default -> Official **Default Translation** (Chinese prompt for `zh -> en`, English for all others)
      */
     fun buildHyMt3OfficialSinglePrompt(
@@ -1141,21 +1695,15 @@ object AiSubtitlePlanner {
     ): String {
         val targetName = languageEnglishName(targetLangCode)
         val cleanSource = sourceText.replace('\n', ' ').replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
-        val cleanCustom = customUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val (styleLabel, cleanCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
         val cleanPrev = previousLineForContext
             ?.replace('\n', ' ')
             ?.replace(WHITESPACE_COLLAPSE_REGEX, " ")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-        val styleLabel = hyMt3OfficialStyleLabel(style)
 
         if (cleanCustom != null) {
             return buildString {
-                if (cleanPrev != null) {
-                    appendLine("[Background Information]")
-                    appendLine(cleanPrev)
-                    appendLine()
-                }
                 appendLine("[Source Text]")
                 appendLine(cleanSource)
                 appendLine()
@@ -1173,11 +1721,6 @@ object AiSubtitlePlanner {
 
         if (styleLabel != null) {
             return buildString {
-                if (cleanPrev != null) {
-                    appendLine("[Background Information]")
-                    appendLine(cleanPrev)
-                    appendLine()
-                }
                 append("Please translate the following text into ").append(targetName)
                     .append(". Note that the translation style must strictly conform to [")
                     .append(styleLabel).appendLine("]:")
@@ -1192,7 +1735,7 @@ object AiSubtitlePlanner {
                 appendLine(cleanPrev)
                 appendLine()
                 append("Please translate the following text into ").append(targetName)
-                    .appendLine(", taking the provided background information into consideration.")
+                    .appendLine(", taking the provided background information into consideration. Output only the translated result without any additional explanation.")
                 appendLine()
                 appendLine("[Source Text]")
                 append(cleanSource)
@@ -1234,8 +1777,7 @@ object AiSubtitlePlanner {
 
         val targetName = languageEnglishName(targetLangCode)
         val joined = cleanedLines.joinToString(HY_MT3_BATCH_DELIMITER)
-        val cleanCustom = customUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
-        val styleLabel = hyMt3OfficialStyleLabel(style)
+        val (styleLabel, cleanCustom) = resolveEffectiveStyleAndCustomPrompt(style, customUserPrompt)
 
         if (cleanCustom != null) {
             return buildString {
@@ -1283,45 +1825,67 @@ object AiSubtitlePlanner {
         }
     }
 
+    private fun stripHyMt3WrapperArtifacts(rawOutput: String): String =
+        rawOutput
+            .replace(CHANNEL_THOUGHT_REGEX, "")
+            .replace(THOUGHT_BLOCK_REGEX, "")
+            .replace(UNCLOSED_THOUGHT_REGEX, "")
+            .replace(SPECIAL_TOKEN_ARTIFACT_REGEX, "")
+            .replace(CODE_FENCE_REGEX, "")
+            .trim()
+
+    private fun containsLeakedMetaOrInstruction(text: String, sourceReference: String = ""): Boolean {
+        LEAKED_META_HEADER_REGEX.find(text)?.let { m ->
+            if (!sourceReference.contains(m.value, ignoreCase = true)) return true
+        }
+        LEAKED_INSTRUCTION_REGEX.find(text)?.let { m ->
+            if (!sourceReference.contains(m.value, ignoreCase = true)) return true
+        }
+        return false
+    }
+
     /**
      * Strictly parses a Hy-MT3-1.8B multi-cue `|||` delimited response.
-     * Returns the aligned [List] of length [expectedCount] ONLY when every delimiter, segment, and
-     * sanity check passes 100%; otherwise returns `null` so [RemoteAiSubtitleService] immediately
-     * falls back to official single-line translation with zero dropped or misaligned cues.
+     * Returns the aligned [List] of length [expectedCount] ONLY when every delimiter, segment,
+     * multilingual anti-leak guard, and repetition-loop check passes 100%; otherwise returns `null`
+     * so [RemoteAiSubtitleService] immediately falls back with zero dropped, misaligned, or leaked cues.
      */
     fun parseHyMt3BatchResponse(
         rawOutput: String,
         expectedCount: Int,
-        sourceLines: List<String>
+        sourceLines: List<String>,
+        activeInstructionText: String? = null
     ): List<String>? {
         if (rawOutput.isBlank() || expectedCount <= 1 || sourceLines.size != expectedCount) return null
-        var cleaned = rawOutput
-            .replace(CHANNEL_THOUGHT_REGEX, "")
-            .replace(THOUGHT_BLOCK_REGEX, "")
-            .replace(UNCLOSED_THOUGHT_REGEX, "")
-            .replace(CODE_FENCE_REGEX, "")
-            .replace(CONTEXT_HEADER_LINE_REGEX, "")
-            .trim()
+        val joinedSource = sourceLines.joinToString(" ")
+        var cleaned = stripHyMt3WrapperArtifacts(rawOutput)
         if (cleaned.isEmpty()) return null
 
+        // Reject any prompt/background/instruction echo immediately before splitting
+        if (containsLeakedMetaOrInstruction(cleaned, joinedSource)) return null
+        cleaned = cleaned.replace(BENIGN_SOURCE_HEADER_LINE_REGEX, "").trim()
+        if (cleaned.isEmpty() || INLINE_SOURCE_HEADER_REGEX.containsMatchIn(cleaned)) return null
+
         val rawParts = cleaned.split(HY_MT3_DELIMITER_SPLIT_REGEX)
-        if (rawParts.size != expectedCount) return null
+        val alignedParts = when {
+            rawParts.size == expectedCount -> rawParts
+            else -> {
+                // Recover safely if the model only emitted a stray leading or trailing `|||`
+                val edgeTrimmed = rawParts.dropWhile { it.isBlank() }.dropLastWhile { it.isBlank() }
+                if (edgeTrimmed.size == expectedCount) edgeTrimmed else return null
+            }
+        }
 
         val result = ArrayList<String>(expectedCount)
         for (i in 0 until expectedCount) {
-            val part = sanitizeSubtitleLine(rawParts[i].replace('\n', ' '))
+            val part = sanitizeSubtitleLine(alignedParts[i].replace('\n', ' '))
             if (part.isEmpty() || isSilenceOrNoise(part)) return null
-            val lower = part.lowercase(Locale.US)
-            if (lower.contains("retain the exact same number of delimiters") ||
-                lower.contains("strictly do not omit") ||
-                lower.contains("[source text]") ||
-                lower.contains("[translation tasks]") ||
-                lower.contains("[background information]")
+            if (isSuspectedPromptOrContextLeak(
+                    translatedText = part,
+                    sourceText = sourceLines[i],
+                    activeInstructionText = activeInstructionText
+                ) || isSuspectedRepetitionLoop(part, sourceLines[i])
             ) {
-                return null
-            }
-            val srcLen = sourceLines[i].trim().length.coerceAtLeast(1)
-            if (srcLen >= 6 && part.length > max(srcLen * 3 + 45, 160)) {
                 return null
             }
             result.add(part)
@@ -1330,19 +1894,25 @@ object AiSubtitlePlanner {
     }
 
     /**
-     * Parses Hy-MT3-1.8B's translation output, stripping any echoed `[Source Text]` / `[Background Information]`
-     * headers, `<thought>` / `<|channel>thought` blocks, markdown fences, or `TRG:` labels.
+     * Parses Hy-MT3-1.8B's single-line translation output, stripping `<thought>` / special tokens /
+     * markdown fences / a single benign leading `[Source Text]` header, and immediately rejecting
+     * any leaked `[Background Information]` / `[Arka Plan Bilgileri]` / `[Translation Tasks]` or
+     * translated prompt instruction text.
      */
     fun parseGemmaTranslationResponse(rawOutput: String): String? {
         if (rawOutput.isBlank()) return null
-        var cleaned = rawOutput
-            .replace(CHANNEL_THOUGHT_REGEX, "")
-            .replace(THOUGHT_BLOCK_REGEX, "")
-            .replace(UNCLOSED_THOUGHT_REGEX, "")
-            .replace(CODE_FENCE_REGEX, "")
+        var cleaned = stripHyMt3WrapperArtifacts(rawOutput)
+        if (cleaned.isEmpty()) return null
+
+        // Hard-reject any leaked background/task header or prompt instruction before stripping headers
+        if (containsLeakedMetaOrInstruction(cleaned)) return null
+
+        // Allow stripping a single benign standalone `[Source Text]` line, but reject inline tags
+        cleaned = cleaned
+            .replace(BENIGN_SOURCE_HEADER_LINE_REGEX, "")
             .replace(CONTEXT_HEADER_LINE_REGEX, "")
             .trim()
-        if (cleaned.isEmpty()) return null
+        if (cleaned.isEmpty() || INLINE_SOURCE_HEADER_REGEX.containsMatchIn(cleaned)) return null
 
         DASH_BLOCK_EXTRACT_REGEX.find(cleaned)?.let { m ->
             val inner = m.groupValues[1].trim()
@@ -1370,30 +1940,159 @@ object AiSubtitlePlanner {
         val resolved = explicitTrg?.takeIf { it.isNotEmpty() }
             ?: keptLines.joinToString(" ").replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
         if (resolved.isEmpty() || isSilenceOrNoise(resolved)) return null
+        if (containsLeakedMetaOrInstruction(resolved)) return null
         return resolved
     }
 
     /**
-     * Detects when Hy-MT3 accidentally leaked `[Background Information]` context into its output
-     * (so [RemoteAiSubtitleService] automatically retries that line cleanly with zero context).
+     * Detects greedy decoding repetition loops (e.g. a word repeated >= 5x consecutively, a
+     * multi-word phrase repeated >= 3x consecutively, or a 5+ char CJK/no-space chunk repeated
+     * >= 4x consecutively when the source utterance does not contain the same repetition).
      */
-    fun isSuspectedContextLeak(
+    fun isSuspectedRepetitionLoop(text: String, sourceText: String = ""): Boolean {
+        val clean = text.replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
+        if (clean.length < 18) return false
+
+        val words = normalizeForLeakCheck(clean).split(' ').filter { it.isNotEmpty() }
+        val srcNorm = normalizeForLeakCheck(sourceText)
+        val srcWords = srcNorm.split(' ').filter { it.isNotEmpty() }
+        if (words.size >= 5) {
+            var maxRun = 1
+            var run = 1
+            for (i in 1 until words.size) {
+                if (words[i] == words[i - 1]) {
+                    run++
+                    if (run > maxRun) maxRun = run
+                } else {
+                    run = 1
+                }
+            }
+            if (maxRun >= 5 && !hasConsecutiveWordRun(srcWords, 4)) {
+                return true
+            }
+        }
+
+        if (words.size >= 6) {
+            val maxPhraseWords = min(6, words.size / 3)
+            for (n in 2..maxPhraseWords) {
+                var i = 0
+                while (i + n * 3 <= words.size) {
+                    var matches = true
+                    for (rep in 1..2) {
+                        for (k in 0 until n) {
+                            if (words[i + k] != words[i + rep * n + k]) {
+                                matches = false
+                                break
+                            }
+                        }
+                        if (!matches) break
+                    }
+                    if (matches) {
+                        val phrase = words.subList(i, i + n).joinToString(" ")
+                        if (phrase.length >= 8 && !srcNorm.contains("$phrase $phrase")) {
+                            return true
+                        }
+                    }
+                    i++
+                }
+            }
+        }
+
+        val compact = clean.replace(" ", "")
+        if (words.size <= 2 && compact.length >= 16) {
+            val srcCompact = sourceText.replace(" ", "")
+            val maxUnit = min(24, compact.length / 4)
+            for (unitLen in 4..maxUnit) {
+                var idx = 0
+                val limit = compact.length - unitLen * 4
+                while (idx <= limit) {
+                    val unit = compact.substring(idx, idx + unitLen)
+                    if (compact.regionMatches(idx + unitLen, unit, 0, unitLen) &&
+                        compact.regionMatches(idx + unitLen * 2, unit, 0, unitLen) &&
+                        compact.regionMatches(idx + unitLen * 3, unit, 0, unitLen) &&
+                        !srcCompact.contains(unit + unit + unit)
+                    ) {
+                        return true
+                    }
+                    idx++
+                }
+            }
+        }
+        return false
+    }
+
+    private fun hasConsecutiveWordRun(words: List<String>, targetRun: Int): Boolean {
+        if (words.size < targetRun) return false
+        var run = 1
+        for (i in 1 until words.size) {
+            if (words[i] == words[i - 1]) {
+                run++
+                if (run >= targetRun) return true
+            } else {
+                run = 1
+            }
+        }
+        return false
+    }
+
+    /**
+     * Universal multilingual leak guard catching:
+     * - Translated or raw prompt meta-headers (`[Arka Plan Bilgileri]`, `[Background Information]`,
+     *   `[Kaynak Metin]`, `[Çeviri Görevleri]`, `【背景信息】`, DE/FR/ES/RU/JA/KO/AR equivalents)
+     * - Translated or raw instruction text (`Lütfen metni aşağıdaki arka plan bilgilerini dikkate
+     *   alarak Türkçe'ye çevirin`, `only output the translated result`, delimiter instructions)
+     * - Language-agnostic structural leaks for all 45 target languages (>= 2 bracketed segments or
+     *   a single long >= 28-char bracketed block when source has none; numbered task lists `1. ... 2. ...`)
+     * - Echoed active style/custom instruction text or neighbor context lines
+     * - CJK-aware abnormal length inflation (including short < 8-char cues!)
+     */
+    fun isSuspectedPromptOrContextLeak(
         translatedText: String?,
         sourceText: String,
-        previousLine: String?,
-        nextLine: String?
+        previousLine: String? = null,
+        nextLine: String? = null,
+        activeInstructionText: String? = null
     ): Boolean {
         val out = translatedText?.trim() ?: return true
         if (out.isEmpty()) return true
+
         val lower = out.lowercase(Locale.US)
-        if (lower.contains("[background") || lower.contains("[source text") || lower.contains("do not translate")) {
+        if ((lower.contains("[background") || lower.contains("[source text") || lower.contains("do not translate")) &&
+            !sourceText.contains(out, ignoreCase = true)
+        ) {
             return true
         }
-        val hasContext = !previousLine.isNullOrBlank() || !nextLine.isNullOrBlank()
-        if (!hasContext) return false
+        if (containsLeakedMetaOrInstruction(out, sourceText)) {
+            return true
+        }
+
+        // Language-agnostic bracketed meta-header / instruction block leak check (all 45 languages)
+        val sourceHasBrackets = sourceText.contains('[') || sourceText.contains('【')
+        if (!sourceHasBrackets) {
+            val bracketMatches = BRACKETED_SEGMENT_REGEX.findAll(out).toList()
+            if (bracketMatches.size >= 2) return true
+            if (bracketMatches.any { it.value.length >= 30 }) return true
+        }
+
+        // Language-agnostic numbered [Translation Tasks] echo (`1. ... 2. ...`)
+        if (!NUMBERED_TASK_LINE_REGEX.containsMatchIn(sourceText) &&
+            out.contains("1. ") && out.contains("2. ")
+        ) {
+            return true
+        }
 
         val normOut = normalizeForLeakCheck(out)
         val normSrc = normalizeForLeakCheck(sourceText)
+
+        // Echoed custom prompt or style label
+        if (!activeInstructionText.isNullOrBlank()) {
+            val normInstr = normalizeForLeakCheck(activeInstructionText)
+            if (normInstr.length >= 12 && !normSrc.contains(normInstr) && normOut.contains(normInstr)) {
+                return true
+            }
+        }
+
+        // Echoed neighbor context
         for (ctx in listOfNotNull(previousLine, nextLine)) {
             val normCtx = normalizeForLeakCheck(ctx)
             if (normCtx.length >= 14 && !normSrc.contains(normCtx) && normOut.contains(normCtx)) {
@@ -1401,12 +2100,35 @@ object AiSubtitlePlanner {
             }
         }
 
-        val srcLen = sourceText.trim().length.coerceAtLeast(1)
-        if (srcLen >= 8 && out.length > max(srcLen * 3 + 25, 110)) {
+        // CJK-weighted length inflation check (also guards short < 8 char utterances against full prompt leaks!)
+        val effSrcLen = effectiveHyMt3SourceLength(sourceText).coerceAtLeast(1)
+        val maxAllowedChars = if (effSrcLen < 8) {
+            max(effSrcLen * 6 + 32, 72)
+        } else {
+            max(effSrcLen * 3 + 35, 115)
+        }
+        if (out.length > maxAllowedChars) {
             return true
         }
         return false
     }
+
+    /**
+     * Detects when Hy-MT3 accidentally leaked `[Background Information]` context or translated
+     * prompt instructions into its output (delegates to [isSuspectedPromptOrContextLeak]).
+     */
+    fun isSuspectedContextLeak(
+        translatedText: String?,
+        sourceText: String,
+        previousLine: String?,
+        nextLine: String?
+    ): Boolean = isSuspectedPromptOrContextLeak(
+        translatedText = translatedText,
+        sourceText = sourceText,
+        previousLine = previousLine,
+        nextLine = nextLine,
+        activeInstructionText = null
+    )
 
     private fun normalizeForLeakCheck(text: String): String =
         text.lowercase(Locale.US)

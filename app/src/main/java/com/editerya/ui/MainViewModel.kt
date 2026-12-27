@@ -98,6 +98,7 @@ data class WorkbenchUiState(
     val aiSystemPromptEditedByUser: Boolean = false,
     val isAiStudioExpanded: Boolean = true,
     val aiSubtitlesAutoAdded: Boolean = false,
+    val aiUseLoadedSubtitleForTranslation: Boolean = true,
     val aiInstalledModelIds: Set<String> = emptySet(),
     val aiDownloadState: AiModelDownloadState = AiModelDownloadState(),
     val aiJobState: AiSubtitleJobState = AiSubtitleJobState(),
@@ -866,6 +867,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateConfig { it.copy(subtitleSoftsubContainer = container) }
     }
 
+    private fun restoreTargetForDirectSubtitleTranslation(
+        state: WorkbenchUiState,
+        enableDirect: Boolean
+    ): Pair<AiTranslationTarget, String?> {
+        val restoredTarget = if (enableDirect && state.aiTranslationTarget == AiTranslationTarget.ORIGINAL_ONLY) {
+            state.aiLastActiveTranslationTarget.takeUnless { it == AiTranslationTarget.ORIGINAL_ONLY }
+                ?: if (AppLanguageController.language.value == AppLanguage.TR) {
+                    AiTranslationTarget.TO_TURKISH
+                } else {
+                    AiTranslationTarget.TO_ENGLISH
+                }
+        } else {
+            state.aiTranslationTarget
+        }
+        val restoredCustomTarget = if (
+            restoredTarget == AiTranslationTarget.CUSTOM && state.aiCustomTargetLanguageCode.isNullOrBlank()
+        ) {
+            state.aiLastActiveCustomTargetCode
+        } else {
+            state.aiCustomTargetLanguageCode
+        }
+        return restoredTarget to restoredCustomTarget
+    }
+
     fun loadExternalSubtitleUri(uri: Uri) {
         subtitleLoadJob?.cancel()
         subtitleLoadJob = viewModelScope.launch {
@@ -874,9 +899,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val loaded = FfmpegEngine.readExternalSubtitleFile(appContext, uri)
                 _uiState.update { state ->
                     val cfg = state.activeConfig ?: return@update state.copy(isLoadingSubtitle = false)
+                    val hasCues = loaded.cues.any { it.text.isNotBlank() }
+                    val (restoredTarget, restoredCustomTarget) = restoreTargetForDirectSubtitleTranslation(state, hasCues)
                     state.copy(
                         isLoadingSubtitle = false,
                         aiSubtitlesAutoAdded = false,
+                        aiUseLoadedSubtitleForTranslation = hasCues,
+                        aiTranslationTarget = restoredTarget,
+                        aiCustomTargetLanguageCode = restoredCustomTarget,
+                        aiExportBanner = null,
                         activeConfig = cfg.copy(
                             subtitleSourceName = loaded.fileName,
                             subtitleCues = loaded.cues,
@@ -901,6 +932,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAiUseLoadedSubtitleMode(useLoaded: Boolean) {
+        _uiState.update { state ->
+            val (restoredTarget, restoredCustomTarget) = restoreTargetForDirectSubtitleTranslation(state, useLoaded)
+            state.copy(
+                aiUseLoadedSubtitleForTranslation = useLoaded,
+                aiTranslationTarget = restoredTarget,
+                aiCustomTargetLanguageCode = restoredCustomTarget
+            )
+        }
+    }
+
     fun loadEmbeddedSubtitleTrack(track: SubtitleTrackInfo) {
         val media = _uiState.value.mediaInfo ?: return
         subtitleLoadJob?.cancel()
@@ -920,9 +962,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _uiState.update { state ->
                     val cfg = state.activeConfig ?: return@update state.copy(isLoadingSubtitle = false)
+                    val hasCues = cues.any { it.text.isNotBlank() }
+                    val (restoredTarget, restoredCustomTarget) = restoreTargetForDirectSubtitleTranslation(state, hasCues)
                     state.copy(
                         isLoadingSubtitle = false,
                         aiSubtitlesAutoAdded = false,
+                        aiUseLoadedSubtitleForTranslation = hasCues,
+                        aiTranslationTarget = restoredTarget,
+                        aiCustomTargetLanguageCode = restoredCustomTarget,
+                        aiExportBanner = null,
                         activeConfig = cfg.copy(
                             subtitleSourceName = label,
                             subtitleCues = cues,
@@ -1108,15 +1156,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectAiTranslationStyle(style: AiTranslationStyle) {
-        _uiState.update { it.copy(aiTranslationStyle = style) }
+        val presetPrompt = AiSubtitlePlanner.presetPromptForStyle(style)
+        _uiState.update {
+            it.copy(
+                aiTranslationStyle = style,
+                aiCustomSystemPrompt = presetPrompt,
+                aiSystemPromptEditedByUser = false
+            )
+        }
     }
 
     fun updateAiCustomSystemPrompt(prompt: String) {
         val clipped = if (prompt.length > 600) prompt.take(600) else prompt
-        _uiState.update {
-            it.copy(
+        val trimmed = clipped.trim()
+        val matchedPreset = when {
+            trimmed.isEmpty() -> AiTranslationStyle.NATURAL_DAILY
+            trimmed.equals(AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.FORMAL), ignoreCase = true) ->
+                AiTranslationStyle.FORMAL
+            trimmed.equals(AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.STREET_SLANG), ignoreCase = true) ->
+                AiTranslationStyle.STREET_SLANG
+            else -> null
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                aiTranslationStyle = matchedPreset ?: cur.aiTranslationStyle,
                 aiCustomSystemPrompt = clipped,
-                aiSystemPromptEditedByUser = clipped.isNotBlank()
+                aiSystemPromptEditedByUser = clipped.isNotBlank() && matchedPreset == null
             )
         }
     }
@@ -1195,7 +1260,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val media = state.mediaInfo ?: return
         val curS = AppLanguageController.currentStrings()
-        if (!media.hasAudio) {
+        val loadedCues = state.activeConfig?.subtitleCues?.filter { it.text.isNotBlank() }.orEmpty()
+        val isDirectSubtitleTranslation = state.aiUseLoadedSubtitleForTranslation && loadedCues.isNotEmpty()
+        if (!isDirectSubtitleTranslation && !media.hasAudio) {
             _uiState.update {
                 it.copy(
                     aiJobState = AiSubtitleJobState(
@@ -1216,25 +1283,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val translationStyle = state.aiTranslationStyle
         val customSystemPrompt = state.aiCustomSystemPrompt.trim()
         val resolvedTargetCode = AiSubtitlePlanner.resolveTargetLanguageCode(
-            sourceChoice = sourceLang,
-            customSourceLangCode = customSourceCode,
+            sourceChoice = if (isDirectSubtitleTranslation) AiSourceLanguage.AUTO else sourceLang,
+            customSourceLangCode = if (isDirectSubtitleTranslation) null else customSourceCode,
             targetChoice = target,
             customTargetLangCode = customTargetCode
         )
-        val needsTranslation = resolvedTargetCode != null
-        val totalSteps = if (needsTranslation) 3 else 2
-        val plannedAsrEngine = AiSubtitleStack.resolveAsrEngine(sourceLang, customSourceCode)
-        val initialEngineLabel = when (plannedAsrEngine) {
-            com.editerya.domain.AiAsrEngine.BALBAL_MANAS_TR -> "Balbal-v2-Manas"
-            com.editerya.domain.AiAsrEngine.PARAKEET_ULTRA -> "Parakeet Ultra"
-            com.editerya.domain.AiAsrEngine.QWEN3_ASR -> "Qwen3-ASR 0.6B"
-            com.editerya.domain.AiAsrEngine.AUTO_ALL -> ""
+        if (isDirectSubtitleTranslation && resolvedTargetCode == null) {
+            _uiState.update {
+                it.copy(
+                    aiJobState = AiSubtitleJobState(
+                        stage = AiSubtitleStage.FAILED,
+                        isScreenOpen = false,
+                        errorMessage = curS.aiSubSelectTargetHint
+                    )
+                )
+            }
+            return
         }
-        val initialDetectedLang = when (sourceLang) {
-            AiSourceLanguage.ENGLISH -> "EN"
-            AiSourceLanguage.TURKISH -> "TR"
-            AiSourceLanguage.CUSTOM -> customSourceCode?.uppercase()
-            AiSourceLanguage.AUTO -> null
+        val needsTranslation = isDirectSubtitleTranslation || resolvedTargetCode != null
+        val totalSteps = if (isDirectSubtitleTranslation) 1 else if (needsTranslation) 3 else 2
+        val plannedAsrEngine = AiSubtitleStack.resolveAsrEngine(sourceLang, customSourceCode)
+        val initialEngineLabel = if (isDirectSubtitleTranslation) {
+            "Hy-MT3-1.8B"
+        } else {
+            when (plannedAsrEngine) {
+                com.editerya.domain.AiAsrEngine.BALBAL_MANAS_TR -> "Balbal-v2-Manas"
+                com.editerya.domain.AiAsrEngine.PARAKEET_ULTRA -> "Parakeet Ultra"
+                com.editerya.domain.AiAsrEngine.QWEN3_ASR -> "Qwen3-ASR 0.6B"
+                com.editerya.domain.AiAsrEngine.AUTO_ALL -> ""
+            }
+        }
+        val initialDetectedLang = if (isDirectSubtitleTranslation) {
+            null
+        } else {
+            when (sourceLang) {
+                AiSourceLanguage.ENGLISH -> "EN"
+                AiSourceLanguage.TURKISH -> "TR"
+                AiSourceLanguage.CUSTOM -> customSourceCode?.uppercase()
+                AiSourceLanguage.AUTO -> null
+            }
         }
         val initialTargetLang = when (resolvedTargetCode) {
             null -> null
@@ -1246,12 +1333,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val initialStamps = ActivePerformanceStamps.resolveForGemmaPipeline(
             usedGpuBackend = false,
             usedMtp = false,
-            usedTenVad = true,
+            usedTenVad = !isDirectSubtitleTranslation,
             cpuSimd = simd,
             scudoLazyDecayActive = NativeCpuAffinity.isLoaded,
-            isTranslationPhase = false,
-            usedOnnxAsr = true,
-            usedSmartTurnV3 = true
+            isTranslationPhase = isDirectSubtitleTranslation,
+            usedOnnxAsr = !isDirectSubtitleTranslation,
+            usedSmartTurnV3 = !isDirectSubtitleTranslation
         )
 
         aiSubtitleGenJob?.cancel()
@@ -1261,20 +1348,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onCancel = ::cancelAiSubtitleGeneration
         )
         aiSubtitleGenJob = viewModelScope.launch {
+            val initialStage = if (isDirectSubtitleTranslation) {
+                AiSubtitleStage.TRANSLATING
+            } else {
+                AiSubtitleStage.EXTRACTING_AUDIO
+            }
+            val initialDetail = if (isDirectSubtitleTranslation) {
+                curS.aiSubStageLoadingGemma(AiSubtitleStack.translatorModel.displayName)
+            } else {
+                curS.aiSubStageExtractingAudio
+            }
+            val loadedSubName = state.activeConfig?.subtitleSourceName?.takeIf { it.isNotBlank() }
             _uiState.update {
                 it.copy(
                     aiJobState = AiSubtitleJobState(
-                        stage = AiSubtitleStage.EXTRACTING_AUDIO,
+                        stage = initialStage,
                         isScreenOpen = true,
                         stepIndex = 1,
                         totalSteps = totalSteps,
                         percent = 1,
-                        detailMessage = curS.aiSubStageExtractingAudio,
+                        detailMessage = initialDetail,
                         activeEngineLabel = initialEngineLabel,
-                        mediaFileName = media.fileName,
+                        mediaFileName = if (isDirectSubtitleTranslation && loadedSubName != null) loadedSubName else media.fileName,
                         totalDurationSec = media.durationSec,
                         detectedLanguage = initialDetectedLang,
                         translatedTargetLanguage = initialTargetLang,
+                        totalUnits = if (isDirectSubtitleTranslation) loadedCues.size else 0,
                         activeEngineStamps = initialStamps,
                         previewGroups = emptyList()
                     ),
@@ -1284,7 +1383,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             var session: RemoteAiSubtitleClient.Session? = null
+            var tempPreloadedSrtFile: File? = null
             try {
+                if (isDirectSubtitleTranslation) {
+                    tempPreloadedSrtFile = withContext(Dispatchers.IO) {
+                        val f = File(appContext.cacheDir, "preloaded_sub_${System.currentTimeMillis()}.srt")
+                        f.writeText(SubtitleParser.toSrt(loadedCues), Charsets.UTF_8)
+                        f
+                    }
+                }
                 session = RemoteAiSubtitleClient.bind(appContext)
                 if (session == null) {
                     val s = AppLanguageController.currentStrings()
@@ -1300,10 +1407,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                val requiredSpecs = if (isDirectSubtitleTranslation) {
+                    listOf(AiSubtitleStack.translatorModel)
+                } else {
+                    AiSubtitleStack.requiredModels(sourceLang, customSourceCode, needsTranslation)
+                }
                 val resolvedModelLocs = withContext(Dispatchers.IO) {
                     val allResolved = AiModelManager.resolveAllModels(appContext)
                     val map = LinkedHashMap<String, String>()
-                    for (spec in AiSubtitleStack.requiredModels(sourceLang, customSourceCode, needsTranslation)) {
+                    for (spec in requiredSpecs) {
                         allResolved[spec]?.rawLocation?.let { loc ->
                             map[spec.id] = loc
                         }
@@ -1321,6 +1433,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     translationStyle = translationStyle,
                     customSystemPrompt = customSystemPrompt.takeIf { it.isNotEmpty() },
                     modelLocations = resolvedModelLocs,
+                    preloadedSubtitlesPath = tempPreloadedSrtFile?.absolutePath,
                     onProgress = { prog ->
                         if (prog.stage == AiSubtitleStage.EXTRACTING_AUDIO ||
                             prog.stage == AiSubtitleStage.TRANSCRIBING ||
@@ -1375,7 +1488,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     processedUnits = prog.processedUnits,
                                     totalUnits = prog.totalUnits,
                                     detectedLanguage = prog.detectedLanguage ?: prev.detectedLanguage,
-                                    translatedTargetLanguage = if (prog.totalSteps <= 2) null else (prog.translatedTargetLanguage ?: prev.translatedTargetLanguage),
+                                    translatedTargetLanguage = if (prog.totalSteps == 2 && prog.stage != AiSubtitleStage.TRANSLATING) null else (prog.translatedTargetLanguage ?: prev.translatedTargetLanguage),
                                     liveCpuStatus = prog.liveCpuStatus ?: prev.liveCpuStatus,
                                     activeEngineStamps = prog.activeEngineStamps?.takeIf { it.isNotEmpty() } ?: prev.activeEngineStamps,
                                     previewGroups = updatedGroups
@@ -1430,9 +1543,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val srcTag = result.detectedLanguage?.uppercase() ?: "AI"
+                val srcTag = result.detectedLanguage?.takeUnless { it.equals("SUB", ignoreCase = true) }?.uppercase() ?: "AI"
                 val tgtTag = result.translatedTargetLanguage?.uppercase()
-                val sourceLabel = if (tgtTag != null) "AI_${srcTag}_to_${tgtTag}.srt" else "AI_${srcTag}.srt"
+                val sourceLabel = if (isDirectSubtitleTranslation) {
+                    val base = (state.activeConfig?.subtitleSourceName ?: "subtitle")
+                        .substringBeforeLast('.')
+                        .ifBlank { "subtitle" }
+                    if (tgtTag != null) "${base}_${tgtTag}.srt" else "${base}_translated.srt"
+                } else {
+                    if (tgtTag != null) "AI_${srcTag}_to_${tgtTag}.srt" else "AI_${srcTag}.srt"
+                }
 
                 _uiState.update { cur ->
                     val cfg = cur.activeConfig
@@ -1475,6 +1595,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 EncodingForegroundService.stopAiSubtitleCapsule(appContext)
                 session?.close()
+                tempPreloadedSrtFile?.let { runCatching { it.delete() } }
             }
         }
     }

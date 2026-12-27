@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -121,6 +124,7 @@ private enum class AiLangPickerMode { NONE, SOURCE, TARGET, PINNED_FROM_SOURCE, 
  *
  * Automatically collapses once AI subtitles are generated & loaded into the studio (re-openable anytime on tap).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AiSubtitleStudioCard(
     media: MediaInfo,
@@ -128,6 +132,7 @@ fun AiSubtitleStudioCard(
     viewModel: MainViewModel,
     onStartGenerateClick: () -> Unit = { viewModel.startAiSubtitleGeneration() },
     onDownloadModelsClick: () -> Unit = { viewModel.downloadRequiredAiModels() },
+    downloadProgressBringIntoViewRequester: BringIntoViewRequester? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -166,8 +171,20 @@ fun AiSubtitleStudioCard(
 
     var activeLangPicker by remember { mutableStateOf(AiLangPickerMode.NONE) }
 
-    val isNoTranslation = translationTarget == AiTranslationTarget.ORIGINAL_ONLY
-    val needsTranslation = translationTarget.requiresTranslation
+    val activeConfig = uiState.activeConfig
+    val loadedSubtitleCues = remember(activeConfig?.subtitleCues) {
+        activeConfig?.subtitleCues?.filter { it.text.isNotBlank() }.orEmpty()
+    }
+    val hasLoadedSubtitles = loadedSubtitleCues.isNotEmpty()
+    val loadedSubtitleName = activeConfig?.subtitleSourceName.orEmpty().ifBlank { "subtitles.srt" }
+    val isDirectSubtitleTranslation = hasLoadedSubtitles && uiState.aiUseLoadedSubtitleForTranslation
+    val isNoTranslation = !isDirectSubtitleTranslation && translationTarget == AiTranslationTarget.ORIGINAL_ONLY
+    val needsTranslation = isDirectSubtitleTranslation || translationTarget.requiresTranslation
+    val inputSectionAlphaState = animateFloatAsState(
+        targetValue = if (isDirectSubtitleTranslation) 0.40f else 1f,
+        animationSpec = tween(200),
+        label = "ai_input_lang_alpha"
+    )
     val translationTargetsAlphaState = animateFloatAsState(
         targetValue = if (isNoTranslation) 0.42f else 1f,
         animationSpec = tween(200),
@@ -211,7 +228,8 @@ fun AiSubtitleStudioCard(
     val installedSuiteCount = allSuiteModels.size - missingModels.size
     val missingBytes = remember(missingModels) { missingModels.sumOf { it.expectedBytes } }
     val totalStackBytes = remember { AiModelManager.totalFullSuiteBytes() }
-    val allRequiredReady = missingModels.isEmpty()
+    val translatorReady = AiSubtitleStack.translatorModel.id in installedIds
+    val allRequiredReady = if (isDirectSubtitleTranslation) translatorReady else missingModels.isEmpty()
     val hasAnyModelInstalled = installedIds.isNotEmpty()
     val controlsLocked = downloadState.isDownloading || jobState.isRunning
 
@@ -373,7 +391,7 @@ fun AiSubtitleStudioCard(
                         isTurkish = isTurkish
                     )
 
-                    if (!media.hasAudio) {
+                    if (!media.hasAudio && !isDirectSubtitleTranslation) {
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = extColors.keyframeContainer,
@@ -402,35 +420,122 @@ fun AiSubtitleStudioCard(
                     }
 
                     // 1. Input language row (both TR & EN):
-                    //    Auto | English | <Pinned 2nd Lang + edit icon> (default: Turkish in TR, German in EN) | Other ▾
+                    //    Dimmed & clearly labeled when a loaded subtitle is selected for direct Hy-MT3 translation.
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Text(
-                            text = strings.aiSubSourceLangLabel,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = strings.aiSubSourceLangLabel,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (isDirectSubtitleTranslation) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            if (hasLoadedSubtitles && !isDirectSubtitleTranslation) {
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .clickable(enabled = !controlsLocked) {
+                                            viewModel.setAiUseLoadedSubtitleMode(true)
+                                        }
+                                        .testTag("ai_switch_to_loaded_subtitle_button")
+                                ) {
+                                    Text(
+                                        text = strings.aiSubUseLoadedSubtitleButton,
+                                        style = MonoLabelStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isDirectSubtitleTranslation) {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_loaded_subtitle_selected_banner"),
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Subtitles,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = strings.aiSubLoadedSubtitleBanner(loadedSubtitleName, loadedSubtitleCues.size),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (media.hasAudio) {
+                                        Surface(
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, extColors.subtleBorder),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .clickable(enabled = !controlsLocked) {
+                                                    viewModel.setAiUseLoadedSubtitleMode(false)
+                                                }
+                                                .testTag("ai_switch_to_audio_asr_button")
+                                        ) {
+                                            Text(
+                                                text = strings.aiSubUseAudioInsteadButton,
+                                                style = MonoLabelStyle.copy(fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { alpha = inputSectionAlphaState.value }
+                                .testTag("ai_input_language_chips_row"),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            val inputChipsEnabled = !controlsLocked && !isDirectSubtitleTranslation
                             AiCompactChoiceChip(
                                 label = strings.aiSubLangAuto,
-                                selected = sourceLang == AiSourceLanguage.AUTO,
-                                enabled = !controlsLocked,
+                                selected = !isDirectSubtitleTranslation && sourceLang == AiSourceLanguage.AUTO,
+                                enabled = inputChipsEnabled,
                                 onClick = { viewModel.selectAiSourceLanguage(AiSourceLanguage.AUTO) },
                                 modifier = Modifier.weight(1f)
                             )
                             AiCompactChoiceChip(
                                 label = strings.aiSubLangEn,
-                                selected = sourceLang == AiSourceLanguage.ENGLISH,
-                                enabled = !controlsLocked,
+                                selected = !isDirectSubtitleTranslation && sourceLang == AiSourceLanguage.ENGLISH,
+                                enabled = inputChipsEnabled,
                                 onClick = { viewModel.selectAiSourceLanguage(AiSourceLanguage.ENGLISH) },
                                 modifier = Modifier.weight(1f)
                             )
                             AiCustomizableSecondLangChip(
                                 label = pinnedSecondaryLang.localizedName(isTurkish),
-                                selected = isPinnedSourceSelected,
-                                enabled = !controlsLocked,
+                                selected = !isDirectSubtitleTranslation && isPinnedSourceSelected,
+                                enabled = inputChipsEnabled,
                                 editContentDescription = strings.aiSubEditSecondaryLangCd,
                                 editTestTag = "ai_pinned_secondary_lang_edit_source",
                                 onSelect = { viewModel.selectAiCustomSourceLanguage(pinnedSecondaryLang.code) },
@@ -441,8 +546,8 @@ fun AiSubtitleStudioCard(
                             )
                             AiCompactChoiceChip(
                                 label = customSourceLabel,
-                                selected = !activeSourceOtherCode.isNullOrBlank(),
-                                enabled = !controlsLocked,
+                                selected = !isDirectSubtitleTranslation && !activeSourceOtherCode.isNullOrBlank(),
+                                enabled = inputChipsEnabled,
                                 onClick = { activeLangPicker = AiLangPickerMode.SOURCE },
                                 modifier = Modifier
                                     .weight(1f)
@@ -477,10 +582,11 @@ fun AiSubtitleStudioCard(
                             AiCompactChoiceChip(
                                 label = strings.aiSubTargetOriginal,
                                 selected = isNoTranslation,
-                                enabled = !controlsLocked,
+                                enabled = !controlsLocked && !isDirectSubtitleTranslation,
                                 onClick = { viewModel.selectAiTranslationTarget(AiTranslationTarget.ORIGINAL_ONLY) },
                                 modifier = Modifier
                                     .weight(1.06f)
+                                    .graphicsLayer { alpha = if (isDirectSubtitleTranslation) 0.35f else 1f }
                                     .testTag("ai_target_no_translation_chip")
                             )
                             Row(
@@ -683,111 +789,125 @@ fun AiSubtitleStudioCard(
                     HorizontalDivider(color = extColors.subtleBorder.copy(alpha = 0.65f))
 
                     // 4. Zero-permission private-storage model status & simultaneous parallel download progress
-                    if (downloadState.isDownloading) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.aiSubDownloadingParallel(
-                                    downloadState.activeModelIndex.coerceAtLeast(0),
-                                    downloadState.totalModelsInBatch.coerceAtLeast(1)
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (downloadProgressBringIntoViewRequester != null) {
+                                    Modifier.bringIntoViewRequester(downloadProgressBringIntoViewRequester)
+                                } else {
+                                    Modifier
+                                }
                             )
-                            LinearProgressIndicator(
-                                progress = { downloadState.percent / 100f },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(7.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val speedMb = downloadState.speedBytesPerSec / (1024.0 * 1024.0)
-                                val speedPart = if (speedMb >= 0.05) {
-                                    String.format(Locale.US, " · %.1f MB/s", speedMb)
-                                } else ""
+                            .testTag("ai_download_status_section"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (downloadState.isDownloading) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    text = "${AiSubtitlePlanner.formatModelSize(downloadState.downloadedBytes)} / " +
-                                        "${AiSubtitlePlanner.formatModelSize(downloadState.totalBytes)} (${downloadState.percent}%)$speedPart",
-                                    style = MonoLabelStyle,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = strings.aiSubDownloadingParallel(
+                                        downloadState.activeModelIndex.coerceAtLeast(0),
+                                        downloadState.totalModelsInBatch.coerceAtLeast(1)
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
-                                TextButton(
-                                    onClick = { viewModel.cancelAiModelDownload() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(text = strings.aiSubActionCancel, style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
+                                LinearProgressIndicator(
+                                    progress = { downloadState.percent / 100f },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(7.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                )
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        imageVector = if (allRequiredReady) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
-                                        contentDescription = null,
-                                        tint = if (allRequiredReady) extColors.lossless else MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    val speedMb = downloadState.speedBytesPerSec / (1024.0 * 1024.0)
+                                    val speedPart = if (speedMb >= 0.05) {
+                                        String.format(Locale.US, " · %.1f MB/s", speedMb)
+                                    } else ""
                                     Text(
-                                        text = if (allRequiredReady) {
-                                            "${strings.aiSubModelsReadyBadge} ($installedSuiteCount/${allSuiteModels.size})"
-                                        } else {
-                                            strings.aiSubModelsMissingBadge(AiSubtitlePlanner.formatModelSize(missingBytes))
-                                        },
-                                        style = MonoLabelStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
-                                        color = if (allRequiredReady) extColors.lossless else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        text = "${AiSubtitlePlanner.formatModelSize(downloadState.downloadedBytes)} / " +
+                                            "${AiSubtitlePlanner.formatModelSize(downloadState.totalBytes)} (${downloadState.percent}%)$speedPart",
+                                        style = MonoLabelStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                }
-                                if (hasAnyModelInstalled && !jobState.isRunning) {
-                                    IconButton(
-                                        onClick = { viewModel.deleteAllAiStackModels() },
-                                        modifier = Modifier.size(30.dp)
+                                    TextButton(
+                                        onClick = { viewModel.cancelAiModelDownload() },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.DeleteOutline,
-                                            contentDescription = strings.aiSubActionDeleteModels,
-                                            tint = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.size(17.dp)
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
                                         )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(text = strings.aiSubActionCancel, style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (allRequiredReady) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
+                                            contentDescription = null,
+                                            tint = if (allRequiredReady) extColors.lossless else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (allRequiredReady) {
+                                                "${strings.aiSubModelsReadyBadge} ($installedSuiteCount/${allSuiteModels.size})"
+                                            } else {
+                                                strings.aiSubModelsMissingBadge(AiSubtitlePlanner.formatModelSize(missingBytes))
+                                            },
+                                            style = MonoLabelStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                                            color = if (allRequiredReady) extColors.lossless else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (hasAnyModelInstalled && !jobState.isRunning) {
+                                        IconButton(
+                                            onClick = { viewModel.deleteAllAiStackModels() },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = strings.aiSubActionDeleteModels,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                    }
+                                }
 
-                            Text(
-                                text = strings.aiSubPersistentStorageNote,
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 15.5.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.90f)
-                            )
-                            if (!downloadState.errorMessage.isNullOrBlank()) {
                                 Text(
-                                    text = downloadState.errorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
+                                    text = strings.aiSubPersistentStorageNote,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 15.5.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.90f)
                                 )
+                                if (!downloadState.errorMessage.isNullOrBlank()) {
+                                    Text(
+                                        text = downloadState.errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                         }
                     }
@@ -861,9 +981,13 @@ fun AiSubtitleStudioCard(
                             )
                         }
                     } else {
+                        val canStartDirect = isDirectSubtitleTranslation &&
+                            translationTarget != AiTranslationTarget.ORIGINAL_ONLY &&
+                            !controlsLocked
+                        val canStartAudio = !isDirectSubtitleTranslation && media.hasAudio && !controlsLocked
                         Button(
                             onClick = onStartGenerateClick,
-                            enabled = media.hasAudio && !controlsLocked,
+                            enabled = canStartDirect || canStartAudio,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(46.dp)
@@ -874,13 +998,17 @@ fun AiSubtitleStudioCard(
                             )
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
+                                imageVector = if (isDirectSubtitleTranslation) Icons.Rounded.Translate else Icons.Rounded.AutoAwesome,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = strings.aiSubActionGenerate,
+                                text = if (isDirectSubtitleTranslation) {
+                                    strings.aiSubActionTranslateLoaded
+                                } else {
+                                    strings.aiSubActionGenerate
+                                },
                                 fontWeight = FontWeight.SemiBold
                             )
                         }

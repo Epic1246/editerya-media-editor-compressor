@@ -597,5 +597,391 @@ class AiSubtitlePlannerTest {
         assertEquals(AiModelSpec.QWEN3_ASR_TOKENIZER_CONFIG, AiModelManager.matchModelSpecByFileName("tokenizer_config.json"))
         assertEquals(AiModelSpec.QWEN3_ASR_VOCAB, AiModelManager.matchModelSpecByFileName("vocab.json"))
     }
+
+    @Test
+    fun stylePresetPromptDeduplicatesAndCustomPromptShrinksBatchesForPrefill128() {
+        val formalPreset = AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.FORMAL)
+        val slangPreset = AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.STREET_SLANG)
+        assertEquals("", AiSubtitlePlanner.presetPromptForStyle(AiTranslationStyle.NATURAL_DAILY))
+        assertTrue(formalPreset.isNotBlank())
+        assertTrue(slangPreset.isNotBlank())
+
+        // Passing the populated preset text into buildHyMt3OfficialBatchPrompt uses compact Style template (NO [Translation Tasks] bloat!)
+        val formalPrompt = AiSubtitlePlanner.buildHyMt3OfficialBatchPrompt(
+            targetLangCode = "tr",
+            sourceLines = listOf("Good evening.", "Please have a seat."),
+            style = AiTranslationStyle.FORMAL,
+            customUserPrompt = formalPreset
+        )
+        assertTrue(formalPrompt.contains("[$formalPreset]"))
+        assertFalse("Preset text must NOT inflate into [Translation Tasks]", formalPrompt.contains("[Translation Tasks]"))
+
+        // Batch planning shrinks cleanly for short vs long custom prompts to stay inside prefill_128
+        val utterances = (0 until 6).map { i ->
+            AiSubtitlePlanner.TimedUtterance(
+                startMs = i * 2000L,
+                endMs = i * 2000L + 1500L,
+                originalText = "This is subtitle sentence number $i in the video.",
+                translatedText = null
+            )
+        }
+        val defaultBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+            utterances = utterances,
+            style = AiTranslationStyle.FORMAL,
+            customUserPrompt = formalPreset
+        )
+        assertTrue("Preset prompt keeps full 4-cue batching", defaultBatches.first().size == 4)
+
+        val shortCustomBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+            utterances = utterances,
+            style = AiTranslationStyle.NATURAL_DAILY,
+            customUserPrompt = "Use crisp cinema phrasing."
+        )
+        assertTrue("Short custom prompt caps batch size <= 2", shortCustomBatches.all { it.size <= 2 })
+
+        val longCustomBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(
+            utterances = utterances,
+            style = AiTranslationStyle.NATURAL_DAILY,
+            customUserPrompt = "Translate using classic historical Ottoman period dialogue with formal pronouns and preserve every character title accurately."
+        )
+        assertTrue("Long custom prompt (>100 chars) uses solo batches to avoid prefill_1024 cliff", longCustomBatches.all { it.size == 1 })
+        assertEquals(6, longCustomBatches.size)
+    }
+
+    @Test
+    fun hyMt3MultilingualLeakGuardsBlockTurkishAndUniversalPromptEchoes() {
+        // Exact real-world leak reported in production must be rejected at every layer
+        val exactTurkishLeak = "[Arka Plan Bilgileri] [Lütfen metni aşağıdaki arka plan bilgilerini dikkate alarak Türkçe'ye çevirin]"
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse(exactTurkishLeak))
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = exactTurkishLeak,
+                sourceText = "Let's go."
+            )
+        )
+        assertNull(
+            AiSubtitlePlanner.parseHyMt3BatchResponse(
+                rawOutput = "Merhaba. ||| $exactTurkishLeak",
+                expectedCount = 2,
+                sourceLines = listOf("Hello.", "Let's go.")
+            )
+        )
+
+        // Full multi-line translated Turkish prompt leak & non-Turkish localized header leaks
+        val turkishFullLeak = "[Arka Plan Bilgileri]\nÖnceki satır\n\nLütfen aşağıdaki metni verilen arka plan bilgilerini dikkate alarak Türkçe'ye çevirin.\n\n[Kaynak Metin]\nMerhaba"
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse(turkishFullLeak))
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse("[Hintergrundinformationen]\nVorheriger Satz\n\n[Quelltext]\nHallo"))
+        assertNull(AiSubtitlePlanner.parseGemmaTranslationResponse("【背景信息】\n上一句\n【待翻译文本】\n你好"))
+
+        // Language-agnostic structural bracket leak (2 bracket blocks or single >= 30 char bracket block)
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "[Contexte] [Veuillez traduire le texte suivant en français]",
+                sourceText = "Good morning."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "[Bitte übersetzen Sie den folgenden Text ohne zusätzliche Erklärung]",
+                sourceText = "Okay."
+            )
+        )
+
+        // Numbered [Translation Tasks] echo & echoed active custom instruction
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "1. Kısa sinema dili kullan. 2. Metni çevir.",
+                sourceText = "Let's move."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Use crisp cinema phrasing. Hemen gidelim.",
+                sourceText = "Let's go right now.",
+                activeInstructionText = "Use crisp cinema phrasing."
+            )
+        )
+
+        // Short cue (< 8 chars) inflated by long leaked prompt is caught, while natural CJK->TR expansion passes
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Bu cümle kısa bir kelimenin çevirisi olamayacak kadar uzun bir talimat metni ve ekstra açıklama içeriyor.",
+                sourceText = "Okay."
+            )
+        )
+        assertFalse(
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Tamam, anlaşıldı.",
+                sourceText = "Okay."
+            )
+        )
+        assertFalse(
+            "Dense Japanese sentence expanding naturally into Turkish must NOT false-positive",
+            AiSubtitlePlanner.isSuspectedPromptOrContextLeak(
+                translatedText = "Bugün burada olduğunuz için hepinize gerçekten çok teşekkür ederim.",
+                sourceText = "本日はお越しいただき本当にありがとうございます。"
+            )
+        )
+
+        // Special token artifacts are stripped cleanly while valid translation passes
+        assertEquals(
+            "Merhaba dünya!",
+            AiSubtitlePlanner.parseGemmaTranslationResponse("<|startoftext|>Merhaba dünya!<|eos|>")
+        )
+
+        // Stray leading/trailing delimiters recover cleanly without breaking strict alignment
+        assertEquals(
+            listOf("Merhaba.", "Nasılsın?"),
+            AiSubtitlePlanner.parseHyMt3BatchResponse(
+                rawOutput = " ||| Merhaba. ||| Nasılsın? ||| ",
+                expectedCount = 2,
+                sourceLines = listOf("Hello.", "How are you?")
+            )
+        )
+
+        // Single prompts for Style and Personalization never emit [Background Information] hybrids
+        val styleSingle = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
+            targetLangCode = "tr",
+            sourceText = "Good evening.",
+            style = AiTranslationStyle.FORMAL,
+            previousLineForContext = "Welcome to the show."
+        )
+        assertFalse(styleSingle.contains("[Background Information]"))
+        val customSingle = AiSubtitlePlanner.buildHyMt3OfficialSinglePrompt(
+            targetLangCode = "tr",
+            sourceText = "Good evening.",
+            style = AiTranslationStyle.NATURAL_DAILY,
+            customUserPrompt = "Use concise cinema subtitles.",
+            previousLineForContext = "Welcome to the show."
+        )
+        assertFalse(customSingle.contains("[Background Information]"))
+    }
+
+    @Test
+    fun hyMt3RepetitionLoopDetectorCatchesRunawayLoopsWithoutFalsePositives() {
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedRepetitionLoop(
+                text = "tamam tamam tamam tamam tamam tamam",
+                sourceText = "Okay."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedRepetitionLoop(
+                text = "bu doğru değil bu doğru değil bu doğru değil",
+                sourceText = "That's not right."
+            )
+        )
+        assertTrue(
+            AiSubtitlePlanner.isSuspectedRepetitionLoop(
+                text = "ありがとうありがとうありがとうありがとう",
+                sourceText = "Thank you."
+            )
+        )
+        // Normal emphatic subtitles and source-present lyrics must NOT trigger
+        assertFalse(AiSubtitlePlanner.isSuspectedRepetitionLoop("Hayır, hayır, hayır!", "No, no, no!"))
+        assertFalse(AiSubtitlePlanner.isSuspectedRepetitionLoop("Bekle, bekle, bekle, bekle!", "Wait, wait, wait!"))
+        assertFalse(AiSubtitlePlanner.isSuspectedRepetitionLoop("la la la la la la", "la la la la la la"))
+
+        // Batch parser rejects a batch if any segment loops
+        assertNull(
+            AiSubtitlePlanner.parseHyMt3BatchResponse(
+                rawOutput = "Merhaba. ||| tamam tamam tamam tamam tamam tamam",
+                expectedCount = 2,
+                sourceLines = listOf("Hello.", "Okay.")
+            )
+        )
+    }
+
+    @Test
+    fun hyMt3ScriptAwareBatchingAndConditionalOverlapAnchoringStayInPrefill128() {
+        // 1. Dense Japanese lines (~35 CJK chars each) shrink to <= 2 cues/batch to fit prefill_128
+        val jaUtterances = (0 until 6).map { i ->
+            AiSubtitlePlanner.TimedUtterance(
+                startMs = i * 2_000L,
+                endMs = i * 2_000L + 1_600L,
+                originalText = "本日は素晴らしいイベントにご参加いただき本当にありがとうございます第${i}部",
+                translatedText = null
+            )
+        }
+        val jaBatches = AiSubtitlePlanner.planHyMt3TranslationBatchesForPrompt(jaUtterances)
+        assertTrue("Dense Japanese batches shrink to <= 2 cues to avoid prefill_1024", jaBatches.all { it.size <= 2 })
+        for (batch in jaBatches) {
+            val payload = AiSubtitlePlanner.estimateHyMt3BatchPayloadTokens(batch.map { jaUtterances[it].originalText })
+            assertTrue(
+                "Every Japanese batch stays within prefill_128 budget (50 + $payload <= 122)",
+                50 + payload <= AiSubtitlePlanner.HY_MT3_PREFILL_128_SAFE_TOKENS
+            )
+        }
+
+        // 2. Conditional 1-cue overlap context anchoring:
+        //    - Batch 0: cues 0..3 (no anchor, first batch)
+        //    - Batch 1: solo trailing cue 4 -> gets anchor = 3!
+        val trailingSolo = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_200L, "Hello everyone.", null),
+            AiSubtitlePlanner.TimedUtterance(1_400L, 2_600L, "Where is the key?", null),
+            AiSubtitlePlanner.TimedUtterance(2_800L, 4_000L, "I put it on the desk.", null),
+            AiSubtitlePlanner.TimedUtterance(4_200L, 5_400L, "Did Sam see it?", null),
+            AiSubtitlePlanner.TimedUtterance(5_700L, 6_900L, "He took it and left.", null)
+        )
+        val trailingPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(trailingSolo)
+        assertEquals(2, trailingPlan.size)
+        assertNull(trailingPlan[0].contextAnchorIndex)
+        assertEquals(listOf(4), trailingPlan[1].targetIndices)
+        assertEquals(3, trailingPlan[1].contextAnchorIndex)
+
+        // 3. Mid-sentence boundary attaches anchor, while clean sentence boundary does NOT waste decode tokens
+        val midSentence = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_000L, "Listen closely.", null),
+            AiSubtitlePlanner.TimedUtterance(1_200L, 2_200L, "We have no time.", null),
+            AiSubtitlePlanner.TimedUtterance(2_400L, 3_400L, "Check the door.", null),
+            AiSubtitlePlanner.TimedUtterance(3_600L, 4_600L, "If you see him,", null),
+            AiSubtitlePlanner.TimedUtterance(4_900L, 5_900L, "tell him I'm sorry.", null),
+            AiSubtitlePlanner.TimedUtterance(6_100L, 7_100L, "That is all.", null)
+        )
+        val midPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(midSentence)
+        assertEquals(2, midPlan.size)
+        assertEquals(3, midPlan[1].contextAnchorIndex)
+
+        val cleanBoundary = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_000L, "Listen closely.", null),
+            AiSubtitlePlanner.TimedUtterance(1_200L, 2_200L, "We have no time.", null),
+            AiSubtitlePlanner.TimedUtterance(2_400L, 3_400L, "Check the door.", null),
+            AiSubtitlePlanner.TimedUtterance(3_600L, 4_600L, "See you tomorrow.", null),
+            AiSubtitlePlanner.TimedUtterance(4_900L, 5_900L, "Good morning everyone.", null),
+            AiSubtitlePlanner.TimedUtterance(6_100L, 7_100L, "Let's begin today.", null)
+        )
+        val cleanPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(cleanBoundary)
+        assertEquals(2, cleanPlan.size)
+        assertNull("Clean multi-cue sentence boundary skips overlap anchor to save GPU decode tokens", cleanPlan[1].contextAnchorIndex)
+
+        // 4. Scene cut (> 3.8s gap) and literal `|||` cue never attach an overlap anchor
+        val sceneCutAndPipe = listOf(
+            AiSubtitlePlanner.TimedUtterance(0L, 1_000L, "First scene ends.", null),
+            AiSubtitlePlanner.TimedUtterance(10_000L, 11_000L, "New scene starts.", null),
+            AiSubtitlePlanner.TimedUtterance(11_500L, 12_500L, "Choice A ||| Choice B", null)
+        )
+        val cutPlan = AiSubtitlePlanner.planHyMt3ExecutionBatches(sceneCutAndPipe)
+        assertTrue(cutPlan.all { it.contextAnchorIndex == null })
+    }
+
+    @Test
+    fun stratifiedAutoProbePreventsEnglishIntroFromHijackingJapaneseVideo() {
+        // 12 VAD segments across a 60s VTuber clip: segment 0 (0..5s) is English intro, 1..11 are Japanese
+        val segments = (0 until 12).map { i ->
+            AiSubtitlePlanner.VadSpeechSegment(startMs = i * 5_000L, endMs = i * 5_000L + 3_500L)
+        }
+        val picked = AiSubtitlePlanner.selectStratifiedAutoProbeSegments(segments, maxClips = 5)
+        assertEquals(5, picked.size)
+        // Must skip segment 0 (brief opening greeting) and spread across the body of the video
+        assertTrue("Stratified probe must avoid anchoring on index 0 intro", picked.first().startMs > 0L)
+        assertTrue("Stratified probe must reach second half of video", picked.last().startMs >= 40_000L)
+
+        // Short video (4 clips: 1 English intro + 3 Japanese clips where Parakeet hallucinates "no to so")
+        val parakeetMixedClips = listOf(
+            "Hey hello everyone welcome back to the stream",
+            "no to so in a",
+            "ne yo to ka no",
+            "a so desu no to"
+        )
+        assertFalse(
+            "1/4 English intro + Japanese hallucinations must NOT short-circuit to Parakeet Ultra",
+            AiSubtitlePlanner.hasStrongEnglishAutoProbeConsensus(parakeetMixedClips)
+        )
+
+        // Genuine English video passes fast consensus with 0 extra model loads
+        val parakeetEnglishClips = listOf(
+            "Hey hello everyone welcome back to the stream",
+            "Today we are going to build something really cool",
+            "Let me show you how this works in practice",
+            "Thank you so much for watching the video"
+        )
+        assertTrue(
+            "Genuine English video must fast-keep Parakeet Ultra",
+            AiSubtitlePlanner.hasStrongEnglishAutoProbeConsensus(parakeetEnglishClips)
+        )
+
+        // Qwen3-ASR wins Japanese cleanly even when clip 0 was English
+        assertEquals(
+            "ja",
+            AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                clipDetectedCodes = listOf("en", "ja", "ja", "ja"),
+                totalClips = 4
+            )
+        )
+        assertEquals(
+            "ja",
+            AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                clipDetectedCodes = listOf("en", "en", "ja", "ja", "ja"),
+                totalClips = 5
+            )
+        )
+        assertNull(
+            AiSubtitlePlanner.resolveQwen3AutoProbeWinner(
+                clipDetectedCodes = listOf("en", "en", "en", "en", "en"),
+                totalClips = 5
+            )
+        )
+
+        // Specialist-priority Qwen3-first routing:
+        // 1) Even 1 Japanese clip among 4 English clips MUST pick Qwen3-ASR (with hasMixedEnglish = true)
+        val mixedJpEn = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "en" to "Hey hello everyone welcome back to the stream",
+                "en" to "Today we are playing this new game together",
+                "en" to "Wait a second let me check the audio",
+                "ja" to "こんにちはみんな、今日もよろしくね",
+                "en" to "Okay let's go right now"
+            )
+        )
+        assertEquals(AiAsrEngine.QWEN3_ASR, mixedJpEn.targetEngine)
+        assertEquals("ja", mixedJpEn.detectedLangCode)
+        assertTrue("Bilingual JP+EN clip must set hasMixedEnglish=true", mixedJpEn.hasMixedEnglish)
+
+        // 2) Pure Japanese video picks Qwen3-ASR with hasMixedEnglish = false
+        val pureJp = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "ja" to "今日はすごい動画を作りました",
+                "ja" to "ぜひ最後まで見てくださいね"
+            )
+        )
+        assertEquals(AiAsrEngine.QWEN3_ASR, pureJp.targetEngine)
+        assertEquals("ja", pureJp.detectedLangCode)
+        assertFalse(pureJp.hasMixedEnglish)
+
+        // 3) Even 1 Turkish clip among English clips MUST pick Balbal-v2-Manas
+        val mixedTrEn = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "en" to "Welcome back to the benchmark test",
+                "en" to "Here is the GPU frame rate result",
+                "tr" to "Arkadaşlar bugün performans testini yapıyoruz ve sonuçlar çok güzel",
+                "en" to "Thank you for watching"
+            )
+        )
+        assertEquals(AiAsrEngine.BALBAL_MANAS_TR, mixedTrEn.targetEngine)
+        assertEquals("tr", mixedTrEn.detectedLangCode)
+
+        // 4) Pure English (0 Asian/MENA/Turkish words) routes directly to Parakeet Ultra without Balbal check
+        val pureEn = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "en" to "Welcome back everyone to another tutorial video",
+                "en" to "Today we will test the encoding speed and quality",
+                "en" to "Let's compare the results side by side"
+            )
+        )
+        assertEquals(AiAsrEngine.PARAKEET_ULTRA, pureEn.targetEngine)
+        assertEquals("en", pureEn.detectedLangCode)
+        assertFalse(pureEn.needsBalbalVerification)
+
+        // 5) Pure German routes directly to Parakeet Ultra ("eu") without Balbal check
+        val pureDe = AiSubtitlePlanner.resolveSpecialistAutoRouteFromQwenProbe(
+            listOf(
+                "de" to "Hallo zusammen und willkommen zu diesem neuen Video",
+                "de" to "Heute testen wir die neue Version der Anwendung"
+            )
+        )
+        assertEquals(AiAsrEngine.PARAKEET_ULTRA, pureDe.targetEngine)
+        assertEquals("eu", pureDe.detectedLangCode)
+        assertFalse(pureDe.needsBalbalVerification)
+    }
 }
 

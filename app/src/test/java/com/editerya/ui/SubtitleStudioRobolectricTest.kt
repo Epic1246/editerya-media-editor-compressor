@@ -155,6 +155,7 @@ class SubtitleStudioRobolectricTest {
         composeRule.onNodeWithTag("subtitle_font_ibm_plex_mono").assertExists()
         composeRule.onNodeWithTag("subtitle_size_medium").assertExists()
         composeRule.onNodeWithTag("start_encoding_button").assertExists()
+        composeRule.onNodeWithTag("start_encoding_button").assertIsNotEnabled()
     }
 
     @Test
@@ -187,9 +188,11 @@ class SubtitleStudioRobolectricTest {
             }
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("start_encoding_button").assertIsEnabled()
         // AI style presets, collapsible workflow guide & empty-by-default system prompt box are visible
         composeRule.onNodeWithTag("ai_subtitle_studio_header").assertExists()
         composeRule.onNodeWithTag("ai_subtitle_studio_body").assertExists()
+        composeRule.onNodeWithTag("ai_download_status_section").assertExists()
         composeRule.onNodeWithTag("ai_pipeline_overview_box").assertExists()
         composeRule.onNodeWithTag("ai_pipeline_mt3_node").assertExists()
         composeRule.onNodeWithTag("ai_pipeline_mt3_badge").assertExists()
@@ -206,14 +209,37 @@ class SubtitleStudioRobolectricTest {
         composeRule.onNodeWithText("Oynatmak ve duraklatmak için önizleme ekranına dokunun").assertExists()
         composeRule.onNodeWithTag("subtitle_play_pause_button").assertDoesNotExist()
 
-        // Tapping a style chip updates style directly without injecting boilerplate into the system prompt; custom edits stick
+        // Tapping Resmi / Argo Acik populates their exact Hy-MT3 style prompt in the editable box; Varsayilan clears it; custom edits stick
+        composeRule.onNodeWithTag("ai_style_formal").performClick()
+        composeRule.waitForIdle()
+        assertEquals(com.editerya.domain.AiTranslationStyle.FORMAL, vm.uiState.value.aiTranslationStyle)
+        assertEquals(
+            com.editerya.domain.AiSubtitlePlanner.presetPromptForStyle(com.editerya.domain.AiTranslationStyle.FORMAL),
+            vm.uiState.value.aiCustomSystemPrompt
+        )
         composeRule.onNodeWithTag("ai_style_street_slang").performClick()
         composeRule.waitForIdle()
         assertEquals(com.editerya.domain.AiTranslationStyle.STREET_SLANG, vm.uiState.value.aiTranslationStyle)
+        assertEquals(
+            com.editerya.domain.AiSubtitlePlanner.presetPromptForStyle(com.editerya.domain.AiTranslationStyle.STREET_SLANG),
+            vm.uiState.value.aiCustomSystemPrompt
+        )
+        composeRule.onNodeWithTag("ai_style_natural_daily").performClick()
+        composeRule.waitForIdle()
+        assertEquals(com.editerya.domain.AiTranslationStyle.NATURAL_DAILY, vm.uiState.value.aiTranslationStyle)
         assertEquals("", vm.uiState.value.aiCustomSystemPrompt)
         vm.updateAiCustomSystemPrompt("Kısa ve net sinema altyazısı yap.")
         composeRule.waitForIdle()
         assertEquals("Kısa ve net sinema altyazısı yap.", vm.uiState.value.aiCustomSystemPrompt)
+
+        // Infinite subtitle ribbon displays its 120Hz top timestamp ruler and formats timestamps accurately
+        composeRule.onNodeWithTag("subtitle_ribbon_ruler").assertExists()
+        assertEquals("0:00", com.editerya.ui.components.formatRibbonRulerSecond(0))
+        assertEquals("0:05", com.editerya.ui.components.formatRibbonRulerSecond(5))
+        assertEquals("1:05", com.editerya.ui.components.formatRibbonRulerSecond(65))
+        assertEquals("1:01:01", com.editerya.ui.components.formatRibbonRulerSecond(3661))
+        assertTrue(com.editerya.domain.TurkishStrings.aiSubFeedWaitingPlaceholder.startsWith("%1 görünüyorsa sorun etmeyin"))
+        assertTrue(com.editerya.domain.EnglishStrings.aiSubFeedWaitingPlaceholder.contains("1%"))
 
         // Tapping AI studio header collapses and re-expands the accordion cleanly
         composeRule.onNodeWithTag("ai_subtitle_studio_header").performClick()
@@ -678,9 +704,97 @@ class SubtitleStudioRobolectricTest {
             }
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
         composeRule.onNodeWithText("İlk çeviri grubu tamamlandığında", substring = true).assertExists()
         composeRule.onNodeWithTag("ai_active_perf_stamp_box").assertExists()
         composeRule.onNodeWithText("Algılanan konuşma parçaları").assertDoesNotExist()
+    }
+
+    @Test
+    fun aiWaitingPlaceholderCardOnlyRendersInStage3TranslatingWhenPreviewEmpty() {
+        var jobState by mutableStateOf(
+            com.editerya.domain.AiSubtitleJobState(
+                stage = com.editerya.domain.AiSubtitleStage.EXTRACTING_AUDIO,
+                isScreenOpen = true,
+                stepIndex = 1,
+                totalSteps = 3,
+                percent = 1,
+                detailMessage = "Ses ve konuşma bölümleri taranıyor...",
+                activeEngineLabel = "Silero VAD + Smart-Turn v3.2",
+                mediaFileName = "sample_movie.mp4",
+                previewGroups = emptyList()
+            )
+        )
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    com.editerya.ui.screens.AiSubtitleProcessingScreen(
+                        state = jobState,
+                        exportBanner = null,
+                        isActiveStage = true,
+                        onCancel = {},
+                        onExportSrt = {},
+                        onExportAss = {},
+                        onOpenStudio = {},
+                        onBackToSettings = {}
+                    )
+                }
+            }
+        }
+
+        // Stage 1 (EXTRACTING_AUDIO): 1% translation waiting box MUST NOT appear
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
+        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertDoesNotExist()
+
+        // Stage 2 (TRANSCRIBING): 1% translation waiting box MUST NOT appear
+        composeRule.runOnIdle {
+            jobState = jobState.copy(
+                stage = com.editerya.domain.AiSubtitleStage.TRANSCRIBING,
+                stepIndex = 2,
+                percent = 1,
+                detailMessage = "Konuşmalar metne dönüştürülüyor..."
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
+        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertDoesNotExist()
+
+        // Stage 3 (TRANSLATING) with empty previewGroups: waiting box MUST appear
+        composeRule.runOnIdle {
+            jobState = jobState.copy(
+                stage = com.editerya.domain.AiSubtitleStage.TRANSLATING,
+                stepIndex = 3,
+                percent = 1,
+                detailMessage = "Hy-MT3-1.8B yükleniyor..."
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertExists()
+        composeRule.onNodeWithText("%1 görünüyorsa sorun etmeyin", substring = true).assertExists()
+
+        // Stage 3 once first preview card arrives: waiting box hides and carousel renders
+        composeRule.runOnIdle {
+            jobState = jobState.copy(
+                percent = 18,
+                previewGroups = listOf(
+                    com.editerya.domain.AiSubtitlePreviewGroup(
+                        id = "hymt3_1",
+                        groupNumber = 1,
+                        timeRangeLabel = "00:00 - 00:09",
+                        sourceLangCode = "EN",
+                        targetLangCode = "TR",
+                        sourceParagraph = "İlk çeviri grubu hazır.",
+                        translatedParagraph = "İlk çeviri grubu hazır.",
+                        isTranslatedGroup = true
+                    )
+                )
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_live_feed_waiting_card").assertDoesNotExist()
+        composeRule.onNodeWithTag("ai_preview_horizontal_carousel").assertExists()
     }
 
     @Test
