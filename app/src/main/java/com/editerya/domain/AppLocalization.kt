@@ -240,6 +240,13 @@ interface AppStrings {
     val recommendSmartTargetText: (vkbps: Int, target: String) -> String
     val recommendSmartTargetAppliedText: (vkbps: Int, target: String) -> String
     val recommendLowerResFpsText: (vkbps: Int, recommendedTarget: String) -> String
+    val turboH264LimitDialogTitle: String
+    val warn4kH264HwLimitText: (resLabel: String, vkbps: Int) -> String
+    val warn4kH264HwLimitH265OnlyText: (resLabel: String, vkbps: Int) -> String
+    val switchToH265Action: String
+    val switchToResAction: (resLabel: String) -> String
+    val turboH264ProceedAnywayAction: String
+    val turboH264BackAction: String
     val fpsOriginalLabel: String
     val fpsKeepSub: String
     val targetResolutionLabel: String
@@ -878,6 +885,13 @@ object TurkishStrings : AppStrings {
     override val recommendSmartTargetText: (Int, String) -> String = { vkbps, target -> "Bu bit hızında (${vkbps}k) daha net görüntü için $target tavsiye edilir." }
     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Bit hızına (${vkbps}k) göre daha net görüntü adına $target otomatik seçildi." }
     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Bu çözünürlük/FPS için video bit hızı düşük (${vkbps}k). Daha net görüntü için $rec tavsiye edilir." }
+    override val turboH264LimitDialogTitle = "H.264 Donanım Sınırı Uyarısı"
+    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takılıp bulanıklaşabilir. Taşmaması için H.265 veya güvenli alt çözünürlükle hızlandırabilirsiniz (diğer tüm ayarlarınız korunur)." }
+    override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takılıp bulanıklaşabilir; daha düşük çözünürlükler bile taşmayı kurtarmıyor. Net sonuç için H.265 ile hızlandırmanız önerilir (diğer tüm ayarlarınız korunur)." }
+    override val switchToH265Action = "H.265 ile Hızlandır"
+    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel ile Hızlandır" }
+    override val turboH264ProceedAnywayAction = "Yine de Hızlandır"
+    override val turboH264BackAction = "Geri Dön"
     override val fpsOriginalLabel = "Orijinal FPS"
     override val fpsKeepSub = "Koru"
     override val targetResolutionLabel = "Hedef Çözünürlük"
@@ -1574,6 +1588,13 @@ object EnglishStrings : AppStrings {
     override val recommendSmartTargetText: (Int, String) -> String = { vkbps, target -> "For cleaner sharpness at ${vkbps}k, $target is recommended." }
     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Auto-selected $target for cleaner sharpness at ${vkbps}k." }
     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Video bitrate is low for this resolution/FPS (${vkbps}k). $rec is recommended for cleaner sharpness." }
+    override val turboH264LimitDialogTitle = "H.264 Hardware Limit Warning"
+    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the MediaCodec hardware floor and may blur. Go Turbo with H.265 or a safe lower resolution to keep it sharp (all other settings stay unchanged)." }
+    override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the MediaCodec hardware floor and may blur; even lower resolutions cannot clear it. Go Turbo with H.265 to keep it sharp (all other settings stay unchanged)." }
+    override val switchToH265Action = "Turbo with H.265"
+    override val switchToResAction: (String) -> String = { resLabel -> "Turbo at $resLabel" }
+    override val turboH264ProceedAnywayAction = "Go Turbo Anyway"
+    override val turboH264BackAction = "Go Back"
     override val fpsOriginalLabel = "Original FPS"
     override val fpsKeepSub = "Keep"
     override val targetResolutionLabel = "Target Resolution"

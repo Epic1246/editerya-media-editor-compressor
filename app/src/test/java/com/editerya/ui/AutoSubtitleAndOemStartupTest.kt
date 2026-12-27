@@ -532,4 +532,98 @@ class AutoSubtitleAndOemStartupTest {
         composeRule.onNodeWithTag("recommend_30fps_720p_banner").assertExists()
         composeRule.onNodeWithText("700k", substring = true).assertDoesNotExist()
     }
+
+    @Test
+    fun processingScreenShowsSeparateTurboH264WarningDialogWhenAdvicePresent() {
+        val runningState = com.editerya.domain.EncodingState.Running(
+            modeTitle = "Discord",
+            outputFileName = "clip_4k_20MB.mp4",
+            passIndex = 1,
+            totalPasses = 2,
+            statusMessage = "1. geçiş",
+            currentTimeSec = 10.0,
+            totalDurationSec = 60.0,
+            percent = 16,
+            speed = "1.20x",
+            sizeKb = 0L,
+            logs = emptyList(),
+            summaryBanner = "H.264 8-bit · 4K · AAC 128k",
+            videoSpecsSummary = "H.264 8-bit · 4K · AAC 128k",
+            presetLabel = "Slow",
+            isHardwareTurbo = false,
+            canSwitchToTurbo = true
+        )
+        val advice = MainViewModel.TurboH264HwLimitAdvice(
+            resLabel = "4K",
+            videoBitrateKbps = 1200,
+            stepDownResolution = com.editerya.domain.ResolutionOption.P1080
+        )
+        var plainTurboCount = 0
+        var lastOverrideCodec: com.editerya.domain.VideoCodecOption? = null
+        var lastOverrideRes: com.editerya.domain.ResolutionOption? = null
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    com.editerya.ui.screens.ProcessingScreen(
+                        state = runningState,
+                        isActiveStage = true,
+                        onCancel = {},
+                        onSwitchToTurbo = { plainTurboCount++ },
+                        turboH264LimitAdvice = advice,
+                        onSwitchToTurboWithOverride = { c, r ->
+                            lastOverrideCodec = c
+                            lastOverrideRes = r
+                        },
+                        onOpenOutput = {},
+                        onShareOutput = {},
+                        onDoneReturnHome = {},
+                        onRetryEdit = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Step 1: Classic "Acelem Var" dialog opens cleanly without the H.264 warning yet
+        composeRule.onNodeWithTag("in_a_hurry_turbo_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("turbo_confirm_yes_button").assertExists()
+        composeRule.onNodeWithTag("turbo_h264_hw_limit_dialog").assertDoesNotExist()
+
+        // Step 2: Confirming "Hızlandır" opens the separate H.264 hardware limit warning dialog instead of launching directly
+        composeRule.onNodeWithTag("turbo_confirm_yes_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, plainTurboCount)
+        composeRule.onNodeWithTag("turbo_h264_hw_limit_dialog").assertExists()
+        composeRule.onNodeWithTag("turbo_h264_warn_h265_button").assertExists()
+        composeRule.onNodeWithTag("turbo_h264_warn_stepdown_button").assertExists()
+        composeRule.onNodeWithTag("turbo_h264_warn_proceed_anyway_button").assertExists()
+
+        // Step 3: Choosing safe step-down triggers resolution override (P1080) cleanly
+        composeRule.onNodeWithTag("turbo_h264_warn_stepdown_button").performClick()
+        composeRule.waitForIdle()
+        assertNull(lastOverrideCodec)
+        assertEquals(com.editerya.domain.ResolutionOption.P1080, lastOverrideRes)
+        composeRule.onNodeWithTag("turbo_h264_hw_limit_dialog").assertDoesNotExist()
+
+        // Step 4: Re-open and choose H.265 override
+        composeRule.onNodeWithTag("in_a_hurry_turbo_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("turbo_confirm_yes_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("turbo_h264_warn_h265_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(com.editerya.domain.VideoCodecOption.H265, lastOverrideCodec)
+        assertNull(lastOverrideRes)
+
+        // Step 5: Re-open and choose "Yine de Hızlandır" -> invokes plain onSwitchToTurbo()
+        composeRule.onNodeWithTag("in_a_hurry_turbo_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("turbo_confirm_yes_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("turbo_h264_warn_proceed_anyway_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, plainTurboCount)
+    }
 }
