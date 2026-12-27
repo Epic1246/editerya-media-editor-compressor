@@ -2211,4 +2211,159 @@ class FfmpegMathTest {
         assertEquals("720p", FfmpegMath.formatEffectiveResolutionBadge(1280, 534, ResolutionOption.ORIGINAL))
         assertEquals("480p", FfmpegMath.formatEffectiveResolutionBadge(854, 480, ResolutionOption.ORIGINAL))
     }
+
+    @Test
+    fun ffmpegAacMultichannelDownmixesToStereoAtCompactBitratesAcrossAllModes() {
+        // Direct helper coverage: 5.1/7.1 downmix to stereo at <= 192k, cap 7.1 -> 5.1 at > 192k,
+        // keep 5.1 intact at >= 256k, and never alter mono/stereo/unknown.
+        assertEquals(2, FfmpegMath.resolveSafeAacTargetChannels(6, 64))
+        assertEquals(2, FfmpegMath.resolveSafeAacTargetChannels(6, 96))
+        assertEquals(2, FfmpegMath.resolveSafeAacTargetChannels(6, 128))
+        assertEquals(2, FfmpegMath.resolveSafeAacTargetChannels(6, 192))
+        assertEquals(null, FfmpegMath.resolveSafeAacTargetChannels(6, 256))
+        assertEquals(null, FfmpegMath.resolveSafeAacTargetChannels(6, 384))
+        assertEquals(2, FfmpegMath.resolveSafeAacTargetChannels(8, 96))
+        assertEquals(6, FfmpegMath.resolveSafeAacTargetChannels(8, 384))
+        assertEquals(null, FfmpegMath.resolveSafeAacTargetChannels(2, 96))
+        assertEquals(null, FfmpegMath.resolveSafeAacTargetChannels(1, 96))
+        assertEquals(null, FfmpegMath.resolveSafeAacTargetChannels(null, 96))
+
+        val surround51Media = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "surround_10bit_51.mkv",
+            baseName = "surround_10bit_51",
+            extension = "mkv",
+            sizeBytes = 8_066_864L,
+            durationSec = 60.0,
+            videoCodec = "hevc",
+            width = 3840,
+            height = 1600,
+            pixFmt = "yuv420p10le",
+            audioCodec = "eac3",
+            fps = 23.976,
+            audioBitrateKbps = 640,
+            audioChannels = 6
+        )
+
+        fun assertHasStereoDownmix(args: List<String>, expectedBitrate: String) {
+            val baIdx = args.indexOf("-b:a")
+            assertTrue("Expected -b:a $expectedBitrate in $args", baIdx >= 0 && args.getOrNull(baIdx + 1) == expectedBitrate)
+            val acIdx = args.indexOf("-ac")
+            assertTrue("Expected -ac 2 for 5.1 at $expectedBitrate in $args", acIdx >= 0 && args.getOrNull(acIdx + 1) == "2")
+        }
+
+        // 1) Target-size 2-Pass (Custom 10 MB @ 96k AAC -> Pass 2 must emit -ac 2)
+        val twoPassSteps = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.CUSTOM_SIZE,
+                targetMbInput = "10",
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertEquals(2, twoPassSteps.size)
+        assertHasStereoDownmix(twoPassSteps[1].args, "96k")
+
+        // 2) Trim lossless video + AAC 96k
+        val trimLosslessSteps = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimSubMode = TrimSubMode.VIDEO_LOSSLESS_AUDIO_AAC,
+                startTimeInput = "00:05.0",
+                endTimeInput = "00:25.0",
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertHasStereoDownmix(trimLosslessSteps[0].args, "96k")
+
+        // 3) Trim CRF + AAC 96k
+        val trimCrfSteps = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimSubMode = TrimSubMode.CRF_AUDIO_AAC,
+                startTimeInput = "00:05.0",
+                endTimeInput = "00:25.0",
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertHasStereoDownmix(trimCrfSteps[0].args, "96k")
+
+        // 4) Audio-Only AAC 96k
+        val audioOnly96 = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.AUDIO_ONLY_AAC,
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertHasStereoDownmix(audioOnly96[0].args, "96k")
+
+        // 4b) Audio-Only AAC 384k on 5.1 preserves original 5.1 surround (no -ac flag)
+        val audioOnly384 = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.AUDIO_ONLY_AAC,
+                audioBitrateInput = "384"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertFalse("5.1 at 384k must preserve surround layout", audioOnly384[0].args.contains("-ac"))
+
+        // 5) Video + Audio CRF @ 96k
+        val videoAudioCrfSteps = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_AND_AUDIO_CRF,
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertHasStereoDownmix(videoAudioCrfSteps[0].args, "96k")
+
+        // 6) Extract Audio -> AAC @ 96k
+        val extractAacSteps = FfmpegMath.buildFfmpegSteps(
+            media = surround51Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.EXTRACT_AUDIO,
+                audioExtractFormat = com.editerya.domain.AudioExtractFormat.AAC,
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.m4a",
+            passLogPrefix = "/tmp/p"
+        )
+        assertHasStereoDownmix(extractAacSteps[0].args, "96k")
+
+        // 7) Stereo input @ 96k does not emit redundant -ac flag
+        val stereoMedia = surround51Media.copy(audioChannels = 2)
+        val stereoSteps = FfmpegMath.buildFfmpegSteps(
+            media = stereoMedia,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_AND_AUDIO_CRF,
+                audioBitrateInput = "96"
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertFalse("Stereo input must not emit redundant -ac", stereoSteps[0].args.contains("-ac"))
+    }
 }

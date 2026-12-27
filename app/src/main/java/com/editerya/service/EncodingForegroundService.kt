@@ -3174,6 +3174,9 @@ class EncodingForegroundService : Service() {
                 args.addAll(listOf("-c:a", "copy"))
             } else {
                 args.addAll(listOf("-c:a", "aac", "-b:a", "${targetAudioKbps}k"))
+                FfmpegMath.resolveSafeAacTargetChannels(media.audioChannels, targetAudioKbps)?.let { safeCh ->
+                    args.addAll(listOf("-ac", safeCh.toString()))
+                }
             }
             args.addAll(
                 listOf(

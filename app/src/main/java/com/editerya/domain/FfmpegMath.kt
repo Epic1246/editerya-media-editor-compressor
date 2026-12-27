@@ -906,6 +906,40 @@ object FfmpegMath {
         raw.trim().replace("k", "", ignoreCase = true).toIntOrNull()?.takeIf { it > 0 }
 
     /**
+     * Resolves a safe target channel count when encoding AAC via FFmpeg's native `aac` encoder:
+     * - Multichannel (> 2ch, e.g. 5.1/7.1) at compact bitrates (<= 192k, e.g. 64k/96k/128k/192k) is
+     *   downmixed to stereo (`-ac 2`). FFmpeg's `AAC_CUTOFF_FROM_BITRATE` computes lowpass bandwidth
+     *   per channel (`bit_rate / channels`), so 6ch at 96k drops to 16 kbps/ch (~3.2 kHz muffled
+     *   telephone band), whereas stereo 96k gets 48 kbps/ch (~15 kHz crisp audio — matching MediaCodec).
+     * - 7.1+ (> 6ch) at high bitrates (> 192k) is capped to 5.1 (`-ac 6`) for Android player/AAC
+     *   compatibility and healthy per-channel bitrate.
+     * - Returns `null` for mono/stereo/unknown or when 5.1 surround should be preserved (>= 256k).
+     */
+    fun resolveSafeAacTargetChannels(
+        sourceChannels: Int?,
+        targetBitrateKbps: Int
+    ): Int? {
+        val ch = sourceChannels ?: return null
+        if (ch <= 2) return null
+        return when {
+            targetBitrateKbps <= 192 -> 2
+            ch > 6 -> 6
+            else -> null
+        }
+    }
+
+    private fun appendAacEncodeArgs(
+        args: MutableList<String>,
+        bitrateKbps: Int,
+        sourceChannels: Int?
+    ) {
+        args.addAll(listOf("-c:a", "aac", "-b:a", "${bitrateKbps}k"))
+        resolveSafeAacTargetChannels(sourceChannels, bitrateKbps)?.let { safeCh ->
+            args.addAll(listOf("-ac", safeCh.toString()))
+        }
+    }
+
+    /**
      * Parses an FFprobe rational or decimal frame-rate string (e.g. `"30000/1001"`, `"60/1"`, `"1000/1"`).
      * When [maxFps] is `null`, preserves arbitrarily high VFR container rates (`1000/1`, `90000/1`)
      * so `r_frame_rate` mismatches against `avg_frame_rate` are detected cleanly.
@@ -2697,7 +2731,7 @@ object FfmpegMath {
                 if (abps == 0) {
                     pass2.add("-an")
                 } else {
-                    pass2.addAll(listOf("-c:a", "aac", "-b:a", "${abps}k"))
+                    appendAacEncodeArgs(pass2, abps, media.audioChannels)
                 }
                 if (isIsoBmffOutput) {
                     pass2.addAll(listOf("-movflags", "+faststart"))
@@ -2764,7 +2798,7 @@ object FfmpegMath {
                             null
                         } else {
                             val ab = normalizeAudioBitrate(config.audioBitrateInput, 192)
-                            args.addAll(listOf("-c:a", "aac", "-b:a", "${ab}k"))
+                            appendAacEncodeArgs(args, ab, media.audioChannels)
                             ab
                         }
                         args.addAll(
@@ -2868,13 +2902,8 @@ object FfmpegMath {
                             null
                         } else {
                             val ab = normalizeAudioBitrate(config.audioBitrateInput, 192)
-                            args.addAll(
-                                listOf(
-                                    "-c:a", "aac",
-                                    "-b:a", "${ab}k",
-                                    "-af", "aresample=async=1:first_pts=0"
-                                )
-                            )
+                            appendAacEncodeArgs(args, ab, media.audioChannels)
+                            args.addAll(listOf("-af", "aresample=async=1:first_pts=0"))
                             ab
                         }
                         args.addAll(
@@ -2941,9 +2970,9 @@ object FfmpegMath {
                 if (isIsoBmffOutput && isHevcCodec(media.videoCodec)) {
                     args.addAll(listOf("-tag:v", "hvc1"))
                 }
+                appendAacEncodeArgs(args, ab, media.audioChannels)
                 args.addAll(
                     listOf(
-                        "-c:a", "aac", "-b:a", "${ab}k",
                         "-avoid_negative_ts", "make_zero",
                         "-max_muxing_queue_size", "1024"
                     )
@@ -3036,13 +3065,8 @@ object FfmpegMath {
                     null
                 } else {
                     val ab = normalizeAudioBitrate(config.audioBitrateInput, 256)
-                    args.addAll(
-                        listOf(
-                            "-c:a", "aac",
-                            "-b:a", "${ab}k",
-                            "-af", "aresample=async=1:first_pts=0"
-                        )
-                    )
+                    appendAacEncodeArgs(args, ab, media.audioChannels)
+                    args.addAll(listOf("-af", "aresample=async=1:first_pts=0"))
                     ab
                 }
                 args.addAll(
@@ -3095,7 +3119,8 @@ object FfmpegMath {
                             strings.stepExtractAacCopy
                         } else {
                             val ab = normalizeAudioBitrate(config.audioBitrateInput, 256)
-                            args.addAll(listOf("-c:a", "aac", "-b:a", "${ab}k", outputPath))
+                            appendAacEncodeArgs(args, ab, media.audioChannels)
+                            args.add(outputPath)
                             strings.stepExtractAacTranscode(ab)
                         }
                     }

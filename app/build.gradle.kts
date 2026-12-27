@@ -3,8 +3,15 @@ plugins {
   alias(libs.plugins.kotlin.compose)
 }
 
-val customFfmpegAarFile = file("libs/ffmpeg-kit-custom-arm64-gpl.aar")
-val customFfmpegInfoFile = file("libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt")
+val localCustomFfmpegAarFile = file("libs/ffmpeg-kit-custom-arm64-gpl.aar")
+val sharedFfmpegAarDir = providers.gradleProperty("EDITERYA_FFMPEG_AAR_DIR").orNull
+  ?: "${System.getProperty("user.home")}/.android/libs"
+val customFfmpegAarFile = if (localCustomFfmpegAarFile.isFile) {
+  localCustomFfmpegAarFile
+} else {
+  file("$sharedFfmpegAarDir/ffmpeg-kit-custom-arm64-gpl.aar")
+}
+val customFfmpegInfoFile = file("${customFfmpegAarFile.path}.info.txt")
 val requireCustomFfmpeg =
   providers.gradleProperty("requireCustomFfmpeg").orNull.equals("true", ignoreCase = true)
 val useCustomSimdFfmpeg = customFfmpegAarFile.isFile && customFfmpegAarFile.length() > 1_000_000L
@@ -62,11 +69,15 @@ android {
   // Release and debug signing configurations used by local builds and CI workflows.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      val keystorePath = System.getenv("KEYSTORE_PATH")
+        ?: providers.gradleProperty("EDITERYA_KEYSTORE_PATH").orNull
+        ?: "${rootDir}/my-upload-key.jks"
       storeFile = file(keystorePath)
       storePassword = System.getenv("STORE_PASSWORD")
+        ?: providers.gradleProperty("EDITERYA_STORE_PASSWORD").orNull
       keyAlias = "upload"
       keyPassword = System.getenv("KEY_PASSWORD")
+        ?: providers.gradleProperty("EDITERYA_KEY_PASSWORD").orNull
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")

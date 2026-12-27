@@ -18,12 +18,18 @@ Editerya Media Studio builds on the work of the open-source media, speech, and m
 - **Fonts:** Roboto (Apache 2.0), Ubuntu (Ubuntu Font License 1.0), Montserrat, PT Serif, Poppins, Barlow Condensed, IBM Plex Sans Arabic, Kanit, IBM Plex Mono, Playfair Display, Space Grotesk, Plus Jakarta Sans, JetBrains Mono — SIL Open Font License 1.1
 
 ## Offline Speech & Translation
+
+> **Note on Optional AI Model Downloads:** Editerya does **not** bundle any AI model weights inside the GPL-3.0 APK. The inference runtimes (`Sherpa-ONNX`, `ONNX Runtime`, `LiteRT-LM`) are linked open-source libraries, while the model weight files listed below are downloaded optionally on-demand by the user into private app storage and remain governed by their respective upstream licenses.
+
 - **Sherpa-ONNX** (`https://github.com/k2-fsa/sherpa-onnx`) — Apache License 2.0
 - **ONNX Runtime** (`https://github.com/microsoft/onnxruntime`) — MIT License
-- **Silero VAD** (`https://github.com/snakers4/silero-vad`) — MIT License
-- **Pipecat Smart-Turn v3.2** (`https://github.com/pipecat-ai/smart-turn`) — BSD-2-Clause License
-- **Parakeet Ultra 0.6B (`moondream/parakeet-ultra`)** — CC BY 4.0
-- **Qwen3-ASR 0.6B** — Apache License 2.0
-- **Balbal-v2-Manas (`erayyapagci/balbal-v2-manas`)** — Apache License 2.0 / MIT
-- **Tencent Hy-MT3-1.8B** — Apache License 2.0
-- **Google LiteRT-LM** — Apache License 2.0
+- **Google LiteRT-LM** (`https://github.com/google-ai-edge/LiteRT-LM`) — Apache License 2.0
+- **Silero VAD** (`https://github.com/snakers4/silero-vad`) — MIT License (optional user download)
+- **Pipecat Smart-Turn v3.2** (`https://github.com/pipecat-ai/smart-turn`) — BSD-2-Clause License (optional user download)
+- **Parakeet Ultra 0.6B (`moondream/parakeet-ultra`)** — CC BY 4.0 (optional user download)
+- **Qwen3-ASR 0.6B** — Apache License 2.0 (optional user download)
+- **Balbal-v2-Manas (`erayyapagci/balbal-v2-manas`)** — **balbal Community License 1.1** (model weights, tokenizer, and language model — optional user download; training/inference code at `https://github.com/erayyap/balbal` is **Apache License 2.0**):
+  - **License summary:** Free for research, any non-commercial use (personal, educational, evaluation), and qualifying small businesses (under US$1M annual revenue, fewer than 25 people, and under US$250k outside funding). Larger commercial deployments require a separate commercial license from the model author.
+  - **Attribution:** Speech recognition by balbal-v2-manas (Eray Yapağcı) — [Powered by balbal](https://github.com/erayyap/balbal).
+  - **Base model notice:** The encoder was initialized from NVIDIA's `stt_en_fastconformer_ctc_large` (**CC BY 4.0**).
+- **Tencent Hy-MT3-1.8B (`tencent/Hy-MT3-1.8B` / `litert-community/Hy-MT3-1.8B`)** — Apache License 2.0 (102-language model, 45 curated target languages exposed in-app; optional user download)

@@ -542,7 +542,8 @@ object FfmpegEngine {
             aCodec = primaryAudioStream.getCodec()
             aChannels = runCatching {
                 primaryAudioStream.getAllProperties()?.optInt("channels", 0)?.takeIf { it > 0 }
-            }.getOrNull()
+                    ?: primaryAudioStream.getStringProperty("channels")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+            }.getOrNull() ?: probeAudioChannelsWithExtractor(context, uri)
             aBitsPerRawSample = runCatching {
                 val props = primaryAudioStream.getAllProperties()
                 props?.optString("bits_per_raw_sample")?.toIntOrNull()?.takeIf { it > 0 }
@@ -895,6 +896,38 @@ object FfmpegEngine {
             }
             null
         }.getOrNull()
+    }
+
+    private fun probeAudioChannelsWithExtractor(
+        context: Context,
+        uri: Uri
+    ): Int? {
+        val extractor = android.media.MediaExtractor()
+        return try {
+            if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+                extractor.setDataSource(uri.path!!)
+            } else {
+                val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                if (pfd != null) {
+                    pfd.use { extractor.setDataSource(it.fileDescriptor) }
+                } else {
+                    extractor.setDataSource(context, uri, null)
+                }
+            }
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/") && fmt.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT)) {
+                    val ch = runCatching { fmt.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) }.getOrNull()
+                    if (ch != null && ch > 0) return ch
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private fun probeAudioBitrateWithExtractor(
