@@ -53,6 +53,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -65,6 +66,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -166,6 +168,7 @@ import com.editerya.domain.SubtitleSoftsubContainer
 import com.editerya.domain.SubtitleTrackInfo
 import com.editerya.domain.localizedLabel
 import com.editerya.domain.localizedTag
+import com.editerya.ui.GeneratedSubtitleEntry
 import com.editerya.ui.theme.ExtendedColors
 import com.editerya.ui.theme.LocalExtendedColors
 import com.editerya.ui.theme.MonoLabelStyle
@@ -356,6 +359,9 @@ fun SubtitleStudioSection(
     onAddCueAt: (timeSec: Double) -> Long,
     onDeleteCue: (cueId: Long) -> Unit,
     isAiAutoAdded: Boolean = false,
+    generatedSubtitles: List<GeneratedSubtitleEntry> = emptyList(),
+    activeGeneratedSubtitleId: Long? = null,
+    onSelectGeneratedSubtitle: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1216,6 +1222,101 @@ fun SubtitleStudioSection(
                                 color = extColors.lossless,
                                 maxLines = 1
                             )
+                        }
+                    }
+                }
+            }
+
+            if (generatedSubtitles.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("generated_subtitles_list"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = strings.subGeneratedListTitle,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    generatedSubtitles.forEach { entry ->
+                        val isSelected = entry.id == activeGeneratedSubtitleId
+                        val langBadge = buildString {
+                            if (!entry.sourceLanguage.isNullOrBlank() && !entry.targetLanguage.isNullOrBlank()) {
+                                append("${entry.sourceLanguage} → ${entry.targetLanguage}")
+                            } else if (!entry.targetLanguage.isNullOrBlank()) {
+                                append(entry.targetLanguage)
+                            } else if (!entry.sourceLanguage.isNullOrBlank()) {
+                                append(entry.sourceLanguage)
+                            }
+                            if (isNotEmpty()) append(" · ")
+                            append("${entry.cues.size}")
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectGeneratedSubtitle(entry.id) }
+                                .testTag("generated_subtitle_item_${entry.id}"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainer
+                            },
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else extColors.subtleBorder
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (entry.isDirectTranslation) Icons.Rounded.Translate else Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.displayName,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = langBadge,
+                                        style = MonoLabelStyle.copy(fontSize = 10.5.sp),
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

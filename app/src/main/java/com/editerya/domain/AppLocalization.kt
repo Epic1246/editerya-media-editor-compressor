@@ -149,6 +149,13 @@ interface AppStrings {
     val creditsForkMaintainer: String
     val creditsMedia3SectionLabel: String
     val creditsMedia3Author: String
+    val creditsAiEnginesSectionLabel: String
+    val creditsAiEnginesAuthor: String
+    val creditsAiEnginesExtraNote: String
+    val creditsBalbalSectionLabel: String
+    val creditsBalbalAuthor: String
+    val creditsBalbalExtraNote: String
+    val creditsScrollDownCd: String
     val actionClose: String
 
     // Common actions & intent choosers
@@ -217,6 +224,8 @@ interface AppStrings {
     // Encoder controls
     val codecSectionTitle: String
     val codecSectionSub: (codec: String, bitDepth: String) -> String
+    val codecH264Badge: String
+    val codecH265Badge: String
     val colorBitDepthLabel: String
     val bit8Compatible: String
     val bit8Default: String
@@ -550,6 +559,7 @@ interface AppStrings {
 
     val subSourceCardTitle: String
     val subPickExternalButton: String
+    val subGeneratedListTitle: String
     val subLoadEmbeddedButton: (label: String) -> String
     val subAddManualCueButton: String
     val subStartLineButton: String
@@ -765,6 +775,19 @@ object TurkishStrings : AppStrings {
     override val creditsForkMaintainer = "Sürdürücü: Jokobee & ffmpegkit-maintained Topluluğu"
     override val creditsMedia3SectionLabel = "Donanım Hızlandırma Motoru"
     override val creditsMedia3Author = "Geliştirici: Google / Android Open Source Project (Apache 2.0)"
+    override val creditsAiEnginesSectionLabel = "Çevrimdışı Yapay Zeka & Çeviri"
+    override val creditsAiEnginesAuthor =
+        "Sherpa-ONNX (Apache 2.0) · ONNX Runtime (MIT) · Google LiteRT-LM (Apache 2.0)\n" +
+            "Silero VAD (MIT) · Smart-Turn v3.2 (BSD-2) · Parakeet Ultra 0.6B (CC BY 4.0)\n" +
+            "Qwen3-ASR 0.6B (Apache 2.0) · Tencent Hy-MT3-1.8B (Apache 2.0)"
+    override val creditsAiEnginesExtraNote =
+        "AI model ağırlıkları APK'ya gömülmez; kullanıcı isterse cihazdaki özel uygulama depolamasına indirilir."
+    override val creditsBalbalSectionLabel = "Türkçe Konuşma Tanıma"
+    override val creditsBalbalAuthor =
+        "Speech recognition by balbal-v2-manas (Eray Yapağcı) · Powered by balbal (github.com/erayyap/balbal)"
+    override val creditsBalbalExtraNote =
+        "Kod: Apache 2.0 · Ağırlıklar: balbal Community License 1.1 (araştırma, ticari olmayan kullanım ve uygun küçük işletmeler için ücretsiz). The encoder was initialized from NVIDIA's stt_en_fastconformer_ctc_large (CC BY 4.0)."
+    override val creditsScrollDownCd = "Aşağı kaydır"
     override val actionClose = "Kapat"
 
     override val actionBack = "Geri"
@@ -828,6 +851,8 @@ object TurkishStrings : AppStrings {
 
     override val codecSectionTitle = "Video Kodeği & Renk Derinliği"
     override val codecSectionSub: (String, String) -> String = { codec, bitDepth -> "Girdi: $codec · $bitDepth · H.265 çıktılar otomatik -tag:v hvc1 alır" }
+    override val codecH264Badge = "Uyumluluk"
+    override val codecH265Badge = "Kalite"
     override val colorBitDepthLabel = "Renk Bit Derinliği"
     override val bit8Compatible = "8-bit (Uyumlu)"
     override val bit8Default = "8-bit (Varsayılan)"
@@ -1226,6 +1251,7 @@ object TurkishStrings : AppStrings {
 
     override val subSourceCardTitle = "Altyazı Kaynağı"
     override val subPickExternalButton = "Dosya Seç (.srt / .ass / .vtt)"
+    override val subGeneratedListTitle = "Oluşturulan Altyazılar"
     override val subLoadEmbeddedButton: (String) -> String = { label -> "Videodan Al ($label)" }
     override val subAddManualCueButton = "Satır Ekle"
     override val subStartLineButton = "Satır Başlat"
@@ -1375,7 +1401,7 @@ object TurkishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Algılanan Konuşma Parçaları"
     override val aiSubFeedTitleTranslate = "Tamamlanan Çeviriler"
     override val aiSubFeedSubtitle = "Her tamamlanan grupta güncellenir · performansa yük bindirmez"
-    override val aiSubFeedWaitingPlaceholder = "%1 görünüyorsa sorun etmeyin: çeviri modeli şu anda belleğe yüklenip ilk cümle grubunu çeviriyor, birazdan cümleler görünmeye başlayacak. İlk çeviri grubu tamamlandığında sonuçlar burada kaydırılabilir kartlar hâlinde görünecek."
+    override val aiSubFeedWaitingPlaceholder = "%1 ve %2'de takılırsa endişelenmeyin; çeviri modeli GPU belleğine yükleniyor, birazdan hızlanacaktır. Tamamlanan çeviriler burada kaydırılabilir kartlar halinde görünmeye başlayacak."
     override val aiSubFeedLatestBadge = "SON GRUP"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "ALGILANAN · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "ÇEVİRİ · $lang" }
@@ -1442,6 +1468,19 @@ object EnglishStrings : AppStrings {
     override val creditsForkMaintainer = "Maintainer: Jokobee & ffmpegkit-maintained Contributors"
     override val creditsMedia3SectionLabel = "Hardware Acceleration Engine"
     override val creditsMedia3Author = "Author: Google / Android Open Source Project (Apache 2.0)"
+    override val creditsAiEnginesSectionLabel = "Offline AI Speech & Translation"
+    override val creditsAiEnginesAuthor =
+        "Sherpa-ONNX (Apache 2.0) · ONNX Runtime (MIT) · Google LiteRT-LM (Apache 2.0)\n" +
+            "Silero VAD (MIT) · Smart-Turn v3.2 (BSD-2) · Parakeet Ultra 0.6B (CC BY 4.0)\n" +
+            "Qwen3-ASR 0.6B (Apache 2.0) · Tencent Hy-MT3-1.8B (Apache 2.0)"
+    override val creditsAiEnginesExtraNote =
+        "AI model weights are not bundled in the APK; they are downloaded optionally on-demand into private app storage."
+    override val creditsBalbalSectionLabel = "Turkish Speech Recognition"
+    override val creditsBalbalAuthor =
+        "Speech recognition by balbal-v2-manas (Eray Yapağcı) · Powered by balbal (github.com/erayyap/balbal)"
+    override val creditsBalbalExtraNote =
+        "Code: Apache 2.0 · Weights: balbal Community License 1.1 (free for research, non-commercial use, and qualifying small businesses). The encoder was initialized from NVIDIA's stt_en_fastconformer_ctc_large (CC BY 4.0)."
+    override val creditsScrollDownCd = "Scroll down"
     override val actionClose = "Close"
 
     override val actionBack = "Back"
@@ -1505,6 +1544,8 @@ object EnglishStrings : AppStrings {
 
     override val codecSectionTitle = "Video Codec & Bit Depth"
     override val codecSectionSub: (String, String) -> String = { codec, bitDepth -> "Source: $codec · $bitDepth · H.265 outputs automatically include -tag:v hvc1" }
+    override val codecH264Badge = "Compatibility"
+    override val codecH265Badge = "Quality"
     override val colorBitDepthLabel = "Color Bit Depth"
     override val bit8Compatible = "8-bit (Compatible)"
     override val bit8Default = "8-bit (Default)"
@@ -1905,6 +1946,7 @@ object EnglishStrings : AppStrings {
 
     override val subSourceCardTitle = "Subtitle Source"
     override val subPickExternalButton = "Pick File (.srt / .ass / .vtt)"
+    override val subGeneratedListTitle = "Generated Subtitles"
     override val subLoadEmbeddedButton: (String) -> String = { label -> "Import Track ($label)" }
     override val subAddManualCueButton = "Add Line"
     override val subStartLineButton = "Start Line"
@@ -2054,7 +2096,7 @@ object EnglishStrings : AppStrings {
     override val aiSubFeedTitleAsr = "Detected Speech Groups"
     override val aiSubFeedTitleTranslate = "Completed Translations"
     override val aiSubFeedSubtitle = "Updates per completed group · zero overhead on inference speed"
-    override val aiSubFeedWaitingPlaceholder = "Don't worry if it shows 1% for a moment: the translation model is loading into memory and translating the first group of sentences, which will appear shortly. Completed translation groups will appear here as swipeable cards as soon as the first group finishes."
+    override val aiSubFeedWaitingPlaceholder = "Don't worry if it pauses at 1% or 2%; the translation model is loading into GPU memory and will speed up shortly. Completed translations will start appearing here as scrollable cards."
     override val aiSubFeedLatestBadge = "LATEST"
     override val aiSubFeedOriginalLabel: (String) -> String = { lang -> "DETECTED · $lang" }
     override val aiSubFeedTranslatedLabel: (String) -> String = { lang -> "TRANSLATION · $lang" }
