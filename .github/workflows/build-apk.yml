@@ -3,14 +3,14 @@ name: Android APK Build & Release
 # Sadece aşağıdaki 3 satırı istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.6"
-  SURUM_BASLIGI: "Editerya v2.4.6"
+  SURUM_ETIKETI: "v2.4.8-beta"
+  SURUM_BASLIGI: "Editerya v2.4.8 Beta"
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main-test" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main-test" ]
   workflow_dispatch:
     inputs:
       rebuild_ffmpeg_aar:
@@ -37,9 +37,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: FFmpegKit Next ARM64-O3 Onbellegi
+      - name: FFmpegKit Next ARM64-O3 Onbellegi (Yukle)
         id: ffmpeg-cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             app/libs/ffmpeg-kit-custom-arm64-gpl.aar
@@ -90,22 +90,39 @@ jobs:
           chmod +x scripts/build_optimized_ffmpegkit_arm64.sh scripts/patch_ffmpegkit_arm64_simd.py
           bash scripts/build_optimized_ffmpegkit_arm64.sh
 
+      - name: FFmpegKit Next ARM64-O3 Onbellegi (Kaydet)
+        if: ${{ github.event_name != 'pull_request' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            app/libs/ffmpeg-kit-custom-arm64-gpl.aar
+            app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt
+          key: ffmpeg-kit-next-arm64-simd-v6-${{ hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py') }}
+
       - name: Aktif FFmpeg Motorunu Dogrula ve Raporla
         id: engine-info
         run: |
           if [ -f "app/libs/ffmpeg-kit-custom-arm64-gpl.aar" ]; then
-            FF_VER="$(grep -E '^detected_ffmpeg_version=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null | cut -d= -f2 || true)"
-            UPSTREAM_COMMIT="$(grep -E '^upstream_commit=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null | cut -d= -f2 || true)"
-            if [ -n "$FF_VER" ] && [ "$FF_VER" != "unknown" ]; then
-              SUMMARY="FFmpegKit Next (FFmpeg ${FF_VER} · ARM64-O3 Runtime SIMD)"
-            else
-              SUMMARY="FFmpegKit Next (FFmpeg 9.0.x · ARM64-O3 Runtime SIMD)"
+            FF_VER="$(unzip -p app/libs/ffmpeg-kit-custom-arm64-gpl.aar jni/arm64-v8a/libavutil.so 2>/dev/null | strings | sed -nE 's/^FFmpeg version n?([0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?)$/\1/p' | awk 'NR==1 {print}')"
+            if [ -z "$FF_VER" ]; then
+              FF_VER="$(unzip -p app/libs/ffmpeg-kit-custom-arm64-gpl.aar jni/arm64-v8a/libavutil.so 2>/dev/null | strings | sed -nE 's/^n([0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?)$/\1/p' | awk 'NR==1 {print}')"
             fi
+            case "$FF_VER" in
+              9.*) ;;
+              *)
+                echo "::error::KRITIK HATA: FFmpegKit Next AAR icinde beklenen FFmpeg 9.x surumu bulunamadi (tespit edilen: '${FF_VER:-unknown}')!"
+                exit 1
+                ;;
+            esac
+            UPSTREAM_COMMIT="$(grep -E '^upstream_commit=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null | cut -d= -f2 || true)"
+            SUMMARY="FFmpegKit Next (FFmpeg ${FF_VER} · ARM64-O3 Runtime SIMD)"
             echo "mode=ffmpeg-kit-next" >> "$GITHUB_OUTPUT"
             echo "summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
             echo "upstream_commit=${UPSTREAM_COMMIT:-unknown}" >> "$GITHUB_OUTPUT"
             echo "Aktif motor: ${SUMMARY}"
-            cat app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null || true
+            grep -v '^detected_ffmpeg_version=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null || true
+            echo "detected_ffmpeg_version=${FF_VER}"
           else
             if [ "${{ github.event_name }}" != "pull_request" ]; then
               echo "::error::FFmpegKit Next AAR dosyasi bulunamadi! Eski 8.1.9 surumune sessiz donus devre disidir."
@@ -351,7 +368,17 @@ jobs:
             exit 1
           fi
 
-          APK_FF_VER="$(strings /tmp/verify-release-apk/lib/arm64-v8a/libavutil.so | grep -oE '^[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?$' | grep -E '^[7-9]\.|^[1-9][0-9]\.' | head -n 1 || echo unknown)"
+          APK_FF_VER="$(strings /tmp/verify-release-apk/lib/arm64-v8a/libavutil.so | sed -nE 's/^FFmpeg version n?([0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?)$/\1/p' | awk 'NR==1 {print}')"
+          if [ -z "${APK_FF_VER}" ]; then
+            APK_FF_VER="$(strings /tmp/verify-release-apk/lib/arm64-v8a/libavutil.so | sed -nE 's/^n([0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?)$/\1/p' | awk 'NR==1 {print}')"
+          fi
+          case "${APK_FF_VER}" in
+            9.*) ;;
+            *)
+              echo "::error::KRITIK HATA: Release APK aktif FFmpeg surumu 9.x degil (tespit edilen: '${APK_FF_VER:-unknown}')!"
+              exit 1
+              ;;
+          esac
           echo "Dogrulandi! Release APK aktif FFmpeg surumu: ${APK_FF_VER}"
           echo "=== APK arm64-v8a Derleyici (.comment) ==="
           readelf -p .comment /tmp/verify-release-apk/lib/arm64-v8a/libavcodec.so 2>/dev/null | grep -i clang | head -n 3 || true
@@ -408,6 +435,12 @@ jobs:
         with:
           subject-path: dist/${{ env.APK_ADI }}
 
+      - name: Release Etiketini Guncel Commit'e Tasi
+        if: github.event_name != 'pull_request'
+        run: |
+          git tag -f "${{ env.SURUM_ETIKETI }}" "${{ github.sha }}"
+          git push --force origin "refs/tags/${{ env.SURUM_ETIKETI }}"
+
       - name: Indirme Linki Olustur (GitHub Release)
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
@@ -431,7 +464,8 @@ jobs:
             gh attestation verify ${{ env.APK_ADI }} -R ${{ github.repository }}
             apksigner verify --print-certs ${{ env.APK_ADI }}
             ```
-          make_latest: "true"
+          prerelease: true
+          make_latest: "false"
           fail_on_unmatched_files: true
           files: |
             dist/${{ env.APK_ADI }}

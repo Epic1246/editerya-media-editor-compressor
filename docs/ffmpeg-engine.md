@@ -2,7 +2,7 @@
 
 ## Custom ARM64 Native Build (`arthenica/ffmpeg-kit-next`)
 
-Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKit Next AAR (`FFmpeg 9.0.x`, 16 KB ELF page-aligned) built via `scripts/build_optimized_ffmpegkit_arm64.sh` and `scripts/patch_ffmpegkit_arm64_simd.py`:
+Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKit Next AAR (`FFmpeg 9.0.2`, 16 KB ELF page-aligned) built via `scripts/build_optimized_ffmpegkit_arm64.sh` and `scripts/patch_ffmpegkit_arm64_simd.py`:
 
 - **Compiler & Linker:** Android NDK r30 Clang 21, `-O3`, `-Wl,--lto-O3`, `-Wl,-Bsymbolic-functions` (Zero-PLT), runtime-dispatched ARMv8 `NEON + DotProd + I8MM`.
 - **Bundled Libraries:** GPL `libx264`, 8-bit + 10-bit Main10 `libx265`, `libmp3lame`, `libass` (hardsub rendering), `libopus`, `libvorbis`, `libvpx`, `dav1d`, `libwebp`, and `libzimg` (`zscale` for HDR-to-SDR tone-mapping).
@@ -17,22 +17,28 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 
 ## Encoding Invariants (`FfmpegMath.kt`)
 
-### 1. Adaptive 2-Pass ABR & VFR Ratecontrol
-- Target-size modes (`DISCORD_20MB`, `WHATSAPP_100MB`, `GMAIL_25MB`, `CUSTOM_SIZE`) reserve a container overhead factor and split remaining bitrate across video and AAC audio with stress-tier resolution/audio clamping.
+### 1. Adaptive 2-Pass ABR, Multichannel AAC Clarity & VFR Ratecontrol
+- Target-size modes (`DISCORD_20MB`, `WHATSAPP_100MB`, `GMAIL_25MB`, `CUSTOM_SIZE`) default to the `slow` encoder preset, reserve a container overhead factor, and split remaining bitrate across video and AAC audio with synchronized live FFmpeg + inline MediaCodec bitrate readouts, a strict `<700 kbps` guard, and a smart BPP resolution advisor.
+- **Multichannel AAC Downmix (`resolveSafeAacTargetChannels`):** Whenever a surround source (`>2ch`, e.g. 5.1/7.1) is encoded to AAC at compact bitrates (`<= 192 kbps`, including 96k target-size audio), FFmpeg automatically emits `-ac 2` stereo downmix (with a `MediaExtractor` channel-count fallback in `FfmpegEngine` when container headers omit `channels`) so per-channel audio clarity never collapses.
 - When `FpsOption.ORIGINAL` is selected, both Pass 1 (`/dev/null`) and Pass 2 use `-fps_mode vfr` so frame counts and 2-pass stats indices match exactly.
 - For VFR inputs where `r_frame_rate` diverges >3% from average playback FPS (`MediaInfo.hasVfrRateMismatch`), `libx265` 2-Pass appends `:fps=<avg>` to `-x265-params` so ratecontrol matches real playback duration.
 
-### 2. Aspect-Ratio & Anamorphic SAR Scaling (`buildScaleFilter`)
+### 2. Aspect-Ratio, Ultrawide Badges & Anamorphic SAR Scaling (`buildScaleFilter`)
 - 4-way symmetric scaling prevents both portrait and ultrawide (e.g. `3840x1600`) pixel-count overflows while guaranteeing even dimensions (`-2` or `scale=trunc(iw/2)*2:trunc(ih/2)*2`).
+- Ultrawide cinema dimensions are classified cleanly by long-edge resolution badges (`3840x1600` → `4K`, `2560x1080` → `2K`, etc.).
 - Anamorphic inputs (`SAR != 1:1`, >2% deviation) normalize to square pixels (`scale=<outW>:<outH>,setsar=1`).
 
 ### 3. Closed-GOP `libx265`, 10-Bit HDR10 VUI+SEI, and 8-Bit HDR Tone-Mapping
 - Every `libx265` encode emits `-profile:v main10` (`BIT_10`) or `-profile:v main` (`BIT_8`) and `open-gop=0:repeat-headers=1` in `-x265-params` (0% speed penalty; ensures Android `MediaCodec` hardware decoders initialize and seek reliably).
-- `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, and HDR10 `side_data_list` (`Mastering display metadata` -> `master-display=...`, `Content light level metadata` -> `max-cll=...`) with zero extra I/O.
-- 10-bit `H.265` outputs preserve valid container and x265 VUI color flags plus HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG (`atc-sei=18`).
-- When an explicit HDR transfer source (`smpte2084` / `arib-std-b67`) is encoded to 8-bit (`BIT_8`) and `zscale` is available, `FfmpegMath` appends `zscale` + `tonemap=tonemap=hable:desat=0` -> BT.709 limited **after** downscaling and **before** hardsub rendering.
+- `FfmpegEngine.probeMedia` extracts `color_primaries`, `color_transfer`, `color_space`, `color_range`, and HDR10 `side_data_list` (`Mastering display metadata` → `master-display=...`, `Content light level metadata` → `max-cll=...`) with zero extra I/O.
+- **10-bit HEVC (`BIT_10`) outputs:** Preserve valid container and x265 VUI color flags plus HDR10 SEI (`hdr10=1:hdr10-opt=1`, `master-display`, `max-cll`) or HLG (`atc-sei=18`) at 0% speed cost.
+- **8-bit explicit HDR (`BIT_8`) outputs:** When an explicit HDR transfer source (`smpte2084` / `arib-std-b67`) is encoded to 8-bit (`BIT_8`) and `zscale` is available, `FfmpegMath` appends `zscale` + `tonemap=tonemap=hable:desat=0` → BT.709 limited **after** downscaling and **before** hardsub rendering. *(The `v2.4.7` automatic Mobius / `d=ordered` color-preservation pipeline is not present on this branch.)*
 
-### 4. Container Selection, Subtitle Preservation & Trimming
+### 4. Hardsub `libass` Fontconfig & Multilingual Script Support
+- `FfmpegEngine.prepareSubtitleWorkFiles` extracts all 9 bundled static bold UTF-8 subtitle fonts (`app/src/main/assets/subtitle_fonts/`) into `workDir/fonts` and registers `resolveLibassFontDirectories(fontsDir)` with `FFmpegKitConfig.setFontDirectoryList`: `workDir/fonts` comes **first** (so the user's selected bundled font always takes precedence for Latin/Turkish/Cyrillic/Greek/Arabic/Hindi/Thai), followed by readable Android system font directories (`/system/fonts`, `/product/fonts`, `/system/font`).
+- Because `libass` is compiled with `fontconfig`, `HarfBuzz`, and `FriBidi`, any missing glyphs (such as Chinese, Japanese, Korean, Arabic/Persian/Urdu on Latin fonts, Devanagari, Thai, or Hebrew) fall back cleanly character-by-character to the device's built-in Noto CJK / Noto Naskh Arabic fonts with proper RTL shaping and zero extra APK bloat.
+
+### 5. Container Selection, Subtitle Preservation & Trimming
 - `FfmpegMath.resolveSafeVideoOutputExtension` selects `.mkv` (with lossless `-map 0:s? -c:s copy` and `-map 0:t? -c:t copy` for ASS fonts) whenever:
   - Embedded subtitles are preserved from Matroska/WebM, contain ASS/bitmap tracks, or exceed 2 tracks (preventing `mov_text` encoder OOM crashes on multi-language MKV movies), OR
   - Non-MP4-native audio (`eac3`, `ac3`, `dts`, `truehd`, `opus`, `flac`, `vorbis`, `pcm_*`, `alac`) is copied from a non-ISO-BMFF container (preventing invalid MP4 audio tracks such as `track 1: codec frame size is not set`), OR
