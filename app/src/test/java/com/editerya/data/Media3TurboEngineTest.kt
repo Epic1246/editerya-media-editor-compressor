@@ -597,5 +597,78 @@ class Media3TurboEngineTest {
             vbrFallback in ((plan60s.videoBitrateBps * 0.94).toInt())..((plan60s.videoBitrateBps * 0.96).toInt())
         )
     }
+
+    @Test
+    fun extractorTenBitVerificationRequiresExplicitHevcProfileAndFallsBackWhenHdrLacksProfile() {
+        // Explicit HEVC Main10 / Main10HDR10 / Main10HDR10Plus -> true
+        val main10Fmt = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_PROFILE,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            )
+        }
+        assertEquals(true, Media3TurboEngine.evaluateExtractorTenBitFormat(main10Fmt))
+
+        val main10Hdr10Fmt = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_PROFILE,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+            )
+        }
+        assertEquals(true, Media3TurboEngine.evaluateExtractorTenBitFormat(main10Hdr10Fmt))
+
+        val main10Hdr10PlusFmt = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_PROFILE,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+            )
+        }
+        assertEquals(true, Media3TurboEngine.evaluateExtractorTenBitFormat(main10Hdr10PlusFmt))
+
+        // Explicit HEVC Main (8-bit) -> false
+        val main8Fmt = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_PROFILE,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+            )
+        }
+        assertEquals(false, Media3TurboEngine.evaluateExtractorTenBitFormat(main8Fmt))
+
+        // Missing KEY_PROFILE with HDR color tags (BT.2020 + ST2084 / HLG) must return null (NOT true!)
+        // so verifyTenBitSatisfied falls back to FfmpegEngine.probeEncodedOutput() for real pix_fmt/profile check.
+        val hdrNoProfileFmt = android.media.MediaFormat.createVideoFormat("video/hevc", 3840, 2160).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_STANDARD,
+                android.media.MediaFormat.COLOR_STANDARD_BT2020
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_TRANSFER,
+                android.media.MediaFormat.COLOR_TRANSFER_ST2084
+            )
+        }
+        assertTrue(DirectTranscodeMath.isMediaFormatHdr(hdrNoProfileFmt))
+        assertEquals(null, Media3TurboEngine.evaluateExtractorTenBitFormat(hdrNoProfileFmt))
+
+        val hlgNoProfileFmt = android.media.MediaFormat.createVideoFormat("video/hevc", 3840, 2160).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_TRANSFER,
+                android.media.MediaFormat.COLOR_TRANSFER_HLG
+            )
+        }
+        assertTrue(DirectTranscodeMath.isMediaFormatHdr(hlgNoProfileFmt))
+        assertEquals(null, Media3TurboEngine.evaluateExtractorTenBitFormat(hlgNoProfileFmt))
+
+        // Missing KEY_PROFILE on SDR BT.709 HEVC or audio track -> null
+        val sdrNoProfileFmt = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080).apply {
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_STANDARD,
+                android.media.MediaFormat.COLOR_STANDARD_BT709
+            )
+        }
+        assertEquals(null, Media3TurboEngine.evaluateExtractorTenBitFormat(sdrNoProfileFmt))
+
+        val audioFmt = android.media.MediaFormat.createAudioFormat("audio/mp4a-latm", 48_000, 2)
+        assertEquals(null, Media3TurboEngine.evaluateExtractorTenBitFormat(audioFmt))
+    }
 }
 

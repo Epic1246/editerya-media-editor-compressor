@@ -606,6 +606,24 @@ object Media3TurboEngine {
         return "${stem}_Turbo.mp4"
     }
 
+    internal fun evaluateExtractorTenBitFormat(fmt: MediaFormat): Boolean? {
+        val mime = runCatching { fmt.getString(MediaFormat.KEY_MIME) }.getOrNull() ?: return null
+        if (!mime.startsWith("video/")) return null
+        val profile = if (fmt.containsKey(MediaFormat.KEY_PROFILE)) {
+            runCatching { fmt.getInteger(MediaFormat.KEY_PROFILE) }.getOrNull()
+        } else null
+        if (mime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) && profile != null) {
+            return profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+        }
+        // When KEY_PROFILE is missing (even if HDR color tags are present), return null so
+        // verifyTenBitSatisfied falls back to FfmpegEngine.probeEncodedOutput() for authoritative
+        // pix_fmt / profile verification instead of assuming 10-bit.
+        return null
+    }
+
     /**
      * Runs hardware-accelerated Media3 transcoding with automatic 3-tier hardware compatibility
      * recovery so lossless-cut clips, HDR/HLG phone videos, portrait clips, and 4K60/1080p120
@@ -651,7 +669,8 @@ object Media3TurboEngine {
         /**
          * Pure-Android zero-JNI 10-bit HEVC verification via MediaExtractor so the isolated `:turbo`
          * process never has to load 40 MB of FFmpegKit/FFprobeKit JNI while 4K 10-bit EGL/DMA-BUF
-         * buffers are still settling. Returns `null` only if the container lacks profile/color tags.
+         * buffers are still settling. Returns `null` when the container lacks an explicit HEVC
+         * `KEY_PROFILE` so `verifyTenBitSatisfied` falls back to `FfmpegEngine.probeEncodedOutput()`.
          */
         fun probeTenBitViaExtractor(file: File): Boolean? {
             if (!file.exists() || file.length() == 0L) return null
@@ -662,18 +681,10 @@ object Media3TurboEngine {
                     val fmt = extractor.getTrackFormat(i)
                     val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                     if (!mime.startsWith("video/")) continue
-                    val profile = if (fmt.containsKey(MediaFormat.KEY_PROFILE)) {
-                        runCatching { fmt.getInteger(MediaFormat.KEY_PROFILE) }.getOrNull()
-                    } else null
-                    if (mime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) && profile != null) {
-                        val isMain10 = profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
-                            profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
-                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                                profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
-                        return isMain10
-                    }
+                    val probed = evaluateExtractorTenBitFormat(fmt)
+                    if (probed != null) return probed
                     if (DirectTranscodeMath.isMediaFormatHdr(fmt)) {
-                        return true
+                        return null
                     }
                 }
                 null

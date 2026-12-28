@@ -201,7 +201,7 @@ data class DirectTranscodeRequest(
  *
  * Mirrors the exact minimal MediaFormat architecture used by standalone Android MediaCodec
  * compressors while supporting:
- * - True 10-bit HEVC Main10 / Main10HDR10 encoding via EGL ES 3.0 RGBA1010102 + COLOR_Format32bitABGR2101010
+ * - True 10-bit HEVC Main10 / Main10HDR10 encoding via EGL ES 3.0 RGBA1010102 + COLOR_FormatSurface
  * - Strict monotonic PTS sanitization for FFmpeg lossless-cut clips
  * - Verified trimmed audio sync (`SEEK_TO_PREVIOUS_SYNC` + written audio sample verification)
  */
@@ -213,7 +213,6 @@ internal object DirectMediaCodecTranscoder {
     private const val EGL_GL_COLORSPACE_KHR = 0x309D
     private const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
     private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
-    private const val COLOR_FORMAT_32BIT_ABGR2101010 = 0x7F00AAA2
     const val ERROR_HDR_NEEDS_OPENGL = "DIRECT_HDR_NEEDS_OPENGL"
 
     fun transcode(
@@ -759,7 +758,7 @@ internal object DirectMediaCodecTranscoder {
                 success = true,
                 elapsedSec = elapsedSec,
                 outputHasAudio = !request.hasAudio || (muxAudioTrack >= 0 && writtenAudioSamples > 0),
-                outputIs10Bit = wants10BitHevc
+                outputIs10Bit = null
             )
         } catch (t: Throwable) {
             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
@@ -794,6 +793,105 @@ internal object DirectMediaCodecTranscoder {
         }
     }
 
+    internal fun copyColorMetadata(
+        sourceFormat: MediaFormat,
+        target: MediaFormat,
+        includeHdrStaticInfo: Boolean
+    ) {
+        for (intKey in listOf(
+            MediaFormat.KEY_COLOR_STANDARD,
+            MediaFormat.KEY_COLOR_TRANSFER,
+            MediaFormat.KEY_COLOR_RANGE
+        )) {
+            if (sourceFormat.containsKey(intKey)) {
+                runCatching { target.setInteger(intKey, sourceFormat.getInteger(intKey)) }
+            }
+        }
+        val colorStandard = if (sourceFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+            runCatching { sourceFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+        } else null
+        if (colorStandard == MediaFormat.COLOR_STANDARD_BT709) {
+            val hasTransfer = target.containsKey(MediaFormat.KEY_COLOR_TRANSFER) &&
+                (runCatching { target.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull() ?: 0) > 0
+            if (!hasTransfer) {
+                runCatching {
+                    target.setInteger(
+                        MediaFormat.KEY_COLOR_TRANSFER,
+                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                    )
+                }
+            }
+            val hasRange = target.containsKey(MediaFormat.KEY_COLOR_RANGE) &&
+                (runCatching { target.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull() ?: 0) > 0
+            if (!hasRange) {
+                runCatching {
+                    target.setInteger(
+                        MediaFormat.KEY_COLOR_RANGE,
+                        MediaFormat.COLOR_RANGE_LIMITED
+                    )
+                }
+            }
+        }
+        if (includeHdrStaticInfo && sourceFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+            runCatching {
+                sourceFormat.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.let { srcBuf ->
+                    val dup = srcBuf.duplicate()
+                    dup.rewind()
+                    target.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, dup)
+                }
+            }
+        }
+    }
+
+    internal fun buildVideoEncoderFormat(
+        videoMime: String,
+        width: Int,
+        height: Int,
+        bitrateBps: Int,
+        vbrFallbackBitrateBps: Int,
+        fps: Int,
+        useCbr: Boolean,
+        withCbr: Boolean,
+        profile: Int?,
+        level: Int?,
+        wants10BitHevc: Boolean,
+        inputIsHdr: Boolean,
+        sourceFormat: MediaFormat
+    ): MediaFormat =
+        MediaFormat.createVideoFormat(videoMime, width, height).apply {
+            // Surface input (encoder.createInputSurface()) must always use COLOR_FormatSurface;
+            // 10-bit pixel transport is handled via EGL R10G10B10A2 + Main10/Main10HDR10 + KEY_COLOR_*.
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            )
+            setInteger(
+                MediaFormat.KEY_BIT_RATE,
+                if (withCbr || !useCbr) bitrateBps else vbrFallbackBitrateBps
+            )
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            // Non-realtime (1) keeps offline transcoding quality instead of low-latency realtime RC.
+            setInteger(MediaFormat.KEY_PRIORITY, 1)
+            if (profile != null) {
+                setInteger(MediaFormat.KEY_PROFILE, profile)
+                if (level != null && level > 0) {
+                    setInteger(MediaFormat.KEY_LEVEL, level)
+                }
+            }
+            if (wants10BitHevc) {
+                copyColorMetadata(sourceFormat, this, includeHdrStaticInfo = true)
+            } else if (!inputIsHdr) {
+                copyColorMetadata(sourceFormat, this, includeHdrStaticInfo = false)
+            }
+            if (withCbr) {
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                )
+            }
+        }
+
     private fun createAndConfigureVideoEncoder(
         videoMime: String,
         preferredCodecName: String?,
@@ -810,65 +908,25 @@ internal object DirectMediaCodecTranscoder {
         highestHevcMainLevel: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps
     ): Pair<MediaCodec, Boolean> {
-        fun copyColorMetadata(target: MediaFormat, includeHdrStaticInfo: Boolean) {
-            for (intKey in listOf(
-                MediaFormat.KEY_COLOR_STANDARD,
-                MediaFormat.KEY_COLOR_TRANSFER,
-                MediaFormat.KEY_COLOR_RANGE
-            )) {
-                if (sourceFormat.containsKey(intKey)) {
-                    runCatching { target.setInteger(intKey, sourceFormat.getInteger(intKey)) }
-                }
-            }
-            if (includeHdrStaticInfo && sourceFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
-                runCatching {
-                    sourceFormat.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.let { srcBuf ->
-                        val dup = srcBuf.duplicate()
-                        dup.rewind()
-                        target.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, dup)
-                    }
-                }
-            }
-        }
-
         fun buildFormat(
             withCbr: Boolean,
             profile: Int?,
-            level: Int?,
-            use10BitSurface: Boolean
-        ): MediaFormat =
-            MediaFormat.createVideoFormat(videoMime, width, height).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    if (use10BitSurface) COLOR_FORMAT_32BIT_ABGR2101010
-                    else MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                )
-                setInteger(
-                    MediaFormat.KEY_BIT_RATE,
-                    if (withCbr || !useCbr) bitrateBps else vbrFallbackBitrateBps
-                )
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                // Non-realtime (1) keeps offline transcoding quality instead of low-latency realtime RC.
-                setInteger(MediaFormat.KEY_PRIORITY, 1)
-                if (profile != null) {
-                    setInteger(MediaFormat.KEY_PROFILE, profile)
-                    if (level != null && level > 0) {
-                        setInteger(MediaFormat.KEY_LEVEL, level)
-                    }
-                }
-                if (wants10BitHevc) {
-                    copyColorMetadata(this, includeHdrStaticInfo = true)
-                } else if (!inputIsHdr) {
-                    copyColorMetadata(this, includeHdrStaticInfo = false)
-                }
-                if (withCbr) {
-                    setInteger(
-                        MediaFormat.KEY_BITRATE_MODE,
-                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                    )
-                }
-            }
+            level: Int?
+        ): MediaFormat = buildVideoEncoderFormat(
+            videoMime = videoMime,
+            width = width,
+            height = height,
+            bitrateBps = bitrateBps,
+            vbrFallbackBitrateBps = vbrFallbackBitrateBps,
+            fps = fps,
+            useCbr = useCbr,
+            withCbr = withCbr,
+            profile = profile,
+            level = level,
+            wants10BitHevc = wants10BitHevc,
+            inputIsHdr = inputIsHdr,
+            sourceFormat = sourceFormat
+        )
 
         fun openCodec(): MediaCodec = if (!preferredCodecName.isNullOrBlank()) {
             runCatching { MediaCodec.createByCodecName(preferredCodecName) }
@@ -899,12 +957,12 @@ internal object DirectMediaCodecTranscoder {
                     if (useCbr) add(Triple(true, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
                     add(Triple(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
                 }
-            }
+            }.distinctBy { it.first to it.second }
             var lastErr: Throwable? = null
             for ((cbr, prof, surf10) in attempts) {
                 val codec = openCodec()
                 try {
-                    codec.configure(buildFormat(cbr, prof, null, surf10), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec.configure(buildFormat(cbr, prof, null), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     return codec to surf10
                 } catch (t: Throwable) {
                     lastErr = t
@@ -943,7 +1001,7 @@ internal object DirectMediaCodecTranscoder {
             val codec = openCodec()
             try {
                 codec.configure(
-                    buildFormat(withCbr = cbr, profile = prof, level = lvl, use10BitSurface = false),
+                    buildFormat(withCbr = cbr, profile = prof, level = lvl),
                     null,
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE

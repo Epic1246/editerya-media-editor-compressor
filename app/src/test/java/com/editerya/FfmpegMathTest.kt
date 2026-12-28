@@ -2366,4 +2366,274 @@ class FfmpegMathTest {
         )
         assertFalse("Stereo input must not emit redundant -ac", stereoSteps[0].args.contains("-ac"))
     }
+
+    @Test
+    fun partialSdrColorMetadataCompletesVuiAndScaleMatrixWhilePreservingUnknownAndHdr10() {
+        fun assertArgPair(args: List<String>, flag: String, expected: String) {
+            val idx = args.indexOf(flag)
+            assertTrue("Expected $flag $expected in $args", idx >= 0 && args.getOrNull(idx + 1) == expected)
+        }
+
+        // 1) Reported bug case: 10-bit SDR source with only color_space=bt709 & color_range=tv
+        //    (color_primaries=unknown, color_transfer=unknown) -> must emit complete BT.709 VUI,
+        //    complete x265 color params, and explicit swscale matrix/range on scale filter.
+        val partialBt709Media = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "clip_10bit_sdr.mp4",
+            baseName = "clip_10bit_sdr",
+            extension = "mp4",
+            sizeBytes = 60_000_000L,
+            durationSec = 45.0,
+            videoCodec = "hevc",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p10le",
+            videoProfile = "Main 10",
+            colorRange = "tv",
+            colorSpace = "bt709",
+            colorTransfer = "unknown",
+            colorPrimaries = "unknown",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            fps = 30.0
+        )
+        assertFalse("10-bit BT.709 SDR source must not be classified as HDR", partialBt709Media.isHdrVideo)
+
+        val hevc10Steps = FfmpegMath.buildFfmpegSteps(
+            media = partialBt709Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10,
+                resolution = ResolutionOption.P720,
+                preset = PresetOption.FAST
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        assertEquals(2, hevc10Steps.size)
+        for (step in hevc10Steps) {
+            val args = step.args
+            assertArgPair(args, "-color_primaries", "bt709")
+            assertArgPair(args, "-color_trc", "bt709")
+            assertArgPair(args, "-colorspace", "bt709")
+            assertArgPair(args, "-color_range", "tv")
+            val x265Idx = args.indexOf("-x265-params")
+            assertTrue("Expected -x265-params in $args", x265Idx >= 0)
+            val x265Str = args[x265Idx + 1]
+            assertTrue(
+                "Expected full BT.709 x265 color params in '$x265Str'",
+                x265Str.contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
+            )
+            val vfIdx = args.indexOf("-vf")
+            assertTrue("Expected -vf scale in $args", vfIdx >= 0)
+            assertEquals(
+                "scale=-2:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv",
+                args[vfIdx + 1]
+            )
+        }
+
+        // 1b) Partial BT.709 via primaries only with null range -> defaults range to tv/limited
+        val partialPrimOnly = partialBt709Media.copy(
+            colorSpace = null,
+            colorTransfer = null,
+            colorPrimaries = "bt709",
+            colorRange = null
+        )
+        val primOnlyArgs = FfmpegMath.buildFfmpegSteps(
+            media = partialPrimOnly,
+            config = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimCutStrategy = TrimCutStrategy.PRECISE_REENCODE,
+                trimSubMode = TrimSubMode.CRF_AUDIO_COPY,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10,
+                resolution = ResolutionOption.P720,
+                startTimeInput = "00:05.0",
+                endTimeInput = "00:15.0"
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(primOnlyArgs, "-color_primaries", "bt709")
+        assertArgPair(primOnlyArgs, "-color_trc", "bt709")
+        assertArgPair(primOnlyArgs, "-colorspace", "bt709")
+        assertArgPair(primOnlyArgs, "-color_range", "tv")
+        assertTrue(
+            primOnlyArgs[primOnlyArgs.indexOf("-x265-params") + 1]
+                .contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
+        )
+        assertEquals(
+            "scale=-2:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv",
+            primOnlyArgs[primOnlyArgs.indexOf("-vf") + 1]
+        )
+
+        // 1c) Partial SD Rec.601 (smpte170m & bt470bg) complete missing tags and map swscale matrix to bt601
+        val smpte170mMedia = partialBt709Media.copy(
+            colorSpace = "smpte170m",
+            colorPrimaries = "unknown",
+            colorTransfer = "unknown",
+            colorRange = null
+        )
+        val smpteArgs = FfmpegMath.buildFfmpegSteps(
+            media = smpte170mMedia,
+            config = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimCutStrategy = TrimCutStrategy.PRECISE_REENCODE,
+                trimSubMode = TrimSubMode.CRF_AUDIO_AAC,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10,
+                resolution = ResolutionOption.P720,
+                startTimeInput = "00:05.0",
+                endTimeInput = "00:15.0"
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(smpteArgs, "-color_primaries", "smpte170m")
+        assertArgPair(smpteArgs, "-color_trc", "smpte170m")
+        assertArgPair(smpteArgs, "-colorspace", "smpte170m")
+        assertArgPair(smpteArgs, "-color_range", "tv")
+        assertTrue(
+            smpteArgs[smpteArgs.indexOf("-x265-params") + 1]
+                .contains("colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=limited")
+        )
+        assertEquals(
+            "scale=-2:720:in_color_matrix=bt601:out_color_matrix=bt601:in_range=tv:out_range=tv",
+            smpteArgs[smpteArgs.indexOf("-vf") + 1]
+        )
+
+        val bt470bgPcMedia = partialBt709Media.copy(
+            width = 1919,
+            height = 1080,
+            colorSpace = "bt470bg",
+            colorPrimaries = null,
+            colorTransfer = null,
+            colorRange = "pc"
+        )
+        val bt470Args = FfmpegMath.buildFfmpegSteps(
+            media = bt470bgPcMedia,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(bt470Args, "-color_primaries", "bt470bg")
+        assertArgPair(bt470Args, "-color_trc", "bt470bg")
+        assertArgPair(bt470Args, "-colorspace", "bt470bg")
+        assertArgPair(bt470Args, "-color_range", "pc")
+        assertTrue(
+            bt470Args[bt470Args.indexOf("-x265-params") + 1]
+                .contains("colorprim=bt470bg:transfer=bt470bg:colormatrix=bt470bg:range=full")
+        )
+        assertEquals(
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_color_matrix=bt601:out_color_matrix=bt601:in_range=pc:out_range=pc",
+            bt470Args[bt470Args.indexOf("-vf") + 1]
+        )
+
+        // Anamorphic scale puts color options on scale before ,setsar=1
+        assertEquals(
+            "scale=1280:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv,setsar=1",
+            FfmpegMath.buildScaleFilter(
+                width = 1440,
+                height = 1080,
+                resolution = ResolutionOption.P720,
+                needsEvenScale = false,
+                sampleAspectRatio = 4.0 / 3.0,
+                colorSpace = "bt709",
+                colorRange = "tv"
+            )
+        )
+
+        // 2) All unknown / null color tags -> NEVER fabricate VUI/colr tags or scale color options
+        val allUnknownMedia = partialBt709Media.copy(
+            colorRange = "unknown",
+            colorSpace = "unknown",
+            colorTransfer = "unknown",
+            colorPrimaries = "unknown"
+        )
+        val unknownSteps = FfmpegMath.buildFfmpegSteps(
+            media = allUnknownMedia,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10,
+                resolution = ResolutionOption.P720
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )
+        for (step in unknownSteps) {
+            val args = step.args
+            assertFalse(args.contains("-color_primaries"))
+            assertFalse(args.contains("-color_trc"))
+            assertFalse(args.contains("-colorspace"))
+            assertFalse(args.contains("-color_range"))
+            val x265Str = args[args.indexOf("-x265-params") + 1]
+            assertFalse(x265Str.contains("colorprim="))
+            assertFalse(x265Str.contains("transfer="))
+            assertFalse(x265Str.contains("colormatrix="))
+            assertFalse(x265Str.contains("range="))
+            assertEquals("scale=-2:720", args[args.indexOf("-vf") + 1])
+        }
+
+        // 3) HDR10 (smpte2084 / bt2020 / bt2020nc) 10-bit path remains fully intact with bt2020 swscale matrix,
+        //    while HDR10 -> 8-bit tonemap leaves pre-tonemap scale untouched before zscale!
+        val hdr10Media = partialBt709Media.copy(
+            width = 3840,
+            height = 2160,
+            colorPrimaries = "bt2020",
+            colorTransfer = "smpte2084",
+            colorSpace = "bt2020nc",
+            colorRange = "tv",
+            hdrMaxCll = "1000,400"
+        )
+        assertTrue(hdr10Media.isHdrVideo)
+        val hdr10Pass2Args = FfmpegMath.buildFfmpegSteps(
+            media = hdr10Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10,
+                resolution = ResolutionOption.P1080
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )[1].args
+        assertArgPair(hdr10Pass2Args, "-color_primaries", "bt2020")
+        assertArgPair(hdr10Pass2Args, "-color_trc", "smpte2084")
+        assertArgPair(hdr10Pass2Args, "-colorspace", "bt2020nc")
+        assertArgPair(hdr10Pass2Args, "-color_range", "tv")
+        val hdrX265 = hdr10Pass2Args[hdr10Pass2Args.indexOf("-x265-params") + 1]
+        assertTrue(hdrX265.contains("colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1:hdr10-opt=1:max-cll=1000,400"))
+        assertEquals(
+            "scale=-2:1080:in_color_matrix=bt2020:out_color_matrix=bt2020:in_range=tv:out_range=tv",
+            hdr10Pass2Args[hdr10Pass2Args.indexOf("-vf") + 1]
+        )
+
+        val hdrTonemapArgs = FfmpegMath.buildFfmpegSteps(
+            media = hdr10Media,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_8,
+                resolution = ResolutionOption.P1080
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true
+        )[1].args
+        val tonemapVf = hdrTonemapArgs[hdrTonemapArgs.indexOf("-vf") + 1]
+        assertTrue("Pre-tonemap scale must not inject BT.709 matrix before zscale: $tonemapVf", tonemapVf.startsWith("scale=-2:1080,zscale="))
+    }
 }

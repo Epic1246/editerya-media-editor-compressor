@@ -1,12 +1,20 @@
 package com.editerya.data
 
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.nio.ByteBuffer
 import kotlin.math.roundToLong
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class DirectMediaCodecTranscoderTest {
 
     private fun countKeptFramesOverDuration(
@@ -142,5 +150,94 @@ class DirectMediaCodecTranscoderTest {
         assertEquals(50_000L, DirectTranscodeMath.sanitizeMonotonicPtsUs(33_333L, 33_333L, 16_667L))
         // Backward jump from lossless-cut edit-list advances monotonically
         assertEquals(51_000L, DirectTranscodeMath.sanitizeMonotonicPtsUs(12_000L, 50_000L, 1_000L))
+    }
+
+    @Test
+    fun encoderFormatAlwaysUsesColorFormatSurfaceAndCompletesPartialBt709Metadata() {
+        // 1) Partial BT.709 10-bit SDR source (only KEY_COLOR_STANDARD=BT709, missing transfer & range)
+        val partialBt709Source = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        }
+        val enc10BitSdrFormat = DirectMediaCodecTranscoder.buildVideoEncoderFormat(
+            videoMime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+            width = 1280,
+            height = 720,
+            bitrateBps = 3_000_000,
+            vbrFallbackBitrateBps = 2_850_000,
+            fps = 30,
+            useCbr = true,
+            withCbr = true,
+            profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+            level = null,
+            wants10BitHevc = true,
+            inputIsHdr = false,
+            sourceFormat = partialBt709Source
+        )
+        assertEquals(
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            enc10BitSdrFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+        )
+        assertEquals(
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+            enc10BitSdrFormat.getInteger(MediaFormat.KEY_PROFILE)
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT709, enc10BitSdrFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, enc10BitSdrFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, enc10BitSdrFormat.getInteger(MediaFormat.KEY_COLOR_RANGE))
+
+        // 2) Partial BT.709 with explicit full range preserves full range while completing SDR transfer
+        val bt709FullRangeSource = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+        }
+        val fullRangeTarget = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080)
+        DirectMediaCodecTranscoder.copyColorMetadata(bt709FullRangeSource, fullRangeTarget, includeHdrStaticInfo = false)
+        assertEquals(MediaFormat.COLOR_STANDARD_BT709, fullRangeTarget.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, fullRangeTarget.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        assertEquals(MediaFormat.COLOR_RANGE_FULL, fullRangeTarget.getInteger(MediaFormat.KEY_COLOR_RANGE))
+
+        // 3) HDR10 10-bit HEVC keeps COLOR_FormatSurface, Main10HDR10 profile, BT.2020/ST2084, and HDR static info
+        val hdrStaticBytes = byteArrayOf(0, 1, 2, 3, 4)
+        val hdr10Source = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(hdrStaticBytes))
+        }
+        val enc10BitHdrFormat = DirectMediaCodecTranscoder.buildVideoEncoderFormat(
+            videoMime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+            width = 1920,
+            height = 1080,
+            bitrateBps = 8_000_000,
+            vbrFallbackBitrateBps = 7_600_000,
+            fps = 30,
+            useCbr = false,
+            withCbr = false,
+            profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+            level = null,
+            wants10BitHevc = true,
+            inputIsHdr = true,
+            sourceFormat = hdr10Source
+        )
+        assertEquals(
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            enc10BitHdrFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+        )
+        assertEquals(
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+            enc10BitHdrFormat.getInteger(MediaFormat.KEY_PROFILE)
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, enc10BitHdrFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        assertEquals(MediaFormat.COLOR_TRANSFER_ST2084, enc10BitHdrFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, enc10BitHdrFormat.getInteger(MediaFormat.KEY_COLOR_RANGE))
+        assertTrue(enc10BitHdrFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO))
+
+        // 4) Untagged source does not fabricate color keys
+        val untaggedSource = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
+        val untaggedTarget = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
+        DirectMediaCodecTranscoder.copyColorMetadata(untaggedSource, untaggedTarget, includeHdrStaticInfo = false)
+        assertFalse(untaggedTarget.containsKey(MediaFormat.KEY_COLOR_STANDARD))
+        assertFalse(untaggedTarget.containsKey(MediaFormat.KEY_COLOR_TRANSFER))
+        assertFalse(untaggedTarget.containsKey(MediaFormat.KEY_COLOR_RANGE))
     }
 }
