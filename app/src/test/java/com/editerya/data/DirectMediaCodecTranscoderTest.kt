@@ -240,4 +240,113 @@ class DirectMediaCodecTranscoderTest {
         assertFalse(untaggedTarget.containsKey(MediaFormat.KEY_COLOR_TRANSFER))
         assertFalse(untaggedTarget.containsKey(MediaFormat.KEY_COLOR_RANGE))
     }
+
+    @Test
+    fun abgr2101010ColorFormatAndAospExtendedStandardUnwrappingAndMuxerBackfillWork() {
+        // 1) ABGR2101010 flag sets 0x7F00AAA2 when enabled, COLOR_FormatSurface when disabled
+        val src4k = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, 0x10007) // AOSP extended: PrimariesUnspecified + MatrixBT709_5
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        }
+        val unwrapped0x10007 = DirectTranscodeMath.unwrapAndroidColorStandard(0x10007)
+        assertEquals(DirectTranscodeMath.PRIMARIES_UNSPECIFIED, unwrapped0x10007.primaries)
+        assertEquals(DirectTranscodeMath.MATRIX_BT709, unwrapped0x10007.matrix)
+
+        // 0x1000D = 0x10000 + PrimariesBT2020(6) + MatrixBT709_5(1) * 7
+        val unwrapped0x1000D = DirectTranscodeMath.unwrapAndroidColorStandard(0x1000D)
+        assertEquals(DirectTranscodeMath.PRIMARIES_BT2020, unwrapped0x1000D.primaries)
+        assertEquals(DirectTranscodeMath.MATRIX_BT709, unwrapped0x1000D.matrix)
+        assertTrue(DirectTranscodeMath.isHdrColorMetadata(null, 0x1000D, null, "video/hevc"))
+
+        // 2) 4K 10-bit partial-tag BT.709 (0x10007 or FFprobe hint) resolves to AOSP BT.2020 + SDR + LIMITED
+        val resolved4k = DirectTranscodeMath.resolveEffectiveColorMetadata(
+            sourceFormat = src4k,
+            hintPrimaries = "unknown",
+            hintTransfer = "unknown",
+            hintSpace = "bt709",
+            hintRange = "tv",
+            sourceIsHighBitDepth = true,
+            wants10BitHevc = true
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, resolved4k.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, resolved4k.colorTransfer)
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, resolved4k.colorRange)
+
+        val encAbgr = DirectMediaCodecTranscoder.buildVideoEncoderFormat(
+            videoMime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+            width = 1920,
+            height = 1080,
+            bitrateBps = 8_000_000,
+            vbrFallbackBitrateBps = 7_600_000,
+            fps = 30,
+            useCbr = false,
+            withCbr = false,
+            profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+            level = null,
+            wants10BitHevc = true,
+            inputIsHdr = false,
+            sourceFormat = src4k,
+            useAbgr2101010ColorFormat = true,
+            resolvedColor = resolved4k
+        )
+        assertEquals(
+            DirectMediaCodecTranscoder.COLOR_FORMAT_32BIT_ABGR2101010,
+            encAbgr.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, encAbgr.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, encAbgr.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, encAbgr.getInteger(MediaFormat.KEY_COLOR_RANGE))
+
+        // 3) 1080p 10-bit with 0x10007 resolves cleanly to BT.709 + SDR + LIMITED (NOT BT.2020)
+        val src1080 = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, 0x10007)
+        }
+        val resolved1080 = DirectTranscodeMath.resolveEffectiveColorMetadata(
+            sourceFormat = src1080,
+            hintSpace = "bt709",
+            sourceIsHighBitDepth = true,
+            wants10BitHevc = true
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT709, resolved1080.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, resolved1080.colorTransfer)
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, resolved1080.colorRange)
+
+        // 4) 4K 10-bit when container omits colr completely still uses FFprobe hintSpace=bt709 -> BT.2020
+        val src4kNoColr = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160)
+        val resolved4kHintOnly = DirectTranscodeMath.resolveEffectiveColorMetadata(
+            sourceFormat = src4kNoColr,
+            hintPrimaries = "unknown",
+            hintTransfer = "unknown",
+            hintSpace = "bt709",
+            hintRange = "tv",
+            sourceIsHighBitDepth = true,
+            wants10BitHevc = true
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, resolved4kHintOnly.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, resolved4kHintOnly.colorTransfer)
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, resolved4kHintOnly.colorRange)
+
+        // 5) MediaMuxer color backfill fills missing keys & HDR static info without clobbering encoder-provided keys
+        val hdrSrc = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160).apply {
+            setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(byteArrayOf(1, 2, 3, 4)))
+        }
+        val muxerOut = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080).apply {
+            // Simulate OEM encoder keeping range=FULL while dropping standard & transfer & HDR static info
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+        }
+        DirectMediaCodecTranscoder.backfillMuxerColorMetadata(
+            muxerFormat = muxerOut,
+            resolvedColor = ResolvedDirectColor(
+                colorStandard = MediaFormat.COLOR_STANDARD_BT2020,
+                colorTransfer = MediaFormat.COLOR_TRANSFER_ST2084,
+                colorRange = MediaFormat.COLOR_RANGE_LIMITED
+            ),
+            sourceFormat = hdrSrc,
+            includeHdrStaticInfo = true
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, muxerOut.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        assertEquals(MediaFormat.COLOR_TRANSFER_ST2084, muxerOut.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        assertEquals(MediaFormat.COLOR_RANGE_FULL, muxerOut.getInteger(MediaFormat.KEY_COLOR_RANGE))
+        assertTrue(muxerOut.containsKey(MediaFormat.KEY_HDR_STATIC_INFO))
+    }
 }

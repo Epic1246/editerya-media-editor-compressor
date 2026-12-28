@@ -33,13 +33,69 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal data class UnwrappedColorStandard(
+    val primaries: Int,
+    val matrix: Int
+)
+
+internal data class ResolvedDirectColor(
+    val colorStandard: Int?,
+    val colorTransfer: Int?,
+    val colorRange: Int?
+) {
+    val hasAny: Boolean
+        get() = colorStandard != null || colorTransfer != null || colorRange != null
+}
+
 /**
- * Pure-Kotlin timing, frame-rate cadence, and HDR metadata helpers for [DirectMediaCodecTranscoder].
+ * Pure-Kotlin timing, frame-rate cadence, and HDR/color metadata helpers for [DirectMediaCodecTranscoder].
  */
 internal object DirectTranscodeMath {
-    private const val COLOR_TRANSFER_ST2084 = 6
-    private const val COLOR_TRANSFER_HLG = 7
-    private const val COLOR_STANDARD_BT2020 = 6
+    internal const val COLOR_TRANSFER_LINEAR = 1
+    internal const val COLOR_TRANSFER_SRGB = 2
+    internal const val COLOR_TRANSFER_SDR_VIDEO = 3
+    internal const val COLOR_TRANSFER_ST2084 = 6
+    internal const val COLOR_TRANSFER_HLG = 7
+
+    internal const val COLOR_STANDARD_BT709 = 1
+    internal const val COLOR_STANDARD_BT601_PAL = 2
+    internal const val COLOR_STANDARD_BT601_PAL_UNADJUSTED = 3
+    internal const val COLOR_STANDARD_BT601_NTSC = 4
+    internal const val COLOR_STANDARD_BT601_NTSC_UNADJUSTED = 5
+    internal const val COLOR_STANDARD_BT2020 = 6
+    internal const val COLOR_STANDARD_BT2020_CONSTANT = 7
+    internal const val COLOR_STANDARD_BT470M = 8
+    internal const val COLOR_STANDARD_FILM = 9
+    internal const val COLOR_STANDARD_DISPLAY_P3 = 10
+
+    internal const val COLOR_RANGE_FULL = 1
+    internal const val COLOR_RANGE_LIMITED = 2
+
+    // Exact AOSP ColorAspects::Primaries & ColorAspects::MatrixCoeffs ordinals
+    // (frameworks/av/media/libstagefright/foundation/ColorUtils.cpp)
+    internal const val PRIMARIES_UNSPECIFIED = 0
+    internal const val PRIMARIES_BT709 = 1
+    internal const val PRIMARIES_BT470M = 2
+    internal const val PRIMARIES_BT601_625 = 3
+    internal const val PRIMARIES_BT601_525 = 4
+    internal const val PRIMARIES_FILM = 5
+    internal const val PRIMARIES_BT2020 = 6
+    internal const val PRIMARIES_OTHER = 0xFF
+    internal const val PRIMARIES_RP431 = 0x101
+    internal const val PRIMARIES_EG432 = 0x102
+
+    internal const val MATRIX_UNSPECIFIED = 0
+    internal const val MATRIX_BT709 = 1
+    internal const val MATRIX_BT470M = 2
+    internal const val MATRIX_BT601 = 3
+    internal const val MATRIX_SMPTE240M = 4
+    internal const val MATRIX_BT2020 = 5
+    internal const val MATRIX_BT2020_CONSTANT = 6
+
+    private const val EXTENDED_STANDARD_START = 0x10000
+    private const val VENDOR_STANDARD_START = 0x100000
+    private const val NUM_DEFINED_PRIMARIES = PRIMARIES_BT2020 + 1 // 7
+    private const val NUM_DEFINED_MATRICES = MATRIX_BT2020_CONSTANT + 1 // 7
 
     private const val HEVC_PROFILE_MAIN10_HDR10 = 0x1000
     private const val HEVC_PROFILE_MAIN10_HDR10_PLUS = 0x2000
@@ -52,6 +108,211 @@ internal object DirectTranscodeMath {
 
     private const val MAX_SHARED_AV_OFFSET_US = 2_000_000L
 
+    /**
+     * Mirrors AOSP `ColorUtils::setDefaultCodecColorAspectsIfNeeded` 4K threshold.
+     */
+    fun isUhd4kOrLarger(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        return width >= 3840 || height >= 3840 || width.toLong() * height.toLong() >= 3840L * 1634L
+    }
+
+    /**
+     * Exact Kotlin mirror of AOSP `ColorUtils::unwrapColorAspectsFromColorStandard`.
+     * Handles both standard `MediaFormat.COLOR_STANDARD_*` values (1..10) and extended packed
+     * codes emitted by `MPEG4Extractor` on partial `colr nclx` boxes (e.g. `0x10007` for
+     * `PrimariesUnspecified + MatrixBT709_5`).
+     */
+    fun unwrapAndroidColorStandard(standard: Int?): UnwrappedColorStandard {
+        if (standard == null || standard <= 0) {
+            return UnwrappedColorStandard(PRIMARIES_UNSPECIFIED, MATRIX_UNSPECIFIED)
+        }
+        return when (standard) {
+            COLOR_STANDARD_BT709 -> UnwrappedColorStandard(PRIMARIES_BT709, MATRIX_BT709)
+            COLOR_STANDARD_BT601_PAL -> UnwrappedColorStandard(PRIMARIES_BT601_625, MATRIX_BT601)
+            COLOR_STANDARD_BT601_PAL_UNADJUSTED -> UnwrappedColorStandard(PRIMARIES_BT601_625, MATRIX_BT709)
+            COLOR_STANDARD_BT601_NTSC -> UnwrappedColorStandard(PRIMARIES_BT601_525, MATRIX_BT601)
+            COLOR_STANDARD_BT601_NTSC_UNADJUSTED -> UnwrappedColorStandard(PRIMARIES_BT601_525, MATRIX_SMPTE240M)
+            COLOR_STANDARD_BT2020 -> UnwrappedColorStandard(PRIMARIES_BT2020, MATRIX_BT2020)
+            COLOR_STANDARD_BT2020_CONSTANT -> UnwrappedColorStandard(PRIMARIES_BT2020, MATRIX_BT2020_CONSTANT)
+            COLOR_STANDARD_BT470M -> UnwrappedColorStandard(PRIMARIES_BT470M, MATRIX_BT470M)
+            COLOR_STANDARD_FILM -> UnwrappedColorStandard(PRIMARIES_FILM, MATRIX_BT2020)
+            COLOR_STANDARD_DISPLAY_P3 -> UnwrappedColorStandard(PRIMARIES_EG432, MATRIX_BT601)
+            else -> {
+                if (standard >= VENDOR_STANDARD_START) {
+                    val product = standard - VENDOR_STANDARD_START
+                    val span = PRIMARIES_OTHER + 1 // 0x100
+                    if (product in 0 until span * span) {
+                        UnwrappedColorStandard(product % span, product / span)
+                    } else {
+                        UnwrappedColorStandard(PRIMARIES_UNSPECIFIED, MATRIX_UNSPECIFIED)
+                    }
+                } else if (standard >= EXTENDED_STANDARD_START &&
+                    standard < EXTENDED_STANDARD_START + NUM_DEFINED_PRIMARIES * NUM_DEFINED_MATRICES
+                ) {
+                    val product = standard - EXTENDED_STANDARD_START
+                    UnwrappedColorStandard(
+                        primaries = product % NUM_DEFINED_PRIMARIES,
+                        matrix = product / NUM_DEFINED_PRIMARIES
+                    )
+                } else {
+                    UnwrappedColorStandard(PRIMARIES_UNSPECIFIED, MATRIX_UNSPECIFIED)
+                }
+            }
+        }
+    }
+
+    private fun parseHintPrimaries(raw: String?): Int = when (raw?.trim()?.lowercase(java.util.Locale.US)) {
+        "bt709" -> PRIMARIES_BT709
+        "bt470m" -> PRIMARIES_BT470M
+        "bt470bg" -> PRIMARIES_BT601_625
+        "smpte170m", "smpte240m" -> PRIMARIES_BT601_525
+        "film" -> PRIMARIES_FILM
+        "bt2020" -> PRIMARIES_BT2020
+        "smpte431" -> PRIMARIES_RP431
+        "smpte432" -> PRIMARIES_EG432
+        else -> PRIMARIES_UNSPECIFIED
+    }
+
+    private fun parseHintMatrix(raw: String?): Int = when (raw?.trim()?.lowercase(java.util.Locale.US)) {
+        "bt709" -> MATRIX_BT709
+        "fcc" -> MATRIX_BT470M
+        "bt470bg", "smpte170m" -> MATRIX_BT601
+        "smpte240m" -> MATRIX_SMPTE240M
+        "bt2020nc" -> MATRIX_BT2020
+        "bt2020c" -> MATRIX_BT2020_CONSTANT
+        else -> MATRIX_UNSPECIFIED
+    }
+
+    private fun parseHintTransfer(raw: String?): Int? = when (raw?.trim()?.lowercase(java.util.Locale.US)) {
+        "smpte2084" -> COLOR_TRANSFER_ST2084
+        "arib-std-b67" -> COLOR_TRANSFER_HLG
+        "linear" -> COLOR_TRANSFER_LINEAR
+        "iec61966-2-1" -> COLOR_TRANSFER_SRGB
+        "bt709", "smpte170m", "bt470bg", "bt470m", "smpte240m", "bt2020-10", "bt2020-12" -> COLOR_TRANSFER_SDR_VIDEO
+        else -> null
+    }
+
+    private fun parseHintRange(raw: String?): Int? = when (raw?.trim()?.lowercase(java.util.Locale.US)) {
+        "pc", "full", "jpeg" -> COLOR_RANGE_FULL
+        "tv", "limited", "mpeg" -> COLOR_RANGE_LIMITED
+        else -> null
+    }
+
+    /**
+     * Resolves complete, non-partial Android `MediaFormat` color keys by combining container
+     * `MediaExtractor` keys (unwrapping AOSP extended standards like `0x10007`) with FFprobe
+     * source hints and matching AOSP's 4K `PrimariesBT2020` wide-gamut default when a 4K 10-bit
+     * source has unspecified primaries and BT.709 matrix.
+     */
+    fun resolveEffectiveColorMetadata(
+        sourceColorStandard: Int?,
+        sourceColorTransfer: Int?,
+        sourceColorRange: Int?,
+        hintPrimaries: String? = null,
+        hintTransfer: String? = null,
+        hintSpace: String? = null,
+        hintRange: String? = null,
+        sourceCodedWidth: Int = 0,
+        sourceCodedHeight: Int = 0,
+        sourceIsHighBitDepth: Boolean = false,
+        wants10BitHevc: Boolean = false
+    ): ResolvedDirectColor {
+        val unwrapped = unwrapAndroidColorStandard(sourceColorStandard)
+        var prim = unwrapped.primaries
+        var mat = unwrapped.matrix
+        if (prim == PRIMARIES_UNSPECIFIED) {
+            prim = parseHintPrimaries(hintPrimaries)
+        }
+        if (mat == MATRIX_UNSPECIFIED) {
+            mat = parseHintMatrix(hintSpace)
+        }
+        var trc = sourceColorTransfer?.takeIf { it > 0 } ?: parseHintTransfer(hintTransfer)
+        var rng = sourceColorRange?.takeIf { it > 0 } ?: parseHintRange(hintRange)
+
+        if (prim == PRIMARIES_UNSPECIFIED && mat == MATRIX_UNSPECIFIED && trc == null && rng == null) {
+            return ResolvedDirectColor(null, null, null)
+        }
+
+        val isExplicitHdrTrc = trc == COLOR_TRANSFER_ST2084 || trc == COLOR_TRANSFER_HLG
+        if (wants10BitHevc &&
+            sourceIsHighBitDepth &&
+            !isExplicitHdrTrc &&
+            isUhd4kOrLarger(sourceCodedWidth, sourceCodedHeight) &&
+            prim == PRIMARIES_UNSPECIFIED &&
+            mat == MATRIX_BT709
+        ) {
+            // Mirror AOSP ColorUtils::setDefaultCodecColorAspectsIfNeeded() +
+            // getDataSpaceForColorAspects() for 4K sources with unspecified primaries:
+            // Android renders the original 4K video as HAL_DATASPACE_STANDARD_BT2020 | SDR | LIMITED.
+            return ResolvedDirectColor(
+                colorStandard = COLOR_STANDARD_BT2020,
+                colorTransfer = trc ?: COLOR_TRANSFER_SDR_VIDEO,
+                colorRange = rng ?: COLOR_RANGE_LIMITED
+            )
+        }
+
+        val resolvedStandard: Int? = when {
+            prim == PRIMARIES_BT2020 || mat == MATRIX_BT2020 || mat == MATRIX_BT2020_CONSTANT -> {
+                if (mat == MATRIX_BT2020_CONSTANT && prim == PRIMARIES_BT2020) {
+                    COLOR_STANDARD_BT2020
+                } else {
+                    COLOR_STANDARD_BT2020
+                }
+            }
+            isExplicitHdrTrc && wants10BitHevc -> COLOR_STANDARD_BT2020
+            prim == PRIMARIES_BT709 || mat == MATRIX_BT709 -> COLOR_STANDARD_BT709
+            prim == PRIMARIES_BT601_625 -> COLOR_STANDARD_BT601_PAL
+            prim == PRIMARIES_BT601_525 || mat == MATRIX_BT601 -> COLOR_STANDARD_BT601_NTSC
+            prim == PRIMARIES_EG432 || prim == PRIMARIES_RP431 -> COLOR_STANDARD_DISPLAY_P3
+            prim == PRIMARIES_BT470M -> COLOR_STANDARD_BT470M
+            prim == PRIMARIES_FILM -> COLOR_STANDARD_FILM
+            sourceColorStandard != null && sourceColorStandard in 1..10 -> sourceColorStandard
+            else -> null
+        }
+
+        if (resolvedStandard == COLOR_STANDARD_BT709 ||
+            resolvedStandard == COLOR_STANDARD_BT601_PAL ||
+            resolvedStandard == COLOR_STANDARD_BT601_NTSC
+        ) {
+            if (trc == null) trc = COLOR_TRANSFER_SDR_VIDEO
+            if (rng == null) rng = COLOR_RANGE_LIMITED
+        } else if (resolvedStandard == COLOR_STANDARD_BT2020) {
+            if (rng == null) rng = COLOR_RANGE_LIMITED
+        }
+
+        return ResolvedDirectColor(
+            colorStandard = resolvedStandard,
+            colorTransfer = trc,
+            colorRange = rng
+        )
+    }
+
+    fun resolveEffectiveColorMetadata(
+        sourceFormat: MediaFormat,
+        hintPrimaries: String? = null,
+        hintTransfer: String? = null,
+        hintSpace: String? = null,
+        hintRange: String? = null,
+        sourceIsHighBitDepth: Boolean = false,
+        wants10BitHevc: Boolean = false
+    ): ResolvedDirectColor {
+        val width = readIntOrNull(sourceFormat, MediaFormat.KEY_WIDTH) ?: 0
+        val height = readIntOrNull(sourceFormat, MediaFormat.KEY_HEIGHT) ?: 0
+        return resolveEffectiveColorMetadata(
+            sourceColorStandard = readIntOrNull(sourceFormat, MediaFormat.KEY_COLOR_STANDARD),
+            sourceColorTransfer = readIntOrNull(sourceFormat, MediaFormat.KEY_COLOR_TRANSFER),
+            sourceColorRange = readIntOrNull(sourceFormat, MediaFormat.KEY_COLOR_RANGE),
+            hintPrimaries = hintPrimaries,
+            hintTransfer = hintTransfer,
+            hintSpace = hintSpace,
+            hintRange = hintRange,
+            sourceCodedWidth = width,
+            sourceCodedHeight = height,
+            sourceIsHighBitDepth = sourceIsHighBitDepth,
+            wants10BitHevc = wants10BitHevc
+        )
+    }
+
     fun isHdrColorMetadata(
         colorTransfer: Int?,
         colorStandard: Int?,
@@ -63,6 +324,15 @@ internal object DirectTranscodeMath {
         }
         if (colorStandard == COLOR_STANDARD_BT2020) {
             return true
+        }
+        if (colorStandard != null && colorStandard >= EXTENDED_STANDARD_START) {
+            val unwrapped = unwrapAndroidColorStandard(colorStandard)
+            if (unwrapped.primaries == PRIMARIES_BT2020 ||
+                unwrapped.matrix == MATRIX_BT2020 ||
+                unwrapped.matrix == MATRIX_BT2020_CONSTANT
+            ) {
+                return true
+            }
         }
         if (profile != null && !mime.isNullOrBlank()) {
             when {
@@ -132,7 +402,7 @@ internal object DirectTranscodeMath {
         }
     }
 
-    private fun readIntOrNull(format: MediaFormat, key: String): Int? =
+    internal fun readIntOrNull(format: MediaFormat, key: String): Int? =
         if (format.containsKey(key)) runCatching { format.getInteger(key) }.getOrNull() else null
 }
 
@@ -192,7 +462,12 @@ data class DirectTranscodeRequest(
     val hdrEncoderName: String? = null,
     val highestAvcHighLevel: Int = -1,
     val highestHevcMainLevel: Int = -1,
-    val vbrFallbackBitrateBps: Int = videoBitrateBps
+    val vbrFallbackBitrateBps: Int = videoBitrateBps,
+    val sourceColorPrimaries: String? = null,
+    val sourceColorTransfer: String? = null,
+    val sourceColorSpace: String? = null,
+    val sourceColorRange: String? = null,
+    val sourceIsHighBitDepth: Boolean = false
 )
 
 /**
@@ -201,12 +476,14 @@ data class DirectTranscodeRequest(
  *
  * Mirrors the exact minimal MediaFormat architecture used by standalone Android MediaCodec
  * compressors while supporting:
- * - True 10-bit HEVC Main10 / Main10HDR10 encoding via EGL ES 3.0 RGBA1010102 + COLOR_FormatSurface
+ * - True 10-bit HEVC Main10 / Main10HDR10 encoding via EGL ES 3.0 RGBA1010102 +
+ *   COLOR_Format32bitABGR2101010 (API 33+, with automatic COLOR_FormatSurface fallback)
  * - Strict monotonic PTS sanitization for FFmpeg lossless-cut clips
  * - Verified trimmed audio sync (`SEEK_TO_PREVIOUS_SYNC` + written audio sample verification)
  */
 internal object DirectMediaCodecTranscoder {
 
+    internal const val COLOR_FORMAT_32BIT_ABGR2101010 = 0x7F00AAA2
     private const val TIMEOUT_US = 10_000L
     private const val EGL_RECORDABLE_ANDROID = 0x3142
     private const val EGL_OPENGL_ES3_BIT = 0x0040
@@ -270,9 +547,20 @@ internal object DirectMediaCodecTranscoder {
             // - If 10-bit HEVC is requested on HDR content, require Android 13+ RGBA1010102 surface support
             //   (otherwise hand off to Media3's OpenGL ES 3.0 HDR pipeline).
             // - If 8-bit SDR is requested on HDR content, require Android 12+ decoder SDR tone-mapping.
-            val inputIsHdr = DirectTranscodeMath.isMediaFormatHdr(inVideoFormat)
             val wants10BitHevc = request.wants10BitHevc &&
                 request.videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            val resolvedColor = DirectTranscodeMath.resolveEffectiveColorMetadata(
+                sourceFormat = inVideoFormat,
+                hintPrimaries = request.sourceColorPrimaries,
+                hintTransfer = request.sourceColorTransfer,
+                hintSpace = request.sourceColorSpace,
+                hintRange = request.sourceColorRange,
+                sourceIsHighBitDepth = request.sourceIsHighBitDepth,
+                wants10BitHevc = wants10BitHevc
+            )
+            val inputIsHdr = DirectTranscodeMath.isMediaFormatHdr(inVideoFormat) ||
+                resolvedColor.colorTransfer == DirectTranscodeMath.COLOR_TRANSFER_ST2084 ||
+                resolvedColor.colorTransfer == DirectTranscodeMath.COLOR_TRANSFER_HLG
             val canUse10BitSurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 request.supportsAbgr2101010
 
@@ -421,10 +709,9 @@ internal object DirectMediaCodecTranscoder {
             }
 
             // 3. Configure hardware video encoder (with full 10-bit HEVC Main10/HDR10 metadata when requested)
-            val inColorTransfer = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                runCatching { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
-            } else null
-            val (encoder, used10BitSurface) = createAndConfigureVideoEncoder(
+            val effectiveColorTransfer = resolvedColor.colorTransfer
+                ?: DirectTranscodeMath.readIntOrNull(inVideoFormat, MediaFormat.KEY_COLOR_TRANSFER)
+            val (encoder, encoderSurface, used10BitSurface) = createAndConfigureVideoEncoder(
                 videoMime = request.videoMime,
                 preferredCodecName = if (wants10BitHevc) (request.hdrEncoderName ?: request.preferredEncoderName) else request.preferredEncoderName,
                 width = encW,
@@ -435,6 +722,7 @@ internal object DirectMediaCodecTranscoder {
                 wants10BitHevc = wants10BitHevc,
                 allow10BitSurface = canUse10BitSurface,
                 sourceFormat = inVideoFormat,
+                resolvedColor = resolvedColor,
                 inputIsHdr = inputIsHdr,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
@@ -442,11 +730,10 @@ internal object DirectMediaCodecTranscoder {
             )
             videoEncoder = encoder
 
-            val encoderSurface = encoder.createInputSurface()
             val inSurf = CodecInputSurface(
                 surface = encoderSurface,
                 use10BitEgl = used10BitSurface,
-                colorTransfer = if (used10BitSurface) inColorTransfer else null
+                colorTransfer = if (used10BitSurface) effectiveColorTransfer else null
             )
             inputSurface = inSurf
             inSurf.makeCurrent()
@@ -461,6 +748,12 @@ internal object DirectMediaCodecTranscoder {
             // setOrientationHint(rotation) (which otherwise causes double-rotation on portrait clips).
             if (rotation != 0) {
                 runCatching { inVideoFormat.setInteger(MediaFormat.KEY_ROTATION, 0) }
+            }
+
+            // Fill missing color keys on decoder format (never clobbering existing container keys)
+            // so decoder HAL_DATASPACE stays consistent with the encoder when the container omits `colr`.
+            if ((wants10BitHevc || !inputIsHdr) && resolvedColor.hasAny) {
+                fillMissingColorKeys(inVideoFormat, resolvedColor)
             }
 
             if (!wants10BitHevc && request.requestSdrToneMap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -574,7 +867,16 @@ internal object DirectMediaCodecTranscoder {
                         }
                         encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
-                                muxVideoTrack = outMuxer.addTrack(encoder.outputFormat)
+                                val outVideoFormat = encoder.outputFormat
+                                if (wants10BitHevc || !inputIsHdr) {
+                                    backfillMuxerColorMetadata(
+                                        muxerFormat = outVideoFormat,
+                                        resolvedColor = resolvedColor,
+                                        sourceFormat = inVideoFormat,
+                                        includeHdrStaticInfo = wants10BitHevc
+                                    )
+                                }
+                                muxVideoTrack = outMuxer.addTrack(outVideoFormat)
                                 if (audioMuxFormat != null && audioTrackIndexInExtractor >= 0) {
                                     muxAudioTrack = outMuxer.addTrack(audioMuxFormat)
                                 }
@@ -793,44 +1095,70 @@ internal object DirectMediaCodecTranscoder {
         }
     }
 
+    internal fun fillMissingColorKeys(
+        target: MediaFormat,
+        resolvedColor: ResolvedDirectColor
+    ) {
+        resolvedColor.colorStandard?.takeIf { it > 0 }?.let { std ->
+            val existing = DirectTranscodeMath.readIntOrNull(target, MediaFormat.KEY_COLOR_STANDARD) ?: 0
+            if (existing <= 0) {
+                runCatching { target.setInteger(MediaFormat.KEY_COLOR_STANDARD, std) }
+            }
+        }
+        resolvedColor.colorTransfer?.takeIf { it > 0 }?.let { trc ->
+            val existing = DirectTranscodeMath.readIntOrNull(target, MediaFormat.KEY_COLOR_TRANSFER) ?: 0
+            if (existing <= 0) {
+                runCatching { target.setInteger(MediaFormat.KEY_COLOR_TRANSFER, trc) }
+            }
+        }
+        resolvedColor.colorRange?.takeIf { it > 0 }?.let { rng ->
+            val existing = DirectTranscodeMath.readIntOrNull(target, MediaFormat.KEY_COLOR_RANGE) ?: 0
+            if (existing <= 0) {
+                runCatching { target.setInteger(MediaFormat.KEY_COLOR_RANGE, rng) }
+            }
+        }
+    }
+
+    internal fun backfillMuxerColorMetadata(
+        muxerFormat: MediaFormat,
+        resolvedColor: ResolvedDirectColor,
+        sourceFormat: MediaFormat? = null,
+        includeHdrStaticInfo: Boolean = false
+    ) {
+        fillMissingColorKeys(muxerFormat, resolvedColor)
+        if (includeHdrStaticInfo &&
+            !muxerFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO) &&
+            sourceFormat != null &&
+            sourceFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+        ) {
+            runCatching {
+                sourceFormat.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.let { srcBuf ->
+                    val dup = srcBuf.duplicate()
+                    dup.rewind()
+                    muxerFormat.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, dup)
+                }
+            }
+        }
+    }
+
     internal fun copyColorMetadata(
         sourceFormat: MediaFormat,
         target: MediaFormat,
-        includeHdrStaticInfo: Boolean
+        includeHdrStaticInfo: Boolean,
+        resolvedColorOverride: ResolvedDirectColor? = null
     ) {
-        for (intKey in listOf(
-            MediaFormat.KEY_COLOR_STANDARD,
-            MediaFormat.KEY_COLOR_TRANSFER,
-            MediaFormat.KEY_COLOR_RANGE
-        )) {
-            if (sourceFormat.containsKey(intKey)) {
-                runCatching { target.setInteger(intKey, sourceFormat.getInteger(intKey)) }
-            }
+        val effective = resolvedColorOverride ?: DirectTranscodeMath.resolveEffectiveColorMetadata(
+            sourceFormat = sourceFormat,
+            wants10BitHevc = includeHdrStaticInfo
+        )
+        effective.colorStandard?.takeIf { it > 0 }?.let { std ->
+            runCatching { target.setInteger(MediaFormat.KEY_COLOR_STANDARD, std) }
         }
-        val colorStandard = if (sourceFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
-            runCatching { sourceFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
-        } else null
-        if (colorStandard == MediaFormat.COLOR_STANDARD_BT709) {
-            val hasTransfer = target.containsKey(MediaFormat.KEY_COLOR_TRANSFER) &&
-                (runCatching { target.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull() ?: 0) > 0
-            if (!hasTransfer) {
-                runCatching {
-                    target.setInteger(
-                        MediaFormat.KEY_COLOR_TRANSFER,
-                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                    )
-                }
-            }
-            val hasRange = target.containsKey(MediaFormat.KEY_COLOR_RANGE) &&
-                (runCatching { target.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull() ?: 0) > 0
-            if (!hasRange) {
-                runCatching {
-                    target.setInteger(
-                        MediaFormat.KEY_COLOR_RANGE,
-                        MediaFormat.COLOR_RANGE_LIMITED
-                    )
-                }
-            }
+        effective.colorTransfer?.takeIf { it > 0 }?.let { trc ->
+            runCatching { target.setInteger(MediaFormat.KEY_COLOR_TRANSFER, trc) }
+        }
+        effective.colorRange?.takeIf { it > 0 }?.let { rng ->
+            runCatching { target.setInteger(MediaFormat.KEY_COLOR_RANGE, rng) }
         }
         if (includeHdrStaticInfo && sourceFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
             runCatching {
@@ -856,14 +1184,21 @@ internal object DirectMediaCodecTranscoder {
         level: Int?,
         wants10BitHevc: Boolean,
         inputIsHdr: Boolean,
-        sourceFormat: MediaFormat
+        sourceFormat: MediaFormat,
+        useAbgr2101010ColorFormat: Boolean = false,
+        resolvedColor: ResolvedDirectColor? = null
     ): MediaFormat =
         MediaFormat.createVideoFormat(videoMime, width, height).apply {
-            // Surface input (encoder.createInputSurface()) must always use COLOR_FormatSurface;
-            // 10-bit pixel transport is handled via EGL R10G10B10A2 + Main10/Main10HDR10 + KEY_COLOR_*.
+            // For API 33+ 10-bit RGBA1010102 EGL surfaces, request COLOR_Format32bitABGR2101010
+            // (matching Media3 DefaultEncoderFactory) so Qualcomm/OEM C2 drivers keep full 10-bit
+            // surface precision; fall back to COLOR_FormatSurface if the codec rejects it.
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                if (useAbgr2101010ColorFormat) {
+                    COLOR_FORMAT_32BIT_ABGR2101010
+                } else {
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                }
             )
             setInteger(
                 MediaFormat.KEY_BIT_RATE,
@@ -880,9 +1215,19 @@ internal object DirectMediaCodecTranscoder {
                 }
             }
             if (wants10BitHevc) {
-                copyColorMetadata(sourceFormat, this, includeHdrStaticInfo = true)
+                copyColorMetadata(
+                    sourceFormat = sourceFormat,
+                    target = this,
+                    includeHdrStaticInfo = true,
+                    resolvedColorOverride = resolvedColor
+                )
             } else if (!inputIsHdr) {
-                copyColorMetadata(sourceFormat, this, includeHdrStaticInfo = false)
+                copyColorMetadata(
+                    sourceFormat = sourceFormat,
+                    target = this,
+                    includeHdrStaticInfo = false,
+                    resolvedColorOverride = resolvedColor
+                )
             }
             if (withCbr) {
                 setInteger(
@@ -891,6 +1236,13 @@ internal object DirectMediaCodecTranscoder {
                 )
             }
         }
+
+    private data class TenBitEncoderAttempt(
+        val withCbr: Boolean,
+        val profile: Int,
+        val use10BitEgl: Boolean,
+        val useAbgr2101010: Boolean
+    )
 
     private fun createAndConfigureVideoEncoder(
         videoMime: String,
@@ -903,15 +1255,17 @@ internal object DirectMediaCodecTranscoder {
         wants10BitHevc: Boolean,
         allow10BitSurface: Boolean,
         sourceFormat: MediaFormat,
+        resolvedColor: ResolvedDirectColor,
         inputIsHdr: Boolean,
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps
-    ): Pair<MediaCodec, Boolean> {
+    ): Triple<MediaCodec, Surface, Boolean> {
         fun buildFormat(
             withCbr: Boolean,
             profile: Int?,
-            level: Int?
+            level: Int?,
+            useAbgr2101010: Boolean = false
         ): MediaFormat = buildVideoEncoderFormat(
             videoMime = videoMime,
             width = width,
@@ -925,7 +1279,9 @@ internal object DirectMediaCodecTranscoder {
             level = level,
             wants10BitHevc = wants10BitHevc,
             inputIsHdr = inputIsHdr,
-            sourceFormat = sourceFormat
+            sourceFormat = sourceFormat,
+            useAbgr2101010ColorFormat = useAbgr2101010,
+            resolvedColor = resolvedColor
         )
 
         fun openCodec(): MediaCodec = if (!preferredCodecName.isNullOrBlank()) {
@@ -936,9 +1292,8 @@ internal object DirectMediaCodecTranscoder {
         }
 
         if (wants10BitHevc) {
-            val inTransfer = if (sourceFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                runCatching { sourceFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
-            } else null
+            val inTransfer = resolvedColor.colorTransfer
+                ?: DirectTranscodeMath.readIntOrNull(sourceFormat, MediaFormat.KEY_COLOR_TRANSFER)
             val primaryProfile = if (inTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
                 MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
             } else {
@@ -946,24 +1301,42 @@ internal object DirectMediaCodecTranscoder {
             }
             val attempts = buildList {
                 if (allow10BitSurface) {
-                    if (useCbr) add(Triple(true, primaryProfile, true))
-                    add(Triple(false, primaryProfile, true))
+                    // Try true 10-bit surface format (COLOR_Format32bitABGR2101010) first on API 33+
+                    if (useCbr) add(TenBitEncoderAttempt(true, primaryProfile, use10BitEgl = true, useAbgr2101010 = true))
+                    add(TenBitEncoderAttempt(false, primaryProfile, use10BitEgl = true, useAbgr2101010 = true))
                     if (primaryProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10) {
-                        add(Triple(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, true))
+                        add(TenBitEncoderAttempt(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = true, useAbgr2101010 = true))
+                    }
+                    // Automatic COLOR_FormatSurface fallback with 10-bit RGBA1010102 EGL if OEM codec rejects ABGR2101010
+                    if (useCbr) add(TenBitEncoderAttempt(true, primaryProfile, use10BitEgl = true, useAbgr2101010 = false))
+                    add(TenBitEncoderAttempt(false, primaryProfile, use10BitEgl = true, useAbgr2101010 = false))
+                    if (primaryProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10) {
+                        add(TenBitEncoderAttempt(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = true, useAbgr2101010 = false))
                     }
                 }
-                // For 10-bit SDR sources (or devices accepting Main10 with standard Surface), try Main10
+                // For 10-bit SDR sources on older devices without 10-bit surface support, try Main10 + standard Surface
                 if (!inputIsHdr) {
-                    if (useCbr) add(Triple(true, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
-                    add(Triple(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, false))
+                    if (useCbr) add(TenBitEncoderAttempt(true, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = false, useAbgr2101010 = false))
+                    add(TenBitEncoderAttempt(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = false, useAbgr2101010 = false))
                 }
-            }.distinctBy { it.first to it.second }
+            }.distinct()
             var lastErr: Throwable? = null
-            for ((cbr, prof, surf10) in attempts) {
+            for (attempt in attempts) {
                 val codec = openCodec()
                 try {
-                    codec.configure(buildFormat(cbr, prof, null), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    return codec to surf10
+                    codec.configure(
+                        buildFormat(
+                            withCbr = attempt.withCbr,
+                            profile = attempt.profile,
+                            level = null,
+                            useAbgr2101010 = attempt.useAbgr2101010
+                        ),
+                        null,
+                        null,
+                        MediaCodec.CONFIGURE_FLAG_ENCODE
+                    )
+                    val surf = codec.createInputSurface()
+                    return Triple(codec, surf, attempt.use10BitEgl)
                 } catch (t: Throwable) {
                     lastErr = t
                     runCatching { codec.release() }
@@ -1006,7 +1379,8 @@ internal object DirectMediaCodecTranscoder {
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE
                 )
-                return codec to false
+                val surf = codec.createInputSurface()
+                return Triple(codec, surf, false)
             } catch (t: Throwable) {
                 lastSdrErr = t
                 runCatching { codec.release() }

@@ -9,6 +9,7 @@ import com.editerya.domain.ModeConfigState
 import com.editerya.domain.PresetOption
 import com.editerya.domain.ProcessingMode
 import com.editerya.domain.ResolutionOption
+import com.editerya.domain.SubtitleEmbedMode
 import com.editerya.domain.TrimCutStrategy
 import com.editerya.domain.TrimScanState
 import com.editerya.domain.TrimSubMode
@@ -2427,14 +2428,15 @@ class FfmpegMathTest {
                 x265Str.contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
             )
             val vfIdx = args.indexOf("-vf")
-            assertTrue("Expected -vf scale in $args", vfIdx >= 0)
+            assertTrue("Expected -vf scale+setparams in $args", vfIdx >= 0)
             assertEquals(
-                "scale=-2:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv",
+                "scale=-2:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv," +
+                    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
                 args[vfIdx + 1]
             )
         }
 
-        // 1b) Partial BT.709 via primaries only with null range -> defaults range to tv/limited
+        // 1b) Partial BT.709 via primaries only with null range -> defaults range to tv/limited + setparams
         val partialPrimOnly = partialBt709Media.copy(
             colorSpace = null,
             colorTransfer = null,
@@ -2466,11 +2468,12 @@ class FfmpegMathTest {
                 .contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
         )
         assertEquals(
-            "scale=-2:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv",
+            "scale=-2:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv," +
+                "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             primOnlyArgs[primOnlyArgs.indexOf("-vf") + 1]
         )
 
-        // 1c) Partial SD Rec.601 (smpte170m & bt470bg) complete missing tags and map swscale matrix to bt601
+        // 1c) Partial SD Rec.601 (smpte170m & bt470bg) complete missing tags, map swscale matrix to bt601, emit setparams
         val smpte170mMedia = partialBt709Media.copy(
             colorSpace = "smpte170m",
             colorPrimaries = "unknown",
@@ -2502,7 +2505,8 @@ class FfmpegMathTest {
                 .contains("colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=limited")
         )
         assertEquals(
-            "scale=-2:720:in_color_matrix=bt601:out_color_matrix=bt601:in_range=tv:out_range=tv",
+            "scale=-2:720:in_color_matrix=bt601:out_color_matrix=bt601:in_range=tv:out_range=tv," +
+                "setparams=color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m:range=tv",
             smpteArgs[smpteArgs.indexOf("-vf") + 1]
         )
 
@@ -2534,7 +2538,8 @@ class FfmpegMathTest {
                 .contains("colorprim=bt470bg:transfer=bt470bg:colormatrix=bt470bg:range=full")
         )
         assertEquals(
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_color_matrix=bt601:out_color_matrix=bt601:in_range=pc:out_range=pc",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_color_matrix=bt601:out_color_matrix=bt601:in_range=pc:out_range=pc," +
+                "setparams=color_primaries=bt470bg:color_trc=bt470bg:colorspace=bt470bg:range=pc",
             bt470Args[bt470Args.indexOf("-vf") + 1]
         )
 
@@ -2552,7 +2557,7 @@ class FfmpegMathTest {
             )
         )
 
-        // 2) All unknown / null color tags -> NEVER fabricate VUI/colr tags or scale color options
+        // 2) All unknown / null color tags -> NEVER fabricate VUI/colr tags, setparams, or scale color options
         val allUnknownMedia = partialBt709Media.copy(
             colorRange = "unknown",
             colorSpace = "unknown",
@@ -2585,8 +2590,9 @@ class FfmpegMathTest {
             assertEquals("scale=-2:720", args[args.indexOf("-vf") + 1])
         }
 
-        // 3) HDR10 (smpte2084 / bt2020 / bt2020nc) 10-bit path remains fully intact with bt2020 swscale matrix,
-        //    while HDR10 -> 8-bit tonemap leaves pre-tonemap scale untouched before zscale!
+        // 3) HDR10 (smpte2084 / bt2020 / bt2020nc) 10-bit path remains fully intact with bt2020 swscale matrix
+        //    and setparams (so FFmpeg 9.0.2 writes full MP4 colr box), while HDR10 -> 8-bit tonemap leaves
+        //    pre-tonemap scale untouched before zscale!
         val hdr10Media = partialBt709Media.copy(
             width = 3840,
             height = 2160,
@@ -2616,7 +2622,8 @@ class FfmpegMathTest {
         val hdrX265 = hdr10Pass2Args[hdr10Pass2Args.indexOf("-x265-params") + 1]
         assertTrue(hdrX265.contains("colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1:hdr10-opt=1:max-cll=1000,400"))
         assertEquals(
-            "scale=-2:1080:in_color_matrix=bt2020:out_color_matrix=bt2020:in_range=tv:out_range=tv",
+            "scale=-2:1080:in_color_matrix=bt2020:out_color_matrix=bt2020:in_range=tv:out_range=tv," +
+                "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
             hdr10Pass2Args[hdr10Pass2Args.indexOf("-vf") + 1]
         )
 
@@ -2635,5 +2642,171 @@ class FfmpegMathTest {
         )[1].args
         val tonemapVf = hdrTonemapArgs[hdrTonemapArgs.indexOf("-vf") + 1]
         assertTrue("Pre-tonemap scale must not inject BT.709 matrix before zscale: $tonemapVf", tonemapVf.startsWith("scale=-2:1080,zscale="))
+    }
+
+    @Test
+    fun uhd4kTenBitPartialBt709PreservesAospBt2020WideGamutAndSetparamsAcrossModes() {
+        fun assertArgPair(args: List<String>, flag: String, expected: String) {
+            val idx = args.indexOf(flag)
+            assertTrue("Expected $flag $expected in $args", idx >= 0 && args.getOrNull(idx + 1) == expected)
+        }
+
+        val uhd4kPartial = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "clip_4k_10bit.mp4",
+            baseName = "clip_4k_10bit",
+            extension = "mp4",
+            sizeBytes = 120_000_000L,
+            durationSec = 30.0,
+            videoCodec = "hevc",
+            width = 3840,
+            height = 2160,
+            pixFmt = "yuv420p10le",
+            videoProfile = "Main 10",
+            colorRange = "tv",
+            colorSpace = "bt709",
+            colorTransfer = "unknown",
+            colorPrimaries = "unknown",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            fps = 30.0
+        )
+        assertTrue(uhd4kPartial.isUhd4kOrLarger)
+        assertFalse(uhd4kPartial.isHdrVideo)
+
+        // 1) Original 4K resolution (no scale filter) -> still emits -vf setparams with bt2020 primaries
+        val origArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(origArgs, "-color_primaries", "bt2020")
+        assertArgPair(origArgs, "-color_trc", "bt709")
+        assertArgPair(origArgs, "-colorspace", "bt709")
+        assertArgPair(origArgs, "-color_range", "tv")
+        assertTrue(
+            origArgs[origArgs.indexOf("-x265-params") + 1]
+                .contains("colorprim=bt2020:transfer=bt709:colormatrix=bt709:range=limited")
+        )
+        assertEquals(
+            "setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709:range=tv",
+            origArgs[origArgs.indexOf("-vf") + 1]
+        )
+
+        // 2) Downscaled 4K -> 1080p 10-bit -> preserves bt2020 primaries + bt709 scale matrix & setparams
+        val scaledArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10,
+                resolution = ResolutionOption.P1080
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        )[1].args
+        assertEquals(
+            "scale=-2:1080:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv," +
+                "setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709:range=tv",
+            scaledArgs[scaledArgs.indexOf("-vf") + 1]
+        )
+
+        // 3) Explicit 4K color_primaries=bt709 is honored untouched (NOT upgraded to bt2020)
+        val explicit4kBt709 = uhd4kPartial.copy(colorPrimaries = "bt709")
+        val explicitArgs = FfmpegMath.buildFfmpegSteps(
+            media = explicit4kBt709,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(explicitArgs, "-color_primaries", "bt709")
+        assertEquals(
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            explicitArgs[explicitArgs.indexOf("-vf") + 1]
+        )
+
+        // 4) 8-bit target on 4K partial-tag never stamps bt2020 primaries
+        val bit8Args = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(bit8Args, "-color_primaries", "bt709")
+        assertEquals(
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            bit8Args[bit8Args.indexOf("-vf") + 1]
+        )
+
+        // 5) Hardsub mode places setparams BEFORE ass filter
+        val hardsubArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.EMBED_SUBTITLES,
+                subtitleEmbedMode = SubtitleEmbedMode.HARDSUB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            subtitleFilePath = "/tmp/subs.ass"
+        ).single().args
+        assertEquals(
+            "setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709:range=tv,ass='/tmp/subs.ass'",
+            hardsubArgs[hardsubArgs.indexOf("-vf") + 1]
+        )
+
+        // 6) Partial HDR10 (transfer=smpte2084 with unknown primaries/space) completes bt2020/bt2020nc + setparams
+        val partialHdr = uhd4kPartial.copy(
+            colorTransfer = "smpte2084",
+            colorPrimaries = "unknown",
+            colorSpace = "unknown",
+            colorRange = null
+        )
+        assertTrue(partialHdr.isHdrVideo)
+        val partialHdrArgs = FfmpegMath.buildFfmpegSteps(
+            media = partialHdr,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertArgPair(partialHdrArgs, "-color_primaries", "bt2020")
+        assertArgPair(partialHdrArgs, "-color_trc", "smpte2084")
+        assertArgPair(partialHdrArgs, "-colorspace", "bt2020nc")
+        assertArgPair(partialHdrArgs, "-color_range", "tv")
+        assertEquals(
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+            partialHdrArgs[partialHdrArgs.indexOf("-vf") + 1]
+        )
+
+        // 7) Mastering display / MaxCLL SEI alone marks MediaInfo.isHdrVideo = true
+        val seiOnlyHdr = uhd4kPartial.copy(
+            colorSpace = "unknown",
+            hdrMaxCll = "1000,400"
+        )
+        assertTrue(seiOnlyHdr.isHdrVideo)
     }
 }

@@ -162,7 +162,8 @@ internal data class SourceTrackProbe(
     val sourceAudioChannels: Int?,
     val sourceAudioSampleRate: Int?,
     val sourceVideoFps: Double?,
-    val sourceIsHdr: Boolean = false
+    val sourceIsHdr: Boolean = false,
+    val sourceHasExplicitHdrTransfer: Boolean = false
 )
 
 private enum class EncoderAttemptMode {
@@ -625,6 +626,27 @@ object Media3TurboEngine {
     }
 
     /**
+     * Media3 Transformer 1.11.1 only enables 10-bit EGL (`RGBA_1010102`) and
+     * `COLOR_Format32bitABGR2101010` when `ColorInfo.isTransferHdr()` (`ST2084` / `HLG`) is true;
+     * for 10-bit non-HDR-transfer videos (10-bit SDR / 4K BT.2020-primaries SDR / partial-tag
+     * HEVC Main10), Media3 downgrades the OpenGL surface to 8-bit `RGBA_8888` and discards
+     * `matrix_coeffs`. On Android 13+ with hardware `COLOR_Format32bitABGR2101010` support, route
+     * [DirectMediaCodecTranscoder] FIRST for true end-to-end 10-bit surface transcoding while
+     * keeping Media3 Transformer FIRST for explicit PQ/HLG HDR and Hardsub overlays.
+     */
+    internal fun shouldPreferDirectForTenBit(
+        wants10BitHevc: Boolean,
+        sourceHasExplicitHdrTransfer: Boolean,
+        hasHardsubOverlay: Boolean,
+        supportsAbgr2101010: Boolean,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean = wants10BitHevc &&
+        !sourceHasExplicitHdrTransfer &&
+        !hasHardsubOverlay &&
+        supportsAbgr2101010 &&
+        sdkInt >= Build.VERSION_CODES.TIRAMISU
+
+    /**
      * Runs hardware-accelerated Media3 transcoding with automatic 3-tier hardware compatibility
      * recovery so lossless-cut clips, HDR/HLG phone videos, portrait clips, and 4K60/1080p120
      * streams succeed reliably across Qualcomm, MediaTek, and Exynos chips.
@@ -740,70 +762,136 @@ object Media3TurboEngine {
             config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB &&
             config.subtitleCues.isNotEmpty()
 
-        // Tier 1: Optimized Media3 hardware pipeline (CBR for target-size, 2s GOP, safe 4K & 10-bit negotiation)
-        val rawAttempt1 = executeSingleAttempt(
-            context = context,
-            media = media,
-            sourceUri = sourceUri,
-            probe = probe,
-            hwCaps = hwCaps,
-            aacCaps = aacCaps,
-            plan = plan,
-            config = config,
-            outputFile = outputFile,
-            attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
-            onProgress = onProgress
+        val sourceHasExplicitHdrTransfer = probe.sourceHasExplicitHdrTransfer || media.hasExplicitHdrTransfer
+        val preferDirectFirst = shouldPreferDirectForTenBit(
+            wants10BitHevc = wants10BitHevc,
+            sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer,
+            hasHardsubOverlay = hasHardsubOverlay,
+            supportsAbgr2101010 = hwCaps.supportsAbgr2101010
         )
-        val attempt1 = verifyTenBitSatisfied(rawAttempt1)
-        if (attempt1.success || attempt1.cancelled) {
-            return attempt1
-        }
-        if (attempt1.errorCodeName != "ERROR_CODE_10BIT_NOT_PRESERVED" && !isRecoverableAttemptError(attempt1)) {
-            return attempt1
-        }
 
-        // Wait for Qualcomm/OEM C2 HAL (e.g. vendor.qti.media.c2) to finish asynchronously
-        // releasing Attempt 1's 4K VPU session + EGL surface before launching fallback tier.
-        onProgress(-1, 0.0, plan.effectiveDurationSec)
-        runCatching { if (outputFile.exists()) outputFile.delete() }
-        delay(450L)
+        val attempt1: Media3TurboResult
+        val attempt2: Media3TurboResult
+        val fallbackPlan: TurboBitratePlan
 
-        // If Tier 1 attempted AAC pass-through/transmux (e.g. on an FFmpeg-preconverted AAC MP4
-        // matching the target bitrate) and failed, force clean audio re-encoding on fallback tiers
-        // so any MP4 edit-list / muxer transmux incompatibility never falsely fails the video track!
-        val fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
-            plan.copy(forceAudioReencode = true)
-        } else {
-            plan
-        }
-
-        // Tier 2: Direct native Android MediaExtractor -> MediaCodec HW Decoder -> OpenGL ES 2.0/3.0 Surface ->
-        // MediaCodec HW Encoder -> MediaMuxer. Skipped for Hardsub overlay jobs so subtitles are NEVER dropped.
-        val attempt2 = if (!hasHardsubOverlay) {
-            val rawAttempt2 = executeDirectAttempt(
+        if (preferDirectFirst) {
+            // Tier 1 (10-bit non-HDR-transfer on API 33+): Direct true 10-bit EGL RGBA_1010102 +
+            // COLOR_Format32bitABGR2101010 + matched decoder/encoder/muxer color metadata.
+            val rawDirect1 = executeDirectAttempt(
                 context = context,
                 media = media,
                 sourceUri = sourceUri,
                 probe = probe,
                 hwCaps = hwCaps,
-                plan = fallbackPlan,
+                plan = plan,
                 config = config,
                 videoMime = videoMime,
                 outputFile = outputFile,
-                useCbr = fallbackPlan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
+                useCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
                 dropTo30Fps = false,
                 onProgress = onProgress
             )
-            val verified2 = verifyTenBitSatisfied(rawAttempt2)
-            if (verified2.success || verified2.cancelled) {
-                return verified2
+            attempt1 = verifyTenBitSatisfied(rawDirect1)
+            if (attempt1.success || attempt1.cancelled) {
+                return attempt1
             }
-            verified2
+
+            onProgress(-1, 0.0, plan.effectiveDurationSec)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            delay(450L)
+
+            fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
+                plan.copy(forceAudioReencode = true)
+            } else {
+                plan
+            }
+
+            // Tier 2 fallback: Media3 Transformer optimized hardware pipeline
+            val rawMedia3Fallback = executeSingleAttempt(
+                context = context,
+                media = media,
+                sourceUri = sourceUri,
+                probe = probe,
+                hwCaps = hwCaps,
+                aacCaps = aacCaps,
+                plan = fallbackPlan,
+                config = config,
+                outputFile = outputFile,
+                attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
+                onProgress = onProgress
+            )
+            attempt2 = verifyTenBitSatisfied(rawMedia3Fallback)
+            if (attempt2.success || attempt2.cancelled) {
+                return attempt2
+            }
         } else {
-            attempt1
+            // Tier 1: Optimized Media3 hardware pipeline (CBR for target-size, 2s GOP, safe 4K & 10-bit negotiation)
+            val rawAttempt1 = executeSingleAttempt(
+                context = context,
+                media = media,
+                sourceUri = sourceUri,
+                probe = probe,
+                hwCaps = hwCaps,
+                aacCaps = aacCaps,
+                plan = plan,
+                config = config,
+                outputFile = outputFile,
+                attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
+                onProgress = onProgress
+            )
+            attempt1 = verifyTenBitSatisfied(rawAttempt1)
+            if (attempt1.success || attempt1.cancelled) {
+                return attempt1
+            }
+            if (attempt1.errorCodeName != "ERROR_CODE_10BIT_NOT_PRESERVED" && !isRecoverableAttemptError(attempt1)) {
+                return attempt1
+            }
+
+            // Wait for Qualcomm/OEM C2 HAL (e.g. vendor.qti.media.c2) to finish asynchronously
+            // releasing Attempt 1's 4K VPU session + EGL surface before launching fallback tier.
+            onProgress(-1, 0.0, plan.effectiveDurationSec)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            delay(450L)
+
+            // If Tier 1 attempted AAC pass-through/transmux (e.g. on an FFmpeg-preconverted AAC MP4
+            // matching the target bitrate) and failed, force clean audio re-encoding on fallback tiers
+            // so any MP4 edit-list / muxer transmux incompatibility never falsely fails the video track!
+            fallbackPlan = if (media.hasAudio && plan.sourceIsAac && !plan.forceAudioReencode) {
+                plan.copy(forceAudioReencode = true)
+            } else {
+                plan
+            }
+
+            // Tier 2: Direct native Android MediaExtractor -> MediaCodec HW Decoder -> OpenGL ES 2.0/3.0 Surface ->
+            // MediaCodec HW Encoder -> MediaMuxer. Skipped for Hardsub overlay jobs so subtitles are NEVER dropped.
+            attempt2 = if (!hasHardsubOverlay) {
+                val rawAttempt2 = executeDirectAttempt(
+                    context = context,
+                    media = media,
+                    sourceUri = sourceUri,
+                    probe = probe,
+                    hwCaps = hwCaps,
+                    plan = fallbackPlan,
+                    config = config,
+                    videoMime = videoMime,
+                    outputFile = outputFile,
+                    useCbr = fallbackPlan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder,
+                    dropTo30Fps = false,
+                    onProgress = onProgress
+                )
+                val verified2 = verifyTenBitSatisfied(rawAttempt2)
+                if (verified2.success || verified2.cancelled) {
+                    return verified2
+                }
+                verified2
+            } else {
+                attempt1
+            }
         }
 
-        val needsOpenGlHdrPipeline = hasHardsubOverlay || attempt2.errorCodeName == DirectMediaCodecTranscoder.ERROR_HDR_NEEDS_OPENGL
+        val needsOpenGlHdrPipeline = hasHardsubOverlay ||
+            attempt1.errorCodeName == DirectMediaCodecTranscoder.ERROR_HDR_NEEDS_OPENGL ||
+            attempt2.errorCodeName == DirectMediaCodecTranscoder.ERROR_HDR_NEEDS_OPENGL
 
         // Tier 3: Try either Media3 OpenGL pipeline (keeping HDR/10-bit if 10-bit was selected!)
         // or Direct MediaCodec 30 FPS VBR fallback (if 4K60 exceeded the VPU rate ceiling).
@@ -941,6 +1029,7 @@ object Media3TurboEngine {
                 config.bitDepth == BitDepthOption.BIT_10 &&
                 hwCaps.supportsHevc10Bit
             val wantsSdrToneMap = !wants10BitHevc
+            val sourceIsHighBitDepth = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
 
             val request = DirectTranscodeRequest(
                 sourceUri = sourceUri,
@@ -966,7 +1055,12 @@ object Media3TurboEngine {
                 hdrEncoderName = hwCaps.hdrCodecName,
                 highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
-                vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan)
+                vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan),
+                sourceColorPrimaries = media.colorPrimaries,
+                sourceColorTransfer = media.colorTransfer,
+                sourceColorSpace = media.colorSpace,
+                sourceColorRange = media.colorRange,
+                sourceIsHighBitDepth = sourceIsHighBitDepth
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -1409,14 +1503,13 @@ object Media3TurboEngine {
                             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                             val hasOutAudio = !media.hasAudio ||
                                 (!exportResult.audioMimeType.isNullOrBlank() && exportResult.channelCount > 0)
-                            val out10Bit = exportResult.colorInfo?.lumaBitdepth == 10
                             onProgress(100, elapsedSec, plan.effectiveDurationSec)
                             completeOnce(
                                 Media3TurboResult(
                                     success = true,
                                     elapsedSec = elapsedSec,
                                     outputHasAudio = hasOutAudio,
-                                    outputIs10Bit = if (out10Bit) true else null
+                                    outputIs10Bit = null
                                 )
                             )
                         }
@@ -1579,6 +1672,7 @@ object Media3TurboEngine {
         var audioSampleRate: Int? = null
         var videoFps: Double? = fallbackMedia.fps
         var sourceIsHdr: Boolean = fallbackMedia.isHdrVideo
+        var sourceHasExplicitHdrTransfer: Boolean = fallbackMedia.hasExplicitHdrTransfer
 
         val retriever = MediaMetadataRetriever()
         try {
@@ -1655,6 +1749,9 @@ object Media3TurboEngine {
                     if (DirectTranscodeMath.isMediaFormatHdr(trackFormat)) {
                         sourceIsHdr = true
                     }
+                    if (DirectTranscodeMath.isExplicitHdrTransfer(trackFormat)) {
+                        sourceHasExplicitHdrTransfer = true
+                    }
                     if (videoFps == null && trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                         val fps = runCatching { trackFormat.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
                             .getOrElse { runCatching { trackFormat.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull() }
@@ -1679,7 +1776,8 @@ object Media3TurboEngine {
             sourceAudioChannels = audioChannels,
             sourceAudioSampleRate = audioSampleRate,
             sourceVideoFps = videoFps,
-            sourceIsHdr = sourceIsHdr
+            sourceIsHdr = sourceIsHdr,
+            sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer
         )
     }
 

@@ -121,7 +121,22 @@ data class MediaInfo(
                 tr == "arib-std-b67" ||
                 pr.startsWith("bt2020") ||
                 sp.startsWith("bt2020") ||
-                prof.contains("hdr")
+                prof.contains("hdr") ||
+                !hdrMasterDisplay.isNullOrBlank() ||
+                !hdrMaxCll.isNullOrBlank()
+        }
+
+    /**
+     * Matches AOSP `ColorUtils::setDefaultCodecColorAspectsIfNeeded` 4K threshold
+     * (`width >= 3840 || height >= 3840 || width * height >= 3840 * 1634`), where Android
+     * defaults unspecified primaries to `PrimariesBT2020` wide gamut.
+     */
+    val isUhd4kOrLarger: Boolean
+        get() {
+            val w = width ?: return false
+            val h = height ?: return false
+            if (w <= 0 || h <= 0) return false
+            return w >= 3840 || h >= 3840 || w.toLong() * h.toLong() >= 3840L * 1634L
         }
 
     /**

@@ -670,5 +670,145 @@ class Media3TurboEngineTest {
         val audioFmt = android.media.MediaFormat.createAudioFormat("audio/mp4a-latm", 48_000, 2)
         assertEquals(null, Media3TurboEngine.evaluateExtractorTenBitFormat(audioFmt))
     }
+
+    @Test
+    fun tenBitNonHdrPrefersDirectOnApi33PlusWhileExplicitHdrAndHardsubKeepMedia3First() {
+        // 10-bit non-explicit-HDR (10-bit SDR / 4K BT.2020-primaries SDR) on API 33+ with ABGR2101010 -> Direct FIRST
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = false,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 33
+            )
+        )
+        // Explicit HDR10 (PQ) / HLG -> keep Media3 Transformer FIRST
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = true,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 35
+            )
+        )
+        // Hardsub overlay -> keep Media3 Transformer FIRST so GPU subtitle overlay runs
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = false,
+                hasHardsubOverlay = true,
+                supportsAbgr2101010 = true,
+                sdkInt = 35
+            )
+        )
+        // Missing ABGR2101010 or API < 33 or 8-bit target -> keep Media3 Transformer FIRST
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = false,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = false,
+                sdkInt = 35
+            )
+        )
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = false,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 32
+            )
+        )
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = false,
+                sourceHasExplicitHdrTransfer = false,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 35
+            )
+        )
+    }
+
+    @Test
+    fun deepColorProbeParsersDecodeFrameZeroSeiAndAndroidExtendedStandards() {
+        // 1) Frame-0 JSON with HLG SEI transfer + Mastering Display + MaxCLL
+        val hlgFrameJson = """
+            {
+              "frames": [
+                {
+                  "color_space": "bt2020nc",
+                  "color_primaries": "bt2020",
+                  "color_transfer": "arib-std-b67",
+                  "color_range": "tv",
+                  "side_data_list": [
+                    {
+                      "side_data_type": "Content light level metadata",
+                      "max_content": 1000,
+                      "max_average": 400
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedHlg = FfmpegEngine.parseFrameZeroColorJson(hlgFrameJson)!!
+        assertEquals("bt2020", parsedHlg.colorPrimaries)
+        assertEquals("arib-std-b67", parsedHlg.colorTransfer)
+        assertEquals("bt2020nc", parsedHlg.colorSpace)
+        assertEquals("tv", parsedHlg.colorRange)
+        assertEquals("1000,400", parsedHlg.hdrMaxCll)
+
+        // 2) Frame-0 JSON with unknown top-level tags + Dolby Vision Profile 8.1 BL compat = 1
+        val doviFrameJson = """
+            {
+              "frames": [
+                {
+                  "color_space": "unknown",
+                  "color_primaries": "unknown",
+                  "color_transfer": "unknown",
+                  "color_range": "unknown",
+                  "side_data_list": [
+                    {
+                      "side_data_type": "DOVI configuration record",
+                      "dv_profile": 8,
+                      "dv_bl_signal_compatibility_id": 1
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedDovi = FfmpegEngine.parseFrameZeroColorJson(doviFrameJson)!!
+        assertEquals("bt2020", parsedDovi.colorPrimaries)
+        assertEquals("smpte2084", parsedDovi.colorTransfer)
+        assertEquals("bt2020nc", parsedDovi.colorSpace)
+        assertEquals("tv", parsedDovi.colorRange)
+
+        // 3) Android MediaExtractor extended standard 0x10007 (PrimariesUnspecified + MatrixBT709) -> only space=bt709 + range=tv
+        val mapped0x10007 = FfmpegEngine.mapAndroidColorMetadataToFfmpeg(
+            colorStandard = 0x10007,
+            colorTransfer = null,
+            colorRange = android.media.MediaFormat.COLOR_RANGE_LIMITED
+        )!!
+        assertEquals(null, mapped0x10007.colorPrimaries)
+        assertEquals(null, mapped0x10007.colorTransfer)
+        assertEquals("bt709", mapped0x10007.colorSpace)
+        assertEquals("tv", mapped0x10007.colorRange)
+
+        // 4) Android extended 0x1000D (PrimariesBT2020 + MatrixBT709) -> prim=bt2020, space=bt709
+        val mapped0x1000D = FfmpegEngine.mapAndroidColorMetadataToFfmpeg(
+            colorStandard = 0x1000D,
+            colorTransfer = android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+            colorRange = android.media.MediaFormat.COLOR_RANGE_LIMITED
+        )!!
+        assertEquals("bt2020", mapped0x1000D.colorPrimaries)
+        assertEquals("bt709", mapped0x1000D.colorTransfer)
+        assertEquals("bt709", mapped0x1000D.colorSpace)
+        assertEquals("tv", mapped0x1000D.colorRange)
+    }
 }
 

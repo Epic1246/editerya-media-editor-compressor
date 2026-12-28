@@ -496,28 +496,64 @@ object FfmpegEngine {
             runCatching {
                 val sideDataList = primaryVideoStream.getAllProperties()?.optJSONArray("side_data_list")
                 if (sideDataList != null) {
-                    for (i in 0 until sideDataList.length()) {
-                        val item = sideDataList.optJSONObject(i) ?: continue
-                        val sdType = item.optString("side_data_type").lowercase(Locale.US)
-                        if (hdrMasterDisplay == null && sdType.contains("mastering display")) {
-                            hdrMasterDisplay = FfmpegMath.parseMasteringDisplayToX265(
-                                greenXRaw = item.optString("green_x"),
-                                greenYRaw = item.optString("green_y"),
-                                blueXRaw = item.optString("blue_x"),
-                                blueYRaw = item.optString("blue_y"),
-                                redXRaw = item.optString("red_x"),
-                                redYRaw = item.optString("red_y"),
-                                whiteXRaw = item.optString("white_point_x"),
-                                whiteYRaw = item.optString("white_point_y"),
-                                maxLumRaw = item.optString("max_luminance"),
-                                minLumRaw = item.optString("min_luminance")
-                            )
-                        } else if (hdrMaxCll == null && sdType.contains("content light level")) {
-                            val maxContent = item.optInt("max_content", 0)
-                            val maxAverage = item.optInt("max_average", 0).coerceAtLeast(0)
-                            if (maxContent > 0) {
-                                hdrMaxCll = "$maxContent,$maxAverage"
-                            }
+                    val sdParsed = parseSideDataColorAndHdr(sideDataList)
+                    if (hdrMasterDisplay == null) hdrMasterDisplay = sdParsed.hdrMasterDisplay
+                    if (hdrMaxCll == null) hdrMaxCll = sdParsed.hdrMaxCll
+                    if (isMissingOrUnknownColor(colorPrimaries)) colorPrimaries = sdParsed.colorPrimaries
+                    if (isMissingOrUnknownColor(colorTransfer)) colorTransfer = sdParsed.colorTransfer
+                    if (isMissingOrUnknownColor(colorSpace)) colorSpace = sdParsed.colorSpace
+                    if (isMissingOrUnknownColor(colorRange)) colorRange = sdParsed.colorRange
+                }
+            }
+            val isHighBitDepth = (pixFmt?.contains("10") == true) ||
+                (pixFmt?.contains("12") == true) ||
+                (bitsPerRawSample ?: 0) >= 10 ||
+                (vProfile?.contains("10", ignoreCase = true) == true) ||
+                (vProfile?.contains("12", ignoreCase = true) == true)
+            val hasMissingColorFields = isMissingOrUnknownColor(colorPrimaries) ||
+                isMissingOrUnknownColor(colorTransfer) ||
+                isMissingOrUnknownColor(colorSpace) ||
+                isMissingOrUnknownColor(colorRange)
+            if (isHighBitDepth && hasMissingColorFields) {
+                val frameFallback = probeVideoColorFromFrameZero(context, uri)
+                if (frameFallback != null) {
+                    if (isMissingOrUnknownColor(colorPrimaries) && !isMissingOrUnknownColor(frameFallback.colorPrimaries)) {
+                        colorPrimaries = frameFallback.colorPrimaries
+                    }
+                    if (isMissingOrUnknownColor(colorTransfer) && !isMissingOrUnknownColor(frameFallback.colorTransfer)) {
+                        colorTransfer = frameFallback.colorTransfer
+                    }
+                    if (isMissingOrUnknownColor(colorSpace) && !isMissingOrUnknownColor(frameFallback.colorSpace)) {
+                        colorSpace = frameFallback.colorSpace
+                    }
+                    if (isMissingOrUnknownColor(colorRange) && !isMissingOrUnknownColor(frameFallback.colorRange)) {
+                        colorRange = frameFallback.colorRange
+                    }
+                    if (hdrMasterDisplay == null && !frameFallback.hdrMasterDisplay.isNullOrBlank()) {
+                        hdrMasterDisplay = frameFallback.hdrMasterDisplay
+                    }
+                    if (hdrMaxCll == null && !frameFallback.hdrMaxCll.isNullOrBlank()) {
+                        hdrMaxCll = frameFallback.hdrMaxCll
+                    }
+                }
+                val stillMissingColor = isMissingOrUnknownColor(colorPrimaries) ||
+                    isMissingOrUnknownColor(colorTransfer) ||
+                    isMissingOrUnknownColor(colorSpace) ||
+                    isMissingOrUnknownColor(colorRange)
+                if (stillMissingColor) {
+                    val extFallback = probeVideoColorWithExtractor(context, uri)
+                    if (extFallback != null) {
+                        if (isMissingOrUnknownColor(colorPrimaries) && !isMissingOrUnknownColor(extFallback.colorPrimaries)) {
+                            colorPrimaries = extFallback.colorPrimaries
+                        }
+                        if (isMissingOrUnknownColor(colorTransfer) && !isMissingOrUnknownColor(extFallback.colorTransfer)) {
+                            colorTransfer = extFallback.colorTransfer
+                        }
+                        if (isMissingOrUnknownColor(colorSpace) && !isMissingOrUnknownColor(extFallback.colorSpace)) {
+                            colorSpace = extFallback.colorSpace
+                        }
+                        if (isMissingOrUnknownColor(colorRange) && !isMissingOrUnknownColor(extFallback.colorRange)) {
+                            colorRange = extFallback.colorRange
                         }
                     }
                 }
@@ -896,6 +932,232 @@ object FfmpegEngine {
             }
             null
         }.getOrNull()
+    }
+
+    internal data class ColorMetadataFallback(
+        val colorPrimaries: String? = null,
+        val colorTransfer: String? = null,
+        val colorSpace: String? = null,
+        val colorRange: String? = null,
+        val hdrMasterDisplay: String? = null,
+        val hdrMaxCll: String? = null
+    )
+
+    internal fun isMissingOrUnknownColor(raw: String?): Boolean {
+        val v = raw?.trim()?.lowercase(Locale.US) ?: return true
+        return v.isEmpty() || v == "unknown" || v == "unspecified" || v == "reserved"
+    }
+
+    internal fun parseSideDataColorAndHdr(sideDataList: org.json.JSONArray): ColorMetadataFallback {
+        var hdrMasterDisplay: String? = null
+        var hdrMaxCll: String? = null
+        var colorPrimaries: String? = null
+        var colorTransfer: String? = null
+        var colorSpace: String? = null
+        var colorRange: String? = null
+
+        for (i in 0 until sideDataList.length()) {
+            val item = sideDataList.optJSONObject(i) ?: continue
+            val sdType = item.optString("side_data_type").lowercase(Locale.US)
+            if (hdrMasterDisplay == null && sdType.contains("mastering display")) {
+                hdrMasterDisplay = FfmpegMath.parseMasteringDisplayToX265(
+                    greenXRaw = item.optString("green_x"),
+                    greenYRaw = item.optString("green_y"),
+                    blueXRaw = item.optString("blue_x"),
+                    blueYRaw = item.optString("blue_y"),
+                    redXRaw = item.optString("red_x"),
+                    redYRaw = item.optString("red_y"),
+                    whiteXRaw = item.optString("white_point_x"),
+                    whiteYRaw = item.optString("white_point_y"),
+                    maxLumRaw = item.optString("max_luminance"),
+                    minLumRaw = item.optString("min_luminance")
+                )
+            } else if (hdrMaxCll == null && sdType.contains("content light level")) {
+                val maxContent = item.optInt("max_content", 0)
+                val maxAverage = item.optInt("max_average", 0).coerceAtLeast(0)
+                if (maxContent > 0) {
+                    hdrMaxCll = "$maxContent,$maxAverage"
+                }
+            } else if (sdType.contains("dovi") || sdType.contains("dolby vision")) {
+                val blCompat = item.optInt("dv_bl_signal_compatibility_id", -1)
+                when (blCompat) {
+                    1 -> {
+                        if (colorPrimaries == null) colorPrimaries = "bt2020"
+                        if (colorTransfer == null) colorTransfer = "smpte2084"
+                        if (colorSpace == null) colorSpace = "bt2020nc"
+                        if (colorRange == null) colorRange = "tv"
+                    }
+                    4 -> {
+                        if (colorPrimaries == null) colorPrimaries = "bt2020"
+                        if (colorTransfer == null) colorTransfer = "arib-std-b67"
+                        if (colorSpace == null) colorSpace = "bt2020nc"
+                        if (colorRange == null) colorRange = "tv"
+                    }
+                }
+            } else if (sdType.contains("smpte2094-40")) {
+                // HDR10+ dynamic metadata is strictly BT.2020 PQ
+                if (colorPrimaries == null) colorPrimaries = "bt2020"
+                if (colorTransfer == null) colorTransfer = "smpte2084"
+                if (colorSpace == null) colorSpace = "bt2020nc"
+                if (colorRange == null) colorRange = "tv"
+            } else if (sdType.contains("cuva") || sdType.contains("hdr vivid")) {
+                if (colorPrimaries == null) colorPrimaries = "bt2020"
+            }
+        }
+        return ColorMetadataFallback(
+            colorPrimaries = colorPrimaries,
+            colorTransfer = colorTransfer,
+            colorSpace = colorSpace,
+            colorRange = colorRange,
+            hdrMasterDisplay = hdrMasterDisplay,
+            hdrMaxCll = hdrMaxCll
+        )
+    }
+
+    internal fun parseFrameZeroColorJson(jsonText: String): ColorMetadataFallback? = runCatching {
+        if (jsonText.isBlank()) return@runCatching null
+        val root = org.json.JSONObject(jsonText)
+        val frames = root.optJSONArray("frames") ?: return@runCatching null
+        if (frames.length() == 0) return@runCatching null
+        val frame = frames.optJSONObject(0) ?: return@runCatching null
+        var prim = frame.optString("color_primaries").takeUnless { isMissingOrUnknownColor(it) }
+        var trc = frame.optString("color_transfer").takeUnless { isMissingOrUnknownColor(it) }
+        var space = frame.optString("color_space").takeUnless { isMissingOrUnknownColor(it) }
+        var range = frame.optString("color_range").takeUnless { isMissingOrUnknownColor(it) }
+        var masterDisplay: String? = null
+        var maxCll: String? = null
+
+        val sdList = frame.optJSONArray("side_data_list")
+        if (sdList != null) {
+            val sdParsed = parseSideDataColorAndHdr(sdList)
+            if (prim == null) prim = sdParsed.colorPrimaries
+            if (trc == null) trc = sdParsed.colorTransfer
+            if (space == null) space = sdParsed.colorSpace
+            if (range == null) range = sdParsed.colorRange
+            masterDisplay = sdParsed.hdrMasterDisplay
+            maxCll = sdParsed.hdrMaxCll
+        }
+        if (prim == null && trc == null && space == null && range == null &&
+            masterDisplay == null && maxCll == null
+        ) {
+            null
+        } else {
+            ColorMetadataFallback(
+                colorPrimaries = prim,
+                colorTransfer = trc,
+                colorSpace = space,
+                colorRange = range,
+                hdrMasterDisplay = masterDisplay,
+                hdrMaxCll = maxCll
+            )
+        }
+    }.getOrNull()
+
+    internal fun mapAndroidColorMetadataToFfmpeg(
+        colorStandard: Int?,
+        colorTransfer: Int?,
+        colorRange: Int?
+    ): ColorMetadataFallback? {
+        val unwrapped = DirectTranscodeMath.unwrapAndroidColorStandard(colorStandard)
+        val prim = when (unwrapped.primaries) {
+            DirectTranscodeMath.PRIMARIES_BT709 -> "bt709"
+            DirectTranscodeMath.PRIMARIES_BT470M -> "bt470m"
+            DirectTranscodeMath.PRIMARIES_BT601_625 -> "bt470bg"
+            DirectTranscodeMath.PRIMARIES_BT601_525 -> "smpte170m"
+            DirectTranscodeMath.PRIMARIES_FILM -> "film"
+            DirectTranscodeMath.PRIMARIES_BT2020 -> "bt2020"
+            DirectTranscodeMath.PRIMARIES_RP431 -> "smpte431"
+            DirectTranscodeMath.PRIMARIES_EG432 -> "smpte432"
+            else -> null
+        }
+        val space = when (unwrapped.matrix) {
+            DirectTranscodeMath.MATRIX_BT709 -> "bt709"
+            DirectTranscodeMath.MATRIX_BT470M -> "fcc"
+            DirectTranscodeMath.MATRIX_BT601 -> if (unwrapped.primaries == DirectTranscodeMath.PRIMARIES_BT601_625) "bt470bg" else "smpte170m"
+            DirectTranscodeMath.MATRIX_SMPTE240M -> "smpte240m"
+            DirectTranscodeMath.MATRIX_BT2020 -> "bt2020nc"
+            DirectTranscodeMath.MATRIX_BT2020_CONSTANT -> "bt2020c"
+            else -> null
+        }
+        val trc = when (colorTransfer) {
+            DirectTranscodeMath.COLOR_TRANSFER_LINEAR -> "linear"
+            DirectTranscodeMath.COLOR_TRANSFER_SRGB -> "iec61966-2-1"
+            DirectTranscodeMath.COLOR_TRANSFER_SDR_VIDEO -> "bt709"
+            DirectTranscodeMath.COLOR_TRANSFER_ST2084 -> "smpte2084"
+            DirectTranscodeMath.COLOR_TRANSFER_HLG -> "arib-std-b67"
+            else -> null
+        }
+        val range = when (colorRange) {
+            DirectTranscodeMath.COLOR_RANGE_FULL -> "pc"
+            DirectTranscodeMath.COLOR_RANGE_LIMITED -> "tv"
+            else -> null
+        }
+        if (prim == null && trc == null && space == null && range == null) return null
+        return ColorMetadataFallback(
+            colorPrimaries = prim,
+            colorTransfer = trc,
+            colorSpace = space,
+            colorRange = range
+        )
+    }
+
+    /**
+     * Fast single-frame FFprobe fallback for 10-bit/12-bit streams whose container/stream headers
+     * report `unknown` colorimetry while frame-0 SEI (e.g. HLG `alternative_transfer_characteristics`,
+     * Mastering Display, MaxCLL, Dolby Vision RPU, or HDR10+) carries the true color tags.
+     */
+    private fun probeVideoColorFromFrameZero(
+        context: Context,
+        uri: Uri
+    ): ColorMetadataFallback? = runCatching {
+        ensureSilentLogcat()
+        val safPath = resolveInputPath(context, uri)
+        val session = FFprobeKit.executeWithArguments(
+            arrayOf(
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-read_intervals", "%+#1",
+                "-show_frames",
+                "-show_entries", "frame=color_space,color_primaries,color_transfer,color_range:frame_side_data",
+                "-of", "json",
+                safPath
+            )
+        )
+        parseFrameZeroColorJson(session.getOutput().orEmpty())
+    }.getOrNull()
+
+    private fun probeVideoColorWithExtractor(
+        context: Context,
+        uri: Uri
+    ): ColorMetadataFallback? {
+        val extractor = android.media.MediaExtractor()
+        return try {
+            if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+                extractor.setDataSource(uri.path!!)
+            } else {
+                val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                if (pfd != null) {
+                    pfd.use { extractor.setDataSource(it.fileDescriptor) }
+                } else {
+                    extractor.setDataSource(context, uri, null)
+                }
+            }
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/")) continue
+                return mapAndroidColorMetadataToFfmpeg(
+                    colorStandard = DirectTranscodeMath.readIntOrNull(fmt, android.media.MediaFormat.KEY_COLOR_STANDARD),
+                    colorTransfer = DirectTranscodeMath.readIntOrNull(fmt, android.media.MediaFormat.KEY_COLOR_TRANSFER),
+                    colorRange = DirectTranscodeMath.readIntOrNull(fmt, android.media.MediaFormat.KEY_COLOR_RANGE)
+                )
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private fun probeAudioChannelsWithExtractor(

@@ -2263,11 +2263,26 @@ object FfmpegMath {
 
     private data class ColorAndHdrPlan(
         val tonemapFilter: String? = null,
+        val setparamsFilter: String? = null,
         val ffmpegColorArgs: List<String> = emptyList(),
         val x265ColorParams: List<String> = emptyList(),
         val resolvedColorSpace: String? = null,
         val resolvedColorRange: String? = null
     )
+
+    private fun buildSetparamsFilter(
+        prim: String?,
+        trc: String?,
+        space: String?,
+        range: String?
+    ): String? {
+        val opts = mutableListOf<String>()
+        if (prim != null) opts.add("color_primaries=$prim")
+        if (trc != null) opts.add("color_trc=$trc")
+        if (space != null) opts.add("colorspace=$space")
+        if (range != null) opts.add("range=$range")
+        return if (opts.isEmpty()) null else "setparams=${opts.joinToString(":")}"
+    }
 
     private fun normalizeColorPrimary(raw: String?): String? {
         val v = raw?.trim()?.lowercase(Locale.US) ?: return null
@@ -2298,9 +2313,13 @@ object FfmpegMath {
      *   [enableHdrToSdrTonemap] is true (`zscale` + `tonemap` available): inserts Hable HDR->SDR
      *   BT.709 tone-mapping after any downscale so 8-bit outputs never look washed out in HW/HW+.
      * - 10-bit HEVC (`BIT_10`) or SDR encodes: preserves exact valid source VUI colorimetry
-     *   (`-color_primaries`, `-color_trc`, `-colorspace`, `-color_range` + x265 VUI & HDR10 SEI),
-     *   completing partial SDR tuples (e.g. `color_space=bt709` with unknown primaries/transfer)
-     *   so MP4 `colr` and HEVC VUI never carry half-tagged SDR metadata.
+     *   (`-color_primaries`, `-color_trc`, `-colorspace`, `-color_range`, x265 VUI & HDR10 SEI,
+     *   and metadata-only `setparams` so FFmpeg 9.0.2 never overwrites encoder `color_primaries`/
+     *   `color_trc` from untagged AVFrames and always emits the MP4 `colr` (`nclx`) box).
+     * - For 4K 10-bit/12-bit sources carrying only `color_space=bt709` with unspecified primaries
+     *   and transfer targeting 10-bit output, preserves Android AOSP's `PrimariesBT2020` wide gamut
+     *   (`HAL_DATASPACE_STANDARD_BT2020`) while keeping BT.709 matrix and transfer so 4K and
+     *   downscaled outputs match the original playback gamut bit-for-bit.
      */
     private fun buildColorAndHdrPlan(
         media: MediaInfo,
@@ -2329,6 +2348,7 @@ object FfmpegMath {
                     "format=yuv420p"
             return ColorAndHdrPlan(
                 tonemapFilter = tonemapVf,
+                setparamsFilter = null,
                 ffmpegColorArgs = listOf(
                     "-color_primaries", "bt709",
                     "-color_trc", "bt709",
@@ -2356,24 +2376,47 @@ object FfmpegMath {
         var resolvedSpace = space
         var resolvedRange = rangePair
 
+        val isSourceHighBitDepth = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
         if (!media.isHdrVideo) {
-            val inferredSdr = when (resolvedSpace) {
-                "bt709" -> "bt709"
-                "smpte170m" -> "smpte170m"
-                "bt470bg" -> "bt470bg"
-                else -> when {
-                    resolvedPrim == "bt709" || resolvedTrc == "bt709" -> "bt709"
-                    resolvedPrim == "smpte170m" || resolvedTrc == "smpte170m" -> "smpte170m"
-                    resolvedPrim == "bt470bg" || resolvedTrc == "bt470bg" -> "bt470bg"
-                    else -> null
+            if (resolvedPrim == null &&
+                resolvedTrc == null &&
+                resolvedSpace == "bt709" &&
+                media.isUhd4kOrLarger &&
+                isSourceHighBitDepth &&
+                targetBitDepth == BitDepthOption.BIT_10
+            ) {
+                // Match AOSP ColorUtils::setDefaultCodecColorAspectsIfNeeded() 4K wide-gamut
+                // default (PrimariesBT2020 -> HAL_DATASPACE_STANDARD_BT2020) while keeping the
+                // source's BT.709 YUV matrix, SDR transfer, and limited range.
+                resolvedPrim = "bt2020"
+                resolvedTrc = "bt709"
+                if (resolvedRange == null) resolvedRange = "tv" to "limited"
+            } else {
+                val inferredSdr = when (resolvedSpace) {
+                    "bt709" -> "bt709"
+                    "smpte170m" -> "smpte170m"
+                    "bt470bg" -> "bt470bg"
+                    else -> when {
+                        resolvedPrim == "bt709" || resolvedTrc == "bt709" -> "bt709"
+                        resolvedPrim == "smpte170m" || resolvedTrc == "smpte170m" -> "smpte170m"
+                        resolvedPrim == "bt470bg" || resolvedTrc == "bt470bg" -> "bt470bg"
+                        else -> null
+                    }
+                }
+                if (inferredSdr != null) {
+                    if (resolvedPrim == null) resolvedPrim = inferredSdr
+                    if (resolvedTrc == null) resolvedTrc = inferredSdr
+                    if (resolvedSpace == null) resolvedSpace = inferredSdr
+                    if (resolvedRange == null) resolvedRange = "tv" to "limited"
                 }
             }
-            if (inferredSdr != null) {
-                if (resolvedPrim == null) resolvedPrim = inferredSdr
-                if (resolvedTrc == null) resolvedTrc = inferredSdr
-                if (resolvedSpace == null) resolvedSpace = inferredSdr
-                if (resolvedRange == null) resolvedRange = "tv" to "limited"
-            }
+        } else if (targetBitDepth == BitDepthOption.BIT_10 &&
+            (resolvedTrc == "smpte2084" || resolvedTrc == "arib-std-b67")
+        ) {
+            // Complete missing HDR10/HLG BT.2020 tags so movenc always writes a complete MP4 colr box
+            if (resolvedPrim == null) resolvedPrim = "bt2020"
+            if (resolvedSpace == null) resolvedSpace = "bt2020nc"
+            if (resolvedRange == null) resolvedRange = "tv" to "limited"
         }
 
         val ffArgs = mutableListOf<String>()
@@ -2410,6 +2453,12 @@ object FfmpegMath {
         }
         return ColorAndHdrPlan(
             tonemapFilter = null,
+            setparamsFilter = buildSetparamsFilter(
+                prim = resolvedPrim,
+                trc = resolvedTrc,
+                space = resolvedSpace,
+                range = resolvedRange?.first
+            ),
             ffmpegColorArgs = ffArgs,
             x265ColorParams = x265Params,
             resolvedColorSpace = resolvedSpace,
@@ -2714,7 +2763,7 @@ object FfmpegMath {
                     colorSpace = scaleColorSpace,
                     colorRange = scaleColorRange
                 )
-                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter, colorPlan.setparamsFilter)
                 val fpsVal = config.fps.ffmpegValue
                 // libx265 lacks VFR ratecontrol and divides target ABR bitrate by FFmpeg's `r_frame_rate`
                 // (often 60/120/1000 fps on Android camera/screen-recording VFR, starving outputs by 1.5x-4x).
@@ -2891,7 +2940,7 @@ object FfmpegMath {
                             colorSpace = scaleColorSpace,
                             colorRange = scaleColorRange
                         )
-                        val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                        val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter, colorPlan.setparamsFilter)
                         args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
                         if (media.hasAudio) {
                             args.addAll(listOf("-map", "0:a:0?"))
@@ -2948,7 +2997,7 @@ object FfmpegMath {
                             colorSpace = scaleColorSpace,
                             colorRange = scaleColorRange
                         )
-                        val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                        val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter, colorPlan.setparamsFilter)
                         args.addAll(listOf("-i", inputTokenProvider(), "-map", "0:V:0"))
                         if (media.hasAudio) {
                             args.addAll(listOf("-map", "0:a:0?"))
@@ -3063,7 +3112,7 @@ object FfmpegMath {
                     colorSpace = scaleColorSpace,
                     colorRange = scaleColorRange
                 )
-                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter, colorPlan.setparamsFilter)
                 val args = mutableListOf("-y", "-i", inputTokenProvider())
                 args.addAll(listOf("-map", "0:v:0"))
                 if (media.hasAudio) {
@@ -3124,7 +3173,7 @@ object FfmpegMath {
                     colorSpace = scaleColorSpace,
                     colorRange = scaleColorRange
                 )
-                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter)
+                val vf = joinVideoFilters(scaleVf, colorPlan.tonemapFilter, colorPlan.setparamsFilter)
                 val args = mutableListOf("-y", "-i", inputTokenProvider())
                 args.addAll(listOf("-map", "0:v:0"))
                 if (media.hasAudio) {
@@ -3294,7 +3343,7 @@ object FfmpegMath {
                             colorSpace = scaleColorSpace,
                             colorRange = scaleColorRange
                         )
-                        val fullVf = joinVideoFilters(evenScale, colorPlan.tonemapFilter, assFilter) ?: assFilter
+                        val fullVf = joinVideoFilters(evenScale, colorPlan.tonemapFilter, colorPlan.setparamsFilter, assFilter) ?: assFilter
                         val args = mutableListOf("-y", "-i", inputTokenProvider(), "-map", "0:V:0")
                         if (media.hasAudio) {
                             args.addAll(listOf("-map", "0:a:0?"))
