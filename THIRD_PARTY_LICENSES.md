@@ -29,7 +29,7 @@ Editerya Media Studio builds on the work of the open-source media, speech, and m
 - **Parakeet Ultra 0.6B (`moondream/parakeet-ultra`)** — CC BY 4.0 (optional user download)
 - **Qwen3-ASR 0.6B** — Apache License 2.0 (optional user download)
 - **Balbal-v2-Manas (`erayyapagci/balbal-v2-manas`)** — **balbal Community License 1.1** (model weights, tokenizer, and language model — optional user download; training/inference code at `https://github.com/erayyap/balbal` is **Apache License 2.0**):
-  - **License summary:** Free for research, any non-commercial use (personal, educational, evaluation), and qualifying small businesses (under US$1M annual revenue, fewer than 25 people, and under US$250k outside funding). Larger commercial deployments require a separate commercial license from the model author.
+  - **License summary:** Free for research, any non-commercial use (personal, educational, evaluation), and qualifying small businesses (under USD 1M annual revenue, fewer than 25 people, and under USD 250k outside funding). Larger commercial deployments require a separate commercial license from the model author.
   - **Attribution:** Speech recognition by balbal-v2-manas (Eray Yapağcı) — [Powered by balbal](https://github.com/erayyap/balbal).
   - **Base model notice:** The encoder was initialized from NVIDIA's `stt_en_fastconformer_ctc_large` (**CC BY 4.0**).
 - **Tencent Hy-MT3-1.8B (`tencent/Hy-MT3-1.8B` / `litert-community/Hy-MT3-1.8B`)** — Apache License 2.0 (102-language model, 45 curated target languages exposed in-app; optional user download)

@@ -1,16 +1,18 @@
 name: Android APK Build & Release
 
-# Sadece aşağıdaki 3 satırı istediğiniz gibi değiştirebilirsiniz
+# Sadece aşağıdaki sürüm satırlarını istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.8-beta"
-  SURUM_BASLIGI: "Editerya v2.4.8 Beta"
+  SURUM_ETIKETI: "v2.4.8"
+  SURUM_BASLIGI: "Editerya v2.4.8"
+  BETA_SURUM_ETIKETI: "v2.4.8-beta"
+  BETA_SURUM_BASLIGI: "Editerya v2.4.8 Beta"
 
 on:
   push:
-    branches: [ "main-test" ]
+    branches: [ "main", "main-test" ]
   pull_request:
-    branches: [ "main-test" ]
+    branches: [ "main", "main-test" ]
   workflow_dispatch:
     inputs:
       rebuild_ffmpeg_aar:
@@ -28,6 +30,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Release Kanalini Belirle (main -> Latest / main-test -> Beta)
+        id: release-channel
+        run: |
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            echo "tag=${{ env.SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
+            echo "title=${{ env.SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            echo "Aktif kanal: STABLE LATEST (${{ env.SURUM_ETIKETI }})"
+          else
+            echo "tag=${{ env.BETA_SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
+            echo "title=${{ env.BETA_SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "Aktif kanal: BETA PRERELEASE (${{ env.BETA_SURUM_ETIKETI }})"
+          fi
+
       - name: Kodu Indir
         uses: actions/checkout@v6
 
@@ -438,16 +457,16 @@ jobs:
       - name: Release Etiketini Guncel Commit'e Tasi
         if: github.event_name != 'pull_request'
         run: |
-          git tag -f "${{ env.SURUM_ETIKETI }}" "${{ github.sha }}"
-          git push --force origin "refs/tags/${{ env.SURUM_ETIKETI }}"
+          git tag -f "${{ steps.release-channel.outputs.tag }}" "${{ github.sha }}"
+          git push --force origin "refs/tags/${{ steps.release-channel.outputs.tag }}"
 
       - name: Indirme Linki Olustur (GitHub Release)
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ env.SURUM_ETIKETI }}
+          tag_name: ${{ steps.release-channel.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: ${{ env.SURUM_BASLIGI }}
+          name: ${{ steps.release-channel.outputs.title }}
           body: |
             **Package ID:** `com.editerya` (Permanent upgradeable release signature)
             **FFmpeg Engine:** ${{ steps.engine-info.outputs.summary }} (`arthenica/ffmpeg-kit-next@${{ steps.engine-info.outputs.upstream_commit }}`)
@@ -464,8 +483,8 @@ jobs:
             gh attestation verify ${{ env.APK_ADI }} -R ${{ github.repository }}
             apksigner verify --print-certs ${{ env.APK_ADI }}
             ```
-          prerelease: true
-          make_latest: "false"
+          prerelease: ${{ steps.release-channel.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.release-channel.outputs.make_latest }}
           fail_on_unmatched_files: true
           files: |
             dist/${{ env.APK_ADI }}
