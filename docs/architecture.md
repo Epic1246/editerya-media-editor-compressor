@@ -5,8 +5,8 @@
 The application (`applicationId = "com.editerya"`, `namespace = "com.editerya"`, `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36.1`) is organized into five layers under `app/src/main/java/com/editerya/`:
 
 - **`domain/`** — Pure Kotlin models, media calculations, and parsers with full JVM unit-test coverage:
-  - `MediaModels.kt`: `MediaInfo`, `ModeConfigState`, `ProcessingMode` (12 modes), `EncoderCapabilities`, `LiveCpuStatus`, `EncodingState`, and `supportsMedia3HardwareTurbo`.
-  - `FfmpegMath.kt`: Adaptive `slow` 2-Pass ABR math, live FFmpeg/MediaCodec bitrate readouts, strict `<700 kbps` guard & smart BPP resolution advisor, ultrawide long-edge resolution badge detection, H.264 hardware low-BPP limit checks (`shouldWarnHardwareH264LowBpp`, `resolveHardwareH264SafeStepDown`), unified multichannel AAC downmix (`resolveSafeAacTargetChannels`), VFR rate resolution, aspect-ratio/SAR scaling (`buildScaleFilter`), keyframe seek safety, safe MKV/MP4 container selection, 10-bit HDR10 VUI/SEI & explicit-HDR Hable 8-bit tone-mapping planning, and command construction.
+  - `MediaModels.kt`: `MediaInfo` (including `isUhd4kOrLarger` and SEI-aware `isHdrVideo`), `ModeConfigState`, `ProcessingMode` (12 modes), `EncoderCapabilities`, `LiveCpuStatus`, `EncodingState`, and `supportsMedia3HardwareTurbo`.
+  - `FfmpegMath.kt`: Adaptive `slow` 2-Pass ABR math, live FFmpeg/MediaCodec bitrate readouts, strict `<700 kbps` guard & smart BPP resolution advisor, ultrawide long-edge resolution badge detection, H.264 hardware low-BPP limit checks (`shouldWarnHardwareH264LowBpp`, `resolveHardwareH264SafeStepDown`), unified multichannel AAC downmix (`resolveSafeAacTargetChannels`), VFR rate resolution, color-pinned aspect-ratio/SAR scaling (`buildScaleFilter`), keyframe seek safety, safe MKV/MP4 container selection, complete SDR/4K wide-gamut/HDR10/HLG color planning (`setparams` MP4 `colr` tagging + VUI/SEI + explicit-HDR Hable 8-bit tone-mapping), and command construction.
   - `CustomFfmpegParser.kt`: Multi-step FFmpeg/FFprobe command parser, desktop codec adapter, and sandbox `workDir` path router.
   - `SubtitleParser.kt`: SRT/ASS/SSA/VTT parser, Windows-1254/UTF-8 BOM smart decoding, ASS generator, binary-search preview cues, and `SubtitleFontOption` (9 bundled static bold fonts: 3 primary + 6 expandable, including native Arabic/Thai/Hindi/Cyrillic/Greek).
   - `Media3CompatibilityAdvisor.kt`: Upfront container/audio/video/HDR compatibility classifier, FFmpeg-aligned audio recovery bitrate pre-selection (`64k`–`768k`), and multichannel safety rules for MediaCodec Turbo.
@@ -14,8 +14,8 @@ The application (`applicationId = "com.editerya"`, `namespace = "com.editerya"`,
   - `AiSubtitlePlanner.kt` & `AiLanguageCatalog.kt`: Multi-window Auto-LID, Qwen3-first specialist Auto-ASR routing, direct subtitle translation planning, utterance chunking, script-aware `prefill_128` Hy-MT3 batching with leak/loop guards, and language registry.
   - `AppLocalization.kt`: Bilingual (`tr` / `en`) string table (`AppStrings` interface — intentionally not a `data class` to stay below ART's 255-parameter constructor limit).
 - **`data/`** — Native and Android platform engines:
-  - `FfmpegEngine.kt`: Zero-copy `saf:` input binding, FFprobe metadata/side-data extraction (including `MediaExtractor` audio channel fallback), encoder/filter capability probing, `libass` fontconfig registration (`fontsDir` + Android `/system/fonts` fallback), normalized `fflab-ffmpeg-exec-*` executor, and `FFprobeKit` runner.
-  - `Media3TurboEngine.kt` & `DirectMediaCodecTranscoder.kt`: Hardware MediaCodec transcoding pipelines with 3-tier fallback, zero-JNI `MediaExtractor` 10-bit verification, and EGL surface rendering.
+  - `FfmpegEngine.kt`: Zero-copy `saf:` input binding, FFprobe stream + 10-bit frame-0 SEI + `MediaExtractor` metadata/color/audio-channel extraction, encoder/filter capability probing, `libass` fontconfig registration (`fontsDir` + Android `/system/fonts` fallback), normalized `fflab-ffmpeg-exec-*` executor, and `FFprobeKit` runner.
+  - `Media3TurboEngine.kt` & `DirectMediaCodecTranscoder.kt`: Hardware MediaCodec transcoding pipelines with Direct-first 10-bit non-HDR routing on API 33+ (`RGBA_1010102` + `COLOR_Format32bitABGR2101010` with `COLOR_FormatSurface` fallback), AOSP extended color-standard unwrapping & `MediaMuxer` `colr` backfill, 3-tier recovery, and strict `KEY_PROFILE` / FFprobe 10-bit output verification.
   - `FfmpegPreviewClipEngine.kt` & `VideoFrameScrubber.kt`: Hardware-first timeline frame scrubbing plus the 3-tier silent background preview engine (`DIRECT_MEDIA3` → `AUDIO_ONLY_FFMPEG` via `FilteringMediaSource` + `MergingMediaSource` → `FULL_FFMPEG`).
   - `SubtitleBitmapOverlay.kt`, `MediaStoreSaver.kt`, `PreferencesRepository.kt`, `DeviceCodecInventory.kt`.
 - **`ai/`** — Offline 16-file AI model catalog and zero-permission private storage management (`filesDir/ai_models/`) (`AiModelManager.kt`).
@@ -26,7 +26,7 @@ The application (`applicationId = "com.editerya"`, `namespace = "com.editerya"`,
   - `EncodingJobController.kt`: Monotonic `runId` state guard preventing stale callbacks after cancellation.
   - `RemoteFfmpegWorkerService.kt` (`android:process=":encoder"`): Headless software FFmpeg worker.
   - `RemoteAiSubtitleService.kt` (`android:process=":encoder"`): Headless offline VAD/ASR/translation worker.
-  - `RemoteTurboWorkerService.kt` (`android:process=":turbo"`): Headless hardware MediaCodec worker.
+  - `RemoteTurboWorkerService.kt` (`android:process=":turbo"`): Headless hardware MediaCodec worker (`TurboIpcCodec` forwards full color and HDR static metadata).
   - `CpuPerformanceBooster.kt` & `NativeCpuAffinity.kt` (`app/src/main/cpp/cpu_affinity.c`, JNI `Java_com_editerya_service_NativeCpuAffinity_*`): Neutral non-ADPF `nice=0` scheduling normalization, full-core affinity unlock (for both `:encoder` and `:turbo`), and Scudo allocator decay control.
   - `BackgroundExecutionGuard.kt`: Sliding partial wake-lock renewal and background liveness protection.
 - **`ui/`** — Jetpack Compose screens (`ModeConfigScreen`, `ProcessingScreen` with separate H.264 hardware limit warning dialog, `TurboProcessingScreen`, `AiSubtitleProcessingScreen`), reusable components, `GeneratedSubtitleSessionCache`, theme, and `MainViewModel.kt`.
@@ -41,7 +41,7 @@ To avoid UI-process throttling and hardware codec contention, heavy pipelines ru
 | :--- | :--- | :--- | :--- |
 | Main UI | `MainActivity`, `EncodingForegroundService`, `AiModelDownloadService` | Compose UI, SAF pickers, MediaStore saving, background model downloads, job coordination | `appCategory="video"`, `isGame="false"` |
 | `:encoder` | `RemoteFfmpegWorkerService`, `RemoteAiSubtitleService` | Software FFmpeg encoding/probing and offline AI subtitle inference | Full CPU affinity unlocked; opens zero-copy `ffkitsaf:` FDs directly via shared UID |
-| `:turbo` | `RemoteTurboWorkerService` | Media3 Transformer & `DirectMediaCodecTranscoder` | Isolated EGL/MediaCodec VPU lifecycle, neutral non-ADPF `nice=0` affinity guard, zero-JNI `MediaExtractor` 10-bit verification |
+| `:turbo` | `RemoteTurboWorkerService` | `DirectMediaCodecTranscoder` & Media3 Transformer | Isolated EGL/MediaCodec VPU lifecycle, neutral non-ADPF `nice=0` affinity guard, full color/HDR IPC, strict `KEY_PROFILE` / FFprobe 10-bit verification |
 
 All workers fall back transparently to in-process execution if binding is unavailable in restricted or test environments.
 

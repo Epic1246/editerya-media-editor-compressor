@@ -27,7 +27,7 @@ For compiling the full custom ARM64-O3 FFmpegKit Next (`FFmpeg 9.0.x`) AAR via N
 - **Keep processing 100% local:** Never add analytics, telemetry, ads, cloud upload endpoints, or storage permissions. Media files must stay zero-copy via SAF (`content://`).
 - **Protect encoding performance:** Keep software FFmpeg and AI inference isolated in `:encoder` and hardware MediaCodec transcoding isolated in `:turbo`. Do not move transcoding work back onto the UI process or add per-frame main-thread polling.
 - **Preserve 120Hz fluidity:** Avoid file I/O, Binder IPC, or heavy state allocations inside Compose recomposition paths.
-- **Test domain changes:** Changes to `FfmpegMath`, `CustomFfmpegParser`, `SubtitleParser`, `AiSubtitlePlanner`, or `Media3TurboEngine` should include JVM unit tests under `app/src/test/java/com/example/`.
+- **Test domain changes:** Changes to `FfmpegMath`, `CustomFfmpegParser`, `SubtitleParser`, `AiSubtitlePlanner`, `DirectMediaCodecTranscoder`, or `Media3TurboEngine` should include JVM unit tests under `app/src/test/java/com/editerya/`.
 - **Keep PRs focused:** One clear feature or fix per pull request, with a short description of what changed and how it was verified.
 
 ## License

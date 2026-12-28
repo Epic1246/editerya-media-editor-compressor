@@ -45,8 +45,8 @@
 🛡️ **Zero permissions & 100% offline privacy** — No gallery, storage, or account permissions required; every compression, 10-bit HDR trim, and AI subtitle runs locally on-device with zero cloud uploads, zero ads, and zero tracking (optional offline AI models download straight into private app storage and clean up automatically on uninstall).<br/>
 ✅ **Exact file sizes, first try** — Hit Discord, WhatsApp, Gmail, or custom MB targets with adaptive `slow` 2-pass ABR, synchronized live FFmpeg/MediaCodec bitrate & MB telemetry, and a smart BPP resolution advisor.<br/>
 ✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
-✅ **Intact 10-bit HDR color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata or cleanly tone-map to 8-bit SDR.<br/>
-✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 surface pipeline with ultrawide resolution badges, an H.264 low-BPP hardware limit advisor, and instant FFmpeg fallback.<br/>
+✅ **Intact 10-bit SDR, wide-gamut & HDR color** — Both FFmpeg (`setparams` + MP4 `colr` + VUI/SEI) and Hardware MediaCodec (10-bit EGL `RGBA1010102` / `ABGR2101010`) preserve original 10-bit color tones across 4K and downscaled HEVC Main 10 encodes, or cleanly tone-map explicit HDR to 8-bit SDR.<br/>
+✅ **Multi-x Hardware Turbo** — Dedicated Direct 10-bit EGL MediaCodec & Media3 surface pipeline with ultrawide resolution badges, an H.264 low-BPP hardware limit advisor, and instant FFmpeg fallback.<br/>
 ✅ **100% Offline Auto Subtitles** — Speech segmentation, multi-window Auto-LID with 37-language ASR, direct translation of loaded/embedded subtitles, per-video session history, and 45 curated target languages in-app (powered by the 102-language Tencent Hy-MT3-1.8B model) running completely on your phone.<br/>
 ✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
 ✅ **Cream & Cello editorial UI** — Warm, crisp 120Hz Jetpack Compose studio with full English & Turkish support.
@@ -58,7 +58,7 @@
 - **Engine:** `FFmpeg 9.0.2` (`ffmpeg-kit-next`) · `NDK r30 Clang 21` · `-O3` · `LTO-O3` · `Zero-PLT` · `16 KB ELF`
 - **ARM64 SIMD:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `libzimg`
 - **Isolation:** Headless `:encoder` & `:turbo` processes · Full-core affinity · `256 KB` buffered `ffkitsaf:` · `Scudo` tuning
-- **Hardware:** `Media3 Transformer` · `DirectMediaCodec` EGL Surface · H.264 BPP limit advisor
+- **Hardware:** `DirectMediaCodec` (`RGBA1010102` / `ABGR2101010` 10-bit EGL) · `Media3 Transformer` · H.264 BPP limit advisor
 - **Offline AI:** `Silero VAD` · `Smart-Turn v3.2` · `Qwen3-ASR 0.6B` (Auto-LID) · `Parakeet Ultra 0.6B` · `Balbal-v2-Manas` · `Hy-MT3-1.8B INT8` (`LiteRT-LM`, `prefill_128` batching)
 - **Background:** `mediaProcessing` & `dataSync` foreground services · Parallel `HTTP Range` resume · Sliding `PARTIAL_WAKE_LOCK`
 - **UI & Packaging:** `Jetpack Compose` · `120Hz` draw-phase animations · Bilingual (`EN` / `TR`) · R8 `arm64-v8a` · Permanent signed `com.editerya`
