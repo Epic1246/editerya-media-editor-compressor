@@ -47,14 +47,14 @@
 
 ## Why Editerya?
 
-🛡️ **Zero permissions, 100% offline** — No gallery, storage, or account access needed. Every edit, encode, and AI subtitle runs locally with zero cloud uploads, ads, or tracking—optional AI models live in private storage and clean up on uninstall.<br/>
-✅ **Exact file sizes, first try** — Nail Discord (`20 MB`), WhatsApp (`100 MB`), Gmail (`25 MB`), or custom limits using adaptive `2-Pass` compression, live bitrate/MB telemetry, auto-stereo clarity downmix, and a smart `BPP` resolution advisor.<br/>
-✅ **Zero-copy input & 12 media modes** — Edit 50 GB+ 4K MKVs straight through `SAF` without duplicating files to cache. Covers target-size, `CRF`, lossless/precise trim, remux, audio/video-only, extraction, softsub/hardsub burning, and custom `FFmpeg`.<br/>
-✅ **True 10-bit & HDR color** — Keeps original `10-bit` SDR, wide-gamut, and `HDR` tones intact across 4K and downscaled `HEVC` encodes—via both `FFmpeg` and hardware `EGL`—or cleanly `Tone-Maps` HDR to 8-bit SDR.<br/>
-✅ **Hardware Turbo & instant preview** — Multi-x `MediaCodec` & `Media3` acceleration with ultrawide support, H.264 quality guardrails, instant `FFmpeg` fallback, and smooth 4K `ExoPlayer` previews even on surround-sound files.<br/>
-✅ **Offline AI Subtitles & global typography** — Automatic `Auto-LID` transcription in 37 languages, direct translation of loaded or embedded subs into 45 languages (with per-video history), and 9 bold fonts supporting `RTL` Arabic, CJK, Hindi, and Thai.<br/>
-✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and `Filtergraphs` straight on your phone.<br/>
-✅ **Cream & Cello editorial UI** — Warm, fluid `120Hz` Jetpack Compose studio with full English & Turkish support.
+🛡️ **Zero permissions & 100% offline privacy** — No gallery, storage, or account permissions required; every compression, 10-bit HDR trim, and AI subtitle runs locally on-device with zero cloud uploads, zero ads, and zero tracking (optional offline AI models download straight into private app storage and clean up automatically on uninstall).<br/>
+✅ **Exact file sizes, first try** — Hit Discord (`20 MB`), WhatsApp (`100 MB`), Gmail (`25 MB`), or custom MB targets with adaptive 2-pass ABR.<br/>
+✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
+✅ **Intact 10-bit HDR color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata or cleanly tone-map to 8-bit SDR.<br/>
+✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 surface pipeline with instant FFmpeg fallback.<br/>
+✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45 curated target languages in-app (powered by the 102-language Tencent Hy-MT3-1.8B model) running completely on your phone.<br/>
+✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
+✅ **Cream & Cello editorial UI** — Warm, crisp 120Hz Jetpack Compose studio with full English & Turkish support.
 
 ---
 
