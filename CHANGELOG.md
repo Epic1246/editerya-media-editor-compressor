@@ -2,7 +2,7 @@
 
 ## v2.4.10
 - **Editorial Pencil Studio Accents (`EditorialPencilIcons`, `ModeGridSection`, `MainActivity`):**
-  - Replaced the vertical brown bar beside the `Target Size`, `Trim Video`, and `More Tools` section headings with a zero-allocation Jetpack Compose `Canvas` golden-ochre 3-facet wooden pencil tilted at a `14°` italic slant matching Editerya's Playfair Display headings and launcher icon.
+  - Replaced the vertical brown bar beside the `Target Size`, `Trim Video`, and `More Tools` section headings with a zero-allocation Jetpack Compose `Canvas` realistic golden-cedar 3-facet wooden pencil (`14°` italic slant matching Editerya's Playfair Display headings and launcher icon, featuring a 3-arch scalloped wood collar, cedar wood grain, crimped brushed-brass ferrule, glossy graphite specular glint, and soft paper shadow).
   - Replaced the `ⓘ` info button to the left of the `Editerya` top bar title with a custom pencil-shaped `ⓘ` icon (`EditorialPencilInfoIcon`) where the rounded eraser cap forms the dot of `i` and the faceted wooden shaft + graphite nib form the stem.
 
 ## v2.4.9

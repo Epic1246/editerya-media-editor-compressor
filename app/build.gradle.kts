@@ -47,7 +47,7 @@ android {
     applicationId = "com.editerya"
     minSdk = 24
     targetSdk = 36
-    versionCode = 14
+    versionCode = 15
     versionName = "2.4.10"
 
     buildConfigField("boolean", "CUSTOM_ARM64_SIMD_FFMPEG", useCustomSimdFfmpeg.toString())
