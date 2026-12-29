@@ -1,7 +1,7 @@
 # Changelog
 
-## Unreleased
-- **MediaCodec 10-Bit Double-Encode Fix (`0% -> 100% -> 0% -> 100%`) & Zero-JNI Verification (`v2.4.9-beta`):**
+## v2.4.9
+- **MediaCodec 10-Bit Double-Encode Fix (`0% -> 100% -> 0% -> 100%`) & Zero-JNI Verification:**
   - Paired explicit `HEVCProfileMain10` / `HEVCProfileMain10HDR10` with the device's highest supported `KEY_LEVEL` (`highestHevc10Level` / `highestHevc10HdrLevel`, with automatic fallback) in both `DirectMediaCodecTranscoder` (`buildTenBitEncoderAttempts`) and `Media3TurboEngine` so Android C2 drivers no longer hit 4K level-mismatch `BAD_VALUE` and silently drop Tier 1 to 8-bit `HEVCProfileMain`.
   - Fixed `queryHardwareVideoEncoderCaps` and Media3's `preferred10BitEncoderSelector` to exclude `.cq`, `.low_latency`, and alias encoders, upgrade `hdrCodecName` across capability tiers, and match Media3 `1.11.1`'s per-transfer `FEATURE_HdrEditing` check (`supportsPqHdrEditing` / `supportsHlgHdrEditing`), routing non-Dolby-Vision PQ/HLG HDR directly to `DirectMediaCodecTranscoder` Tier 1 whenever Media3 or `MediaExtractor` cannot preserve the source transfer curve (e.g. VP9 HDR in MKV/WebM).
   - Added Frame-0 (~15–20 ms, `0%`) 8-bit/HDR downgrade abort guards in both `DirectMediaCodecTranscoder` (`INFO_OUTPUT_FORMAT_CHANGED`), `Media3TurboEngine` (`Transformer.Listener.onFallbackApplied`), and `TenBitGuardedVideoCodec` (`Codec.getOutputFormat()`), added pure-Kotlin zero-JNI `hvcC` + Annex-B HEVC SPS parsing (`parseHevcCsdIsTenBit`) for `<2 ms` 10-bit verification inside `:turbo`, and deferred emitting `100%` progress until `verifyTenBitSatisfied` succeeds.

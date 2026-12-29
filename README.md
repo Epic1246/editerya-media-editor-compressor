@@ -4,8 +4,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.8](https://img.shields.io/badge/v2.4.8-2E7D32?style=flat-square)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.8)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.8)
+[![v2.4.9](https://img.shields.io/badge/v2.4.9-2E7D32?style=flat-square)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.9)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.9)
 [![GPL-3.0](https://img.shields.io/badge/License-GPLv3-1E293B?style=flat-square)](LICENSE)
 
 <p>
@@ -14,15 +14,15 @@
   </a>
 </p>
 
-<a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/download/v2.4.8/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.8)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.8" height="64" />
+<a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/download/v2.4.9/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.9)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.9" height="64" />
 </a>
 
 <br/>
 <br/>
 
 <sub>
-  <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.8">Release v2.4.8 (Signed APK &amp; Source Code ZIP)</a>
+  <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.9">Release v2.4.9 (Signed APK &amp; Source Code ZIP)</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases">All Releases &amp; Beta Builds</a>
 </sub>
@@ -83,7 +83,7 @@
 
 ### 1. Verify Official Releases (SHA-256 & Sigstore SLSA Provenance)
 
-Every official `Editerya.apk` is compiled transparently on public GitHub Actions ([`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)) straight from this repository (`main` publishes stable **Latest** releases such as `v2.4.8`; `main-test` publishes **Beta** prereleases) and is released alongside `Editerya.apk.sha256`, the permanent `com.editerya` Android signing certificate SHA-256 fingerprint (`707260dfdff21ecd05b4c50f6f50e1c0f427f4736838560fe4c101d3e2db175f`), and a Sigstore SLSA build provenance attestation (`actions/attest-build-provenance`). See [SECURITY.md](SECURITY.md) for full verification details.
+Every official `Editerya.apk` is compiled transparently on public GitHub Actions ([`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)) straight from this repository (`main` publishes stable **Latest** releases such as `v2.4.9`; `main-test` publishes **Beta** prereleases) and is released alongside `Editerya.apk.sha256`, the permanent `com.editerya` Android signing certificate SHA-256 fingerprint (`707260dfdff21ecd05b4c50f6f50e1c0f427f4736838560fe4c101d3e2db175f`), and a Sigstore SLSA build provenance attestation (`actions/attest-build-provenance`). See [SECURITY.md](SECURITY.md) for full verification details.
 
 ```bash
 # 1. Verify file integrity against the published SHA-256 checksum
