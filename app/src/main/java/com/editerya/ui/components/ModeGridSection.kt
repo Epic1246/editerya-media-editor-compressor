@@ -122,15 +122,9 @@ fun ModeCategoryHeader(
             .fillMaxWidth()
             .padding(top = 4.dp, bottom = 1.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(19.dp)
-                .clip(RoundedCornerShape(50))
-                .background(warmLightBrown.copy(alpha = 0.85f))
-        )
+        EditorialSectionPencilAccent()
         Text(
             text = category.localizedTitle(strings),
             style = MaterialTheme.typography.titleLarge.copy(

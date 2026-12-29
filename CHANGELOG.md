@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.4.10
+- **Editorial Pencil Studio Accents (`EditorialPencilIcons`, `ModeGridSection`, `MainActivity`):**
+  - Replaced the vertical brown bar beside the `Target Size`, `Trim Video`, and `More Tools` section headings with a zero-allocation Jetpack Compose `Canvas` golden-ochre 3-facet wooden pencil tilted at a `14°` italic slant matching Editerya's Playfair Display headings and launcher icon.
+  - Replaced the `ⓘ` info button to the left of the `Editerya` top bar title with a custom pencil-shaped `ⓘ` icon (`EditorialPencilInfoIcon`) where the rounded eraser cap forms the dot of `i` and the faceted wooden shaft + graphite nib form the stem.
+
 ## v2.4.9
 - **MediaCodec 10-Bit Double-Encode Fix (`0% -> 100% -> 0% -> 100%`) & Zero-JNI Verification:**
   - Paired explicit `HEVCProfileMain10` / `HEVCProfileMain10HDR10` with the device's highest supported `KEY_LEVEL` (`highestHevc10Level` / `highestHevc10HdrLevel`, with automatic fallback) in both `DirectMediaCodecTranscoder` (`buildTenBitEncoderAttempts`) and `Media3TurboEngine` so Android C2 drivers no longer hit 4K level-mismatch `BAD_VALUE` and silently drop Tier 1 to 8-bit `HEVCProfileMain`.

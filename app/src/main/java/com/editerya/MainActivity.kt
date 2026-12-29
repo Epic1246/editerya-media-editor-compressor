@@ -53,7 +53,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -122,6 +121,7 @@ import com.editerya.service.OemAppLaunchKind
 import com.editerya.service.OemBackgroundSupport
 import com.editerya.service.NativeCpuAffinity
 import com.editerya.ui.MainViewModel
+import com.editerya.ui.components.EditorialPencilInfoIcon
 import com.editerya.ui.components.MediaHeroCard
 import com.editerya.ui.components.ModeCategoryHeader
 import com.editerya.ui.components.OtherModesList
@@ -782,11 +782,9 @@ private fun FFLabAppRoot(
                                             .testTag("ffmpeg_credits_button"),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Info,
+                                        EditorialPencilInfoIcon(
                                             contentDescription = strings.creditsInfoCd,
-                                            tint = MaterialTheme.colorScheme.secondary,
-                                            modifier = Modifier.size(19.dp)
+                                            ringColor = MaterialTheme.colorScheme.secondary
                                         )
                                         Spacer(Modifier.width(7.dp))
                                         Text(
