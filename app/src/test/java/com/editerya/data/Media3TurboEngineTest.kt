@@ -810,5 +810,178 @@ class Media3TurboEngineTest {
         assertEquals("bt709", mapped0x1000D.colorSpace)
         assertEquals("tv", mapped0x1000D.colorRange)
     }
+
+    @Test
+    fun hevcCsdParserAndExtractorDetectTenBitAndEightBitWithoutJni() {
+        // 1) ISO/IEC 14496-15 hvcC (10-bit Main 10: version=1, general_profile_idc=2, bitDepthLumaMinus8=2)
+        val hvcc10Bit = ByteArray(23).apply {
+            this[0] = 1
+            this[1] = 0x02 // general_profile_idc = 2 (Main 10)
+            this[17] = (0xF8 or 2).toByte() // bit_depth_luma_minus8 = 2 -> 10-bit
+            this[18] = (0xF8 or 2).toByte()
+        }
+        assertEquals(true, Media3TurboEngine.parseHevcCsdIsTenBit(hvcc10Bit))
+        val fmtHvcc10 = android.media.MediaFormat.createVideoFormat("video/hevc", 3840, 2160).apply {
+            setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(hvcc10Bit))
+        }
+        assertEquals(true, Media3TurboEngine.evaluateExtractorTenBitFormat(fmtHvcc10))
+
+        // 2) ISO/IEC 14496-15 hvcC (8-bit Main: version=1, general_profile_idc=1, bitDepthLumaMinus8=0)
+        val hvcc8Bit = ByteArray(23).apply {
+            this[0] = 1
+            this[1] = 0x01 // general_profile_idc = 1 (Main)
+            this[17] = 0xF8.toByte() // bit_depth_luma_minus8 = 0 -> 8-bit
+            this[18] = 0xF8.toByte()
+        }
+        assertEquals(false, Media3TurboEngine.parseHevcCsdIsTenBit(hvcc8Bit))
+        val fmtHvcc8 = android.media.MediaFormat.createVideoFormat("video/hevc", 3840, 2160).apply {
+            setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(hvcc8Bit))
+        }
+        assertEquals(false, Media3TurboEngine.evaluateExtractorTenBitFormat(fmtHvcc8))
+
+        // 3) Annex-B VPS (nal 32 = 0x40) + 10-bit SPS (nal 33 = 0x42, profile_idc=2) with 4-byte start codes
+        val annexB10Bit = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02, 0x20, 0x00
+        )
+        assertEquals(true, Media3TurboEngine.parseHevcCsdIsTenBit(annexB10Bit))
+        val fmtAnnexB10 = android.media.MediaFormat.createVideoFormat("video/hevc", 3840, 2160).apply {
+            setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(annexB10Bit))
+        }
+        assertEquals(true, Media3TurboEngine.evaluateExtractorTenBitFormat(fmtAnnexB10))
+
+        // 4) Annex-B 8-bit SPS (nal 33 = 0x42, profile_idc=1) with 3-byte start code
+        val annexB8Bit = byteArrayOf(0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60)
+        assertEquals(false, Media3TurboEngine.parseHevcCsdIsTenBit(annexB8Bit))
+        val fmtAnnexB8 = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080).apply {
+            setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(annexB8Bit))
+        }
+        assertEquals(false, Media3TurboEngine.evaluateExtractorTenBitFormat(fmtAnnexB8))
+
+        // 5) Truncated / garbage CSD safely returns null
+        assertEquals(null, Media3TurboEngine.parseHevcCsdIsTenBit(byteArrayOf()))
+        assertEquals(null, Media3TurboEngine.parseHevcCsdIsTenBit(byteArrayOf(0x00, 0x00, 0x01, 0x44, 0x01)))
+    }
+
+    @Test
+    fun tenBitRoutingPrefersDirectWhenMedia3CannotPreserveHdrAndGuardsFrameZeroDowngrade() {
+        // Explicit PQ/HLG HDR where Media3 lacks HDR editing for this transfer -> Direct FIRST
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = true,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 35,
+                media3SupportsSourceHdrEditing = false,
+                probeHasExplicitHdrTransfer = true,
+                isDolbyVision = false
+            )
+        )
+        // Explicit HDR (e.g. VP9 in MKV/WebM) where Android MediaExtractor lacks KEY_COLOR_TRANSFER -> Direct FIRST
+        assertTrue(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = true,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 35,
+                media3SupportsSourceHdrEditing = true,
+                probeHasExplicitHdrTransfer = false,
+                isDolbyVision = false
+            )
+        )
+        // Explicit HDR supported by both MediaExtractor and Media3 HDR editing -> Media3 FIRST
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = true,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 35,
+                media3SupportsSourceHdrEditing = true,
+                probeHasExplicitHdrTransfer = true,
+                isDolbyVision = false
+            )
+        )
+        // Dolby Vision stays on Media3 FIRST even if Media3 PQ HDR editing flag is false
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForTenBit(
+                wants10BitHevc = true,
+                sourceHasExplicitHdrTransfer = true,
+                hasHardsubOverlay = false,
+                supportsAbgr2101010 = true,
+                sdkInt = 35,
+                media3SupportsSourceHdrEditing = false,
+                probeHasExplicitHdrTransfer = false,
+                isDolbyVision = true
+            )
+        )
+
+        // Per-transfer Media3 HDR editing check distinguishes PQ (Main10HDR10) from HLG (Main10)
+        val hlgOnlyCaps = HardwareVideoEncoderCaps(
+            codecName = "c2.qti.hevc.encoder",
+            minBitrateBps = 100_000,
+            maxBitrateBps = 60_000_000,
+            supportsCbr = true,
+            supportsVbr = true,
+            supportsAvcHighLevel52 = false,
+            supportsHevc10Bit = true,
+            videoCapabilities = null,
+            hdrCodecName = "c2.qti.hevc.encoder",
+            supportsHdrEditing = true,
+            supportsAbgr2101010 = true,
+            highestHevc10Level = android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51,
+            highestHevc10HdrLevel = -1,
+            supportsPqHdrEditing = false,
+            supportsHlgHdrEditing = true
+        )
+        assertFalse(hlgOnlyCaps.supportsMedia3HdrEditingForTransfer(DirectTranscodeMath.COLOR_TRANSFER_ST2084))
+        assertTrue(hlgOnlyCaps.supportsMedia3HdrEditingForTransfer(DirectTranscodeMath.COLOR_TRANSFER_HLG))
+
+        // Frame-0 TenBitGuardedVideoCodec aborts immediately on 8-bit SPS and passes on 10-bit SPS
+        val sps8Bit = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60)
+        val sps10Bit = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02, 0x20)
+
+        fun fakeCodec(csd: ByteArray): androidx.media3.transformer.Codec {
+            val fmt = androidx.media3.common.Format.Builder()
+                .setSampleMimeType(androidx.media3.common.MimeTypes.VIDEO_H265)
+                .setInitializationData(listOf(csd))
+                .build()
+            return object : androidx.media3.transformer.Codec {
+                override fun getConfigurationFormat() = fmt
+                override fun getName() = "c2.test.hevc.encoder"
+                override fun getInputSurface(): android.view.Surface = throw UnsupportedOperationException()
+                override fun maybeDequeueInputBuffer(inputBuffer: androidx.media3.decoder.DecoderInputBuffer) = false
+                override fun queueInputBuffer(inputBuffer: androidx.media3.decoder.DecoderInputBuffer) {}
+                override fun signalEndOfInputStream() {}
+                override fun getInputFormat() = fmt
+                override fun getOutputFormat() = fmt
+                override fun getOutputBuffer(): java.nio.ByteBuffer? = null
+                override fun getOutputBufferInfo(): android.media.MediaCodec.BufferInfo? = null
+                override fun releaseOutputBuffer(render: Boolean) {}
+                override fun releaseOutputBuffer(renderPresentationTimeUs: Long) {}
+                override fun isEnded() = false
+                override fun release() {}
+            }
+        }
+
+        var downgraded8 = false
+        val guard8 = Media3TurboEngine.TenBitGuardedVideoCodec(fakeCodec(sps8Bit)) { downgraded8 = true }
+        var threw8 = false
+        try {
+            guard8.outputFormat
+        } catch (_: androidx.media3.transformer.ExportException) {
+            threw8 = true
+        }
+        assertTrue("8-bit HEVC Frame-0 output must abort immediately", threw8)
+        assertTrue("Frame-0 downgrade callback must fire on 8-bit SPS", downgraded8)
+
+        var downgraded10 = false
+        val guard10 = Media3TurboEngine.TenBitGuardedVideoCodec(fakeCodec(sps10Bit)) { downgraded10 = true }
+        assertTrue(guard10.outputFormat != null)
+        assertFalse("10-bit HEVC Frame-0 output must not trigger downgrade", downgraded10)
+    }
 }
+
 

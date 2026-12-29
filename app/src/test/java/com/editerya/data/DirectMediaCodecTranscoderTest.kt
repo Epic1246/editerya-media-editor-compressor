@@ -349,4 +349,71 @@ class DirectMediaCodecTranscoderTest {
         assertEquals(MediaFormat.COLOR_RANGE_FULL, muxerOut.getInteger(MediaFormat.KEY_COLOR_RANGE))
         assertTrue(muxerOut.containsKey(MediaFormat.KEY_HDR_STATIC_INFO))
     }
+
+    @Test
+    fun tenBitEncoderAttemptsPairProfileWithHighestSupportedLevelFirst() {
+        val lvl51 = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+        val lvl52 = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52
+
+        // 1) 10-bit SDR / HLG: primary HEVCProfileMain10 tries explicit level 5.1 FIRST with ABGR2101010,
+        //    followed by level=null fallback and COLOR_FormatSurface fallback.
+        val sdrAttempts = DirectMediaCodecTranscoder.buildTenBitEncoderAttempts(
+            primaryProfile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+            useCbr = false,
+            allow10BitSurface = true,
+            inputIsHdr = false,
+            highestHevc10Level = lvl51,
+            highestHevc10HdrLevel = -1
+        )
+        assertTrue(sdrAttempts.size >= 4)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, sdrAttempts[0].profile)
+        assertEquals(lvl51, sdrAttempts[0].level)
+        assertTrue(sdrAttempts[0].use10BitEgl)
+        assertTrue(sdrAttempts[0].useAbgr2101010)
+        assertEquals(null, sdrAttempts[1].level)
+        assertTrue(sdrAttempts[1].useAbgr2101010)
+        assertEquals(lvl51, sdrAttempts[2].level)
+        assertFalse(sdrAttempts[2].useAbgr2101010)
+
+        // 2) HDR10 PQ: primary HEVCProfileMain10HDR10 pairs with highestHevc10HdrLevel (5.2),
+        //    then level=null, then Main10 with highestHevc10Level (5.1).
+        val hdrAttempts = DirectMediaCodecTranscoder.buildTenBitEncoderAttempts(
+            primaryProfile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+            useCbr = false,
+            allow10BitSurface = true,
+            inputIsHdr = true,
+            highestHevc10Level = lvl51,
+            highestHevc10HdrLevel = lvl52
+        )
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10, hdrAttempts[0].profile)
+        assertEquals(lvl52, hdrAttempts[0].level)
+        assertTrue(hdrAttempts[0].useAbgr2101010)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10, hdrAttempts[1].profile)
+        assertEquals(null, hdrAttempts[1].level)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, hdrAttempts[2].profile)
+        assertEquals(lvl51, hdrAttempts[2].level)
+
+        // 3) buildVideoEncoderFormat writes both KEY_PROFILE and KEY_LEVEL when level is provided
+        val src4k = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160)
+        val encFmt = DirectMediaCodecTranscoder.buildVideoEncoderFormat(
+            videoMime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+            width = 3840,
+            height = 2160,
+            bitrateBps = 18_000_000,
+            vbrFallbackBitrateBps = 17_000_000,
+            fps = 30,
+            useCbr = false,
+            withCbr = false,
+            profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+            level = lvl52,
+            wants10BitHevc = true,
+            inputIsHdr = true,
+            sourceFormat = src4k,
+            useAbgr2101010ColorFormat = true
+        )
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10, encFmt.getInteger(MediaFormat.KEY_PROFILE))
+        assertEquals(lvl52, encFmt.getInteger(MediaFormat.KEY_LEVEL))
+        assertEquals(DirectMediaCodecTranscoder.COLOR_FORMAT_32BIT_ABGR2101010, encFmt.getInteger(MediaFormat.KEY_COLOR_FORMAT))
+    }
 }
+

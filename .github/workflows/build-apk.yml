@@ -5,8 +5,8 @@ env:
   APK_ADI: "Editerya.apk"
   SURUM_ETIKETI: "v2.4.8"
   SURUM_BASLIGI: "Editerya v2.4.8"
-  BETA_SURUM_ETIKETI: "v2.4.8-beta"
-  BETA_SURUM_BASLIGI: "Editerya v2.4.8 Beta"
+  BETA_SURUM_ETIKETI: "v2.4.9-beta"
+  BETA_SURUM_BASLIGI: "Editerya v2.4.9 Beta"
 
 on:
   push:

@@ -34,11 +34,14 @@ import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.EncoderSelector
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.TransformationRequest
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.google.common.collect.ImmutableList
 import com.editerya.domain.BitDepthOption
 import com.editerya.domain.FfmpegMath
 import com.editerya.domain.FpsOption
@@ -102,6 +105,9 @@ internal data class HardwareVideoEncoderCaps(
     val supportsHdrEditing: Boolean = false,
     val supportsAbgr2101010: Boolean = false,
     val highestHevc10Level: Int = -1,
+    val highestHevc10HdrLevel: Int = -1,
+    val supportsPqHdrEditing: Boolean = supportsHdrEditing,
+    val supportsHlgHdrEditing: Boolean = supportsHdrEditing,
     val isMediaTekEncoder: Boolean = false,
     val highestAvcHighLevel: Int = -1,
     val highestHevcMainLevel: Int = -1
@@ -123,6 +129,17 @@ internal data class HardwareVideoEncoderCaps(
             vc.areSizeAndRateSupported(width, height, fps) ||
                 vc.areSizeAndRateSupported(height, width, fps)
         }.getOrDefault(true)
+    }
+
+    /**
+     * Matches Media3 1.11.1 `EncoderUtil.isHdrEditingSupported()` per transfer curve (`ST2084` PQ
+     * requires `HEVCProfileMain10HDR10` + `FEATURE_HdrEditing`; `HLG` requires `HEVCProfileMain10`
+     * + `FEATURE_HdrEditing`/`FEATURE_HlgEditing`).
+     */
+    fun supportsMedia3HdrEditingForTransfer(colorTransfer: Int?): Boolean = when (colorTransfer) {
+        DirectTranscodeMath.COLOR_TRANSFER_ST2084 -> supportsPqHdrEditing
+        DirectTranscodeMath.COLOR_TRANSFER_HLG -> supportsHlgHdrEditing
+        else -> supportsHdrEditing
     }
 }
 
@@ -163,7 +180,8 @@ internal data class SourceTrackProbe(
     val sourceAudioSampleRate: Int?,
     val sourceVideoFps: Double?,
     val sourceIsHdr: Boolean = false,
-    val sourceHasExplicitHdrTransfer: Boolean = false
+    val sourceHasExplicitHdrTransfer: Boolean = false,
+    val sourceColorTransfer: Int? = null
 )
 
 private enum class EncoderAttemptMode {
@@ -607,6 +625,77 @@ object Media3TurboEngine {
         return "${stem}_Turbo.mp4"
     }
 
+    /**
+     * Pure-Kotlin zero-JNI parser for HEVC 10-bit vs 8-bit bit depth / profile directly from
+     * `MediaFormat` `"csd-0"` bytes:
+     * 1. ISO/IEC 14496-15 `HEVCDecoderConfigurationRecord` (`hvcC`, emitted by Android
+     *    `MPEG4Extractor` on MP4 files without setting `KEY_PROFILE`).
+     * 2. Annex-B HEVC parameter sets (`00 00 01` / `00 00 00 01`, emitted by
+     *    `MediaCodec.outputFormat` at `INFO_OUTPUT_FORMAT_CHANGED` on Frame 0).
+     */
+    internal fun parseHevcCsdIsTenBit(bytes: ByteArray): Boolean? {
+        if (bytes.isEmpty()) return null
+        // 1) ISO/IEC 14496-15 hvcC: configurationVersion == 1, header length >= 22 bytes
+        if (bytes.size >= 22 && bytes[0] == 1.toByte()) {
+            val generalProfileIdc = bytes[1].toInt() and 0x1F
+            val bitDepthLuma = 8 + (bytes[17].toInt() and 0x07)
+            if (bitDepthLuma >= 10 || generalProfileIdc == 2) {
+                return true
+            }
+            if (bitDepthLuma == 8 && (generalProfileIdc == 1 || generalProfileIdc == 3)) {
+                return false
+            }
+            return null
+        }
+
+        // 2) Annex-B HEVC NAL units: locate SPS (nal_unit_type == 33) and inspect profile_tier_level
+        var i = 0
+        while (i + 3 < bytes.size) {
+            val startCodeLen = when {
+                bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() && bytes[i + 2] == 1.toByte() -> 3
+                i + 4 < bytes.size &&
+                    bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() &&
+                    bytes[i + 2] == 0.toByte() && bytes[i + 3] == 1.toByte() -> 4
+                else -> 0
+            }
+            if (startCodeLen == 0) {
+                i++
+                continue
+            }
+            val nalStart = i + startCodeLen
+            if (nalStart + 3 >= bytes.size) break
+            val nalUnitType = ((bytes[nalStart].toInt() and 0xFF) ushr 1) and 0x3F
+            if (nalUnitType == 33) {
+                // Skip 2-byte HEVC NAL header and unescape first 2 RBSP bytes (handling 00 00 03)
+                val rbsp = IntArray(2)
+                var rbspCount = 0
+                var pos = nalStart + 2
+                var zeroRun = 0
+                while (pos < bytes.size && rbspCount < 2) {
+                    val b = bytes[pos].toInt() and 0xFF
+                    if (zeroRun >= 2 && b == 0x03) {
+                        zeroRun = 0
+                        pos++
+                        continue
+                    }
+                    rbsp[rbspCount++] = b
+                    zeroRun = if (b == 0) zeroRun + 1 else 0
+                    pos++
+                }
+                if (rbspCount == 2) {
+                    val generalProfileIdc = rbsp[1] and 0x1F
+                    return when (generalProfileIdc) {
+                        2 -> true // HEVC Main 10
+                        1, 3 -> false // HEVC Main / Main Still Picture (8-bit)
+                        else -> null
+                    }
+                }
+            }
+            i = nalStart + 1
+        }
+        return null
+    }
+
     internal fun evaluateExtractorTenBitFormat(fmt: MediaFormat): Boolean? {
         val mime = runCatching { fmt.getString(MediaFormat.KEY_MIME) }.getOrNull() ?: return null
         if (!mime.startsWith("video/")) return null
@@ -619,32 +708,55 @@ object Media3TurboEngine {
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                     profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
         }
-        // When KEY_PROFILE is missing (even if HDR color tags are present), return null so
-        // verifyTenBitSatisfied falls back to FfmpegEngine.probeEncodedOutput() for authoritative
-        // pix_fmt / profile verification instead of assuming 10-bit.
+        if (mime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) && fmt.containsKey("csd-0")) {
+            val csdBytes = runCatching {
+                fmt.getByteBuffer("csd-0")?.let { buf ->
+                    val dup = buf.duplicate()
+                    dup.rewind()
+                    ByteArray(dup.remaining()).also { dup.get(it) }
+                }
+            }.getOrNull()
+            if (csdBytes != null) {
+                parseHevcCsdIsTenBit(csdBytes)?.let { return it }
+            }
+        }
+        // When both KEY_PROFILE and csd-0 are missing (even if HDR color tags are present), return
+        // null so verifyTenBitSatisfied falls back to FfmpegEngine.probeEncodedOutput() for
+        // authoritative pix_fmt / profile verification instead of assuming 10-bit.
         return null
     }
 
     /**
-     * Media3 Transformer 1.11.1 only enables 10-bit EGL (`RGBA_1010102`) and
-     * `COLOR_Format32bitABGR2101010` when `ColorInfo.isTransferHdr()` (`ST2084` / `HLG`) is true;
-     * for 10-bit non-HDR-transfer videos (10-bit SDR / 4K BT.2020-primaries SDR / partial-tag
-     * HEVC Main10), Media3 downgrades the OpenGL surface to 8-bit `RGBA_8888` and discards
-     * `matrix_coeffs`. On Android 13+ with hardware `COLOR_Format32bitABGR2101010` support, route
-     * [DirectMediaCodecTranscoder] FIRST for true end-to-end 10-bit surface transcoding while
-     * keeping Media3 Transformer FIRST for explicit PQ/HLG HDR and Hardsub overlays.
+     * Routes [DirectMediaCodecTranscoder] FIRST on Android 13+ with `COLOR_Format32bitABGR2101010`
+     * whenever Media3 Transformer 1.11.1 cannot preserve 10-bit / HDR cleanly:
+     * 1. 10-bit non-HDR-transfer videos (10-bit SDR / 4K BT.2020-primaries SDR / partial-tag HEVC
+     *    Main 10): Media3 only activates 10-bit EGL when `ColorInfo.isTransferHdr()` is true and
+     *    otherwise downgrades to 8-bit `RGBA_8888`.
+     * 2. Explicit PQ/HLG HDR videos (non-Dolby-Vision) when the device fails Media3's strict
+     *    `EncoderUtil.isHdrEditingSupported()` gate (`FEATURE_HdrEditing` + exact HDR profile) OR
+     *    when the container lacks Android `KEY_COLOR_TRANSFER` (`!probeHasExplicitHdrTransfer`,
+     *    common on VP9/MKV/WebM): Media3 would otherwise silently downgrade to 8-bit SDR all the
+     *    way to 100%, fail 10-bit verification, reset to 0%, and trigger a double encode.
+     * Hardsub overlays, Dolby Vision, 8-bit encodes, and pre-API-33 devices stay on Media3 FIRST.
      */
     internal fun shouldPreferDirectForTenBit(
         wants10BitHevc: Boolean,
         sourceHasExplicitHdrTransfer: Boolean,
         hasHardsubOverlay: Boolean,
         supportsAbgr2101010: Boolean,
-        sdkInt: Int = Build.VERSION.SDK_INT
-    ): Boolean = wants10BitHevc &&
-        !sourceHasExplicitHdrTransfer &&
-        !hasHardsubOverlay &&
-        supportsAbgr2101010 &&
-        sdkInt >= Build.VERSION_CODES.TIRAMISU
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        media3SupportsSourceHdrEditing: Boolean = true,
+        probeHasExplicitHdrTransfer: Boolean = sourceHasExplicitHdrTransfer,
+        isDolbyVision: Boolean = false
+    ): Boolean {
+        if (!wants10BitHevc || hasHardsubOverlay || !supportsAbgr2101010 || sdkInt < Build.VERSION_CODES.TIRAMISU) {
+            return false
+        }
+        if (!sourceHasExplicitHdrTransfer) {
+            return true
+        }
+        return !isDolbyVision && (!media3SupportsSourceHdrEditing || !probeHasExplicitHdrTransfer)
+    }
 
     /**
      * Runs hardware-accelerated Media3 transcoding with automatic 3-tier hardware compatibility
@@ -689,10 +801,11 @@ object Media3TurboEngine {
         }
 
         /**
-         * Pure-Android zero-JNI 10-bit HEVC verification via MediaExtractor so the isolated `:turbo`
-         * process never has to load 40 MB of FFmpegKit/FFprobeKit JNI while 4K 10-bit EGL/DMA-BUF
-         * buffers are still settling. Returns `null` when the container lacks an explicit HEVC
-         * `KEY_PROFILE` so `verifyTenBitSatisfied` falls back to `FfmpegEngine.probeEncodedOutput()`.
+         * Pure-Android zero-JNI 10-bit HEVC verification via MediaExtractor (`KEY_PROFILE` +
+         * ISO/IEC 14496-15 `hvcC` / Annex-B HEVC SPS `"csd-0"`) so the isolated `:turbo` process
+         * verifies 10-bit outputs in <2ms without loading 40 MB of FFmpegKit/FFprobeKit JNI.
+         * Returns `null` only when both `KEY_PROFILE` and `"csd-0"` are absent/ambiguous so
+         * `verifyTenBitSatisfied` falls back to `FfmpegEngine.probeEncodedOutput()`.
          */
         fun probeTenBitViaExtractor(file: File): Boolean? {
             if (!file.exists() || file.length() == 0L) return null
@@ -717,15 +830,21 @@ object Media3TurboEngine {
             }
         }
 
-        suspend fun verifyTenBitSatisfied(attempt: Media3TurboResult): Media3TurboResult {
+        suspend fun verifyTenBitSatisfied(
+            attempt: Media3TurboResult,
+            effectiveDurationSec: Double
+        ): Media3TurboResult {
             if (!attempt.success || !wants10BitHevc) return attempt
             if (attempt.outputIs10Bit == true) {
+                onProgress(100, attempt.elapsedSec, effectiveDurationSec)
                 return attempt
             }
             val extractor10Bit = probeTenBitViaExtractor(outputFile)
             if (extractor10Bit != null) {
                 return if (extractor10Bit) {
-                    attempt.copy(outputIs10Bit = true)
+                    val verified = attempt.copy(outputIs10Bit = true)
+                    onProgress(100, verified.elapsedSec, effectiveDurationSec)
+                    verified
                 } else {
                     Media3TurboResult(
                         success = false,
@@ -741,10 +860,12 @@ object Media3TurboEngine {
             val probed = runCatching { FfmpegEngine.probeEncodedOutput(outputFile) }.getOrNull()
             val actually10Bit = probed?.is10Bit ?: false
             return if (actually10Bit) {
-                attempt.copy(
+                val verified = attempt.copy(
                     outputIs10Bit = true,
                     outputHasAudio = probed?.hasReadableAudioSamples ?: attempt.outputHasAudio
                 )
+                onProgress(100, verified.elapsedSec, effectiveDurationSec)
+                verified
             } else {
                 Media3TurboResult(
                     success = false,
@@ -763,11 +884,26 @@ object Media3TurboEngine {
             config.subtitleCues.isNotEmpty()
 
         val sourceHasExplicitHdrTransfer = probe.sourceHasExplicitHdrTransfer || media.hasExplicitHdrTransfer
+        val effectiveHdrTransfer = probe.sourceColorTransfer ?: when (media.colorTransfer?.trim()?.lowercase(Locale.US)) {
+            "smpte2084" -> DirectTranscodeMath.COLOR_TRANSFER_ST2084
+            "arib-std-b67" -> DirectTranscodeMath.COLOR_TRANSFER_HLG
+            else -> null
+        }
+        val isDolbyVision = media.videoCodec?.lowercase(Locale.US) in setOf("dolbyvision", "dvhe", "dvh1") ||
+            media.videoProfile?.lowercase(Locale.US)?.contains("dolby") == true
+        val media3SupportsSourceHdrEditing = if (sourceHasExplicitHdrTransfer) {
+            hwCaps.supportsMedia3HdrEditingForTransfer(effectiveHdrTransfer)
+        } else {
+            true
+        }
         val preferDirectFirst = shouldPreferDirectForTenBit(
             wants10BitHevc = wants10BitHevc,
             sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer,
             hasHardsubOverlay = hasHardsubOverlay,
-            supportsAbgr2101010 = hwCaps.supportsAbgr2101010
+            supportsAbgr2101010 = hwCaps.supportsAbgr2101010,
+            media3SupportsSourceHdrEditing = media3SupportsSourceHdrEditing,
+            probeHasExplicitHdrTransfer = probe.sourceHasExplicitHdrTransfer,
+            isDolbyVision = isDolbyVision
         )
 
         val attempt1: Media3TurboResult
@@ -775,8 +911,8 @@ object Media3TurboEngine {
         val fallbackPlan: TurboBitratePlan
 
         if (preferDirectFirst) {
-            // Tier 1 (10-bit non-HDR-transfer on API 33+): Direct true 10-bit EGL RGBA_1010102 +
-            // COLOR_Format32bitABGR2101010 + matched decoder/encoder/muxer color metadata.
+            // Tier 1: Direct true 10-bit EGL RGBA_1010102 + COLOR_Format32bitABGR2101010 +
+            // explicit Main10/Main10HDR10 profile & level + matched decoder/encoder/muxer color metadata.
             val rawDirect1 = executeDirectAttempt(
                 context = context,
                 media = media,
@@ -791,7 +927,7 @@ object Media3TurboEngine {
                 dropTo30Fps = false,
                 onProgress = onProgress
             )
-            attempt1 = verifyTenBitSatisfied(rawDirect1)
+            attempt1 = verifyTenBitSatisfied(rawDirect1, plan.effectiveDurationSec)
             if (attempt1.success || attempt1.cancelled) {
                 return attempt1
             }
@@ -820,7 +956,7 @@ object Media3TurboEngine {
                 attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
                 onProgress = onProgress
             )
-            attempt2 = verifyTenBitSatisfied(rawMedia3Fallback)
+            attempt2 = verifyTenBitSatisfied(rawMedia3Fallback, fallbackPlan.effectiveDurationSec)
             if (attempt2.success || attempt2.cancelled) {
                 return attempt2
             }
@@ -839,7 +975,7 @@ object Media3TurboEngine {
                 attemptMode = EncoderAttemptMode.OPTIMIZED_HW,
                 onProgress = onProgress
             )
-            attempt1 = verifyTenBitSatisfied(rawAttempt1)
+            attempt1 = verifyTenBitSatisfied(rawAttempt1, plan.effectiveDurationSec)
             if (attempt1.success || attempt1.cancelled) {
                 return attempt1
             }
@@ -879,7 +1015,7 @@ object Media3TurboEngine {
                     dropTo30Fps = false,
                     onProgress = onProgress
                 )
-                val verified2 = verifyTenBitSatisfied(rawAttempt2)
+                val verified2 = verifyTenBitSatisfied(rawAttempt2, fallbackPlan.effectiveDurationSec)
                 if (verified2.success || verified2.cancelled) {
                     return verified2
                 }
@@ -927,7 +1063,7 @@ object Media3TurboEngine {
                 dropTo30Fps = true,
                 onProgress = onProgress
             )
-            val attempt3Direct30 = verifyTenBitSatisfied(rawAttempt3Direct30)
+            val attempt3Direct30 = verifyTenBitSatisfied(rawAttempt3Direct30, fallbackPlan.effectiveDurationSec)
             if (attempt3Direct30.success || attempt3Direct30.cancelled) {
                 return attempt3Direct30
             }
@@ -949,7 +1085,7 @@ object Media3TurboEngine {
             attemptMode = if (canTryFpsFallback) EncoderAttemptMode.SAFE_FPS_FALLBACK else EncoderAttemptMode.CLEAN_MINIMAL_HW,
             onProgress = onProgress
         )
-        val attemptMedia3OpenGl = verifyTenBitSatisfied(rawAttemptMedia3OpenGl)
+        val attemptMedia3OpenGl = verifyTenBitSatisfied(rawAttemptMedia3OpenGl, fallbackPlan.effectiveDurationSec)
         if (attemptMedia3OpenGl.success || attemptMedia3OpenGl.cancelled) {
             return attemptMedia3OpenGl
         }
@@ -1055,12 +1191,15 @@ object Media3TurboEngine {
                 hdrEncoderName = hwCaps.hdrCodecName,
                 highestAvcHighLevel = hwCaps.highestAvcHighLevel,
                 highestHevcMainLevel = hwCaps.highestHevcMainLevel,
+                highestHevc10Level = hwCaps.highestHevc10Level,
+                highestHevc10HdrLevel = hwCaps.highestHevc10HdrLevel,
                 vbrFallbackBitrateBps = computeVbrFallbackBitrateBps(plan),
                 sourceColorPrimaries = media.colorPrimaries,
                 sourceColorTransfer = media.colorTransfer,
                 sourceColorSpace = media.colorSpace,
                 sourceColorRange = media.colorRange,
-                sourceIsHighBitDepth = sourceIsHighBitDepth
+                sourceIsHighBitDepth = sourceIsHighBitDepth,
+                reportCompletionAs100 = !wants10BitHevc
             )
 
             DirectMediaCodecTranscoder.transcode(
@@ -1289,17 +1428,61 @@ object Media3TurboEngine {
                 val canUseCbr = plan.useCbr && hwCaps.supportsCbr && !hwCaps.isMediaTekEncoder
                 val vbrFallbackBps = computeVbrFallbackBitrateBps(plan)
 
+                val preferred10BitEncoderSelector = EncoderSelector { mime ->
+                    val defaultList = EncoderSelector.DEFAULT.selectEncoderInfos(mime)
+                    if (defaultList.isEmpty()) return@EncoderSelector defaultList
+                    val cleanList = defaultList.filterNot { info ->
+                        val lower = info.name.lowercase(Locale.US)
+                        val isAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias
+                        isAlias || lower.endsWith(".cq") || lower.contains("low_latency")
+                    }.ifEmpty { defaultList }
+                    val targetName = hwCaps.hdrCodecName
+                    val ordered = if (!targetName.isNullOrBlank()) {
+                        val preferred = cleanList.filter { it.name.equals(targetName, ignoreCase = true) }
+                        if (preferred.isNotEmpty()) {
+                            preferred + cleanList.filterNot { it.name.equals(targetName, ignoreCase = true) }
+                        } else {
+                            cleanList
+                        }
+                    } else {
+                        cleanList
+                    }
+                    ImmutableList.copyOf(ordered)
+                }
+
+                val explicit10BitProfileLevel: Pair<Int, Int>? = if (wants10BitHevc) {
+                    when {
+                        probe.sourceHasExplicitHdrTransfer &&
+                            probe.sourceColorTransfer == DirectTranscodeMath.COLOR_TRANSFER_ST2084 &&
+                            hwCaps.highestHevc10HdrLevel > 0 ->
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 to hwCaps.highestHevc10HdrLevel
+                        probe.sourceHasExplicitHdrTransfer &&
+                            probe.sourceColorTransfer == DirectTranscodeMath.COLOR_TRANSFER_HLG &&
+                            hwCaps.highestHevc10Level > 0 ->
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 to hwCaps.highestHevc10Level
+                        !probe.sourceHasExplicitHdrTransfer && hwCaps.highestHevc10Level > 0 ->
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 to hwCaps.highestHevc10Level
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+
+                val frameZeroTenBitDowngraded = AtomicBoolean(false)
                 val encoderFactory: Codec.EncoderFactory = when (attemptMode) {
                     EncoderAttemptMode.OPTIMIZED_HW -> {
                         if (wants10BitHevc) {
                             // 10-bit HEVC (4K or <=1080p, HDR or 10-bit SDR):
-                            // Always use Media3's DefaultEncoderFactory with non-realtime priority (1)
-                            // and a finite operatingRate so COLOR_Format32bitABGR2101010, FEATURE_HdrEditing,
-                            // KEY_COLOR_*, KEY_HDR_STATIC_INFO, and HEVCProfileMain10/Main10HDR10 are
-                            // preserved cleanly without triggering low-latency realtime RC degradation.
+                            // Always use Media3's DefaultEncoderFactory with our clean non-alias/non-.cq
+                            // EncoderSelector, non-realtime priority (1), finite operatingRate, and explicit
+                            // Main10/Main10HDR10 profile+level so C2 drivers never revert to 8-bit Main.
                             val chipMaxFps = hwCaps.maxFpsForSize(outW, outH)
                             val safeOpRate = (chipMaxFps ?: effectiveFps).roundToInt().coerceIn(30, 120)
-                            fun build10BitFactory(useCbrMode: Boolean, bitrateBps: Int): DefaultEncoderFactory {
+                            fun build10BitFactory(
+                                useCbrMode: Boolean,
+                                bitrateBps: Int,
+                                includeExplicitProfileLevel: Boolean
+                            ): DefaultEncoderFactory {
                                 val settingsBuilder = VideoEncoderSettings.Builder()
                                     .setBitrate(bitrateBps)
                                     .setiFrameIntervalSeconds(2f)
@@ -1309,34 +1492,48 @@ object Media3TurboEngine {
                                 } else if (hwCaps.supportsVbr) {
                                     settingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                                 }
-                                // For 10-bit SDR sources (or 8-bit sources targeting 10-bit HEVC), explicitly
-                                // request HEVCProfileMain10 so DefaultEncoderFactory does not stay on 8-bit Main.
-                                // For HDR sources, let DefaultEncoderFactory select Main10HDR10 (PQ) / Main10 (HLG)
-                                // automatically alongside COLOR_Format32bitABGR2101010.
-                                if (!sourceIsHdr && hwCaps.highestHevc10Level > 0) {
+                                if (includeExplicitProfileLevel && explicit10BitProfileLevel != null) {
                                     settingsBuilder.setEncodingProfileLevel(
-                                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                                        hwCaps.highestHevc10Level
+                                        explicit10BitProfileLevel.first,
+                                        explicit10BitProfileLevel.second
                                     )
                                 }
                                 return DefaultEncoderFactory.Builder(context)
+                                    .setVideoEncoderSelector(preferred10BitEncoderSelector)
                                     .setRequestedVideoEncoderSettings(settingsBuilder.build())
                                     .setEnableFallback(false)
                                     .build()
                             }
-                            val primary10BitFactory = build10BitFactory(canUseCbr, plan.videoBitrateBps)
+                            val primary10BitFactory = build10BitFactory(
+                                useCbrMode = canUseCbr,
+                                bitrateBps = plan.videoBitrateBps,
+                                includeExplicitProfileLevel = true
+                            )
                             val vbr10BitFallback = if (canUseCbr && hwCaps.supportsVbr) {
-                                build10BitFactory(useCbrMode = false, bitrateBps = vbrFallbackBps)
+                                build10BitFactory(
+                                    useCbrMode = false,
+                                    bitrateBps = vbrFallbackBps,
+                                    includeExplicitProfileLevel = true
+                                )
+                            } else null
+                            val autoLevel10BitFallback = if (explicit10BitProfileLevel != null && probe.sourceHasExplicitHdrTransfer) {
+                                build10BitFactory(
+                                    useCbrMode = false,
+                                    bitrateBps = vbrFallbackBps,
+                                    includeExplicitProfileLevel = false
+                                )
                             } else null
                             TurboEncoderFactory(
                                 primaryDelegate = primary10BitFactory,
                                 vbrFallbackDelegate = vbr10BitFallback,
-                                cleanFallbackDelegate = null,
+                                cleanFallbackDelegate = autoLevel10BitFallback,
                                 targetFrameRate = targetFrameRate,
                                 targetVideoBitrateBps = plan.videoBitrateBps,
                                 vbrFallbackBitrateBps = vbrFallbackBps,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
-                                aacCaps = aacCaps
+                                aacCaps = aacCaps,
+                                guardTenBitFrameZero = true,
+                                onFrameZeroTenBitDowngrade = { frameZeroTenBitDowngraded.set(true) }
                             )
                         } else {
                             // 8-bit hardware encoding across ALL resolutions (<=1080p, 1440p, 4K):
@@ -1429,15 +1626,20 @@ object Media3TurboEngine {
                                 if (hwCaps.supportsVbr) {
                                     setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                                 }
-                                if (wants10BitHevc && !sourceIsHdr && hwCaps.highestHevc10Level > 0) {
+                                if (wants10BitHevc && explicit10BitProfileLevel != null) {
                                     setEncodingProfileLevel(
-                                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                                        hwCaps.highestHevc10Level
+                                        explicit10BitProfileLevel.first,
+                                        explicit10BitProfileLevel.second
                                     )
                                 }
                             }
                             .build()
                         val audioAndFallbackDelegate = DefaultEncoderFactory.Builder(context)
+                            .apply {
+                                if (wants10BitHevc) {
+                                    setVideoEncoderSelector(preferred10BitEncoderSelector)
+                                }
+                            }
                             .setRequestedVideoEncoderSettings(fallbackVideoSettings)
                             .setEnableFallback(!wants10BitHevc)
                             .build()
@@ -1451,7 +1653,9 @@ object Media3TurboEngine {
                                 targetVideoBitrateBps = cappedBitrate,
                                 vbrFallbackBitrateBps = cappedBitrate,
                                 targetAudioBitrateBps = plan.audioBitrateBps.takeIf { it > 0 },
-                                aacCaps = aacCaps
+                                aacCaps = aacCaps,
+                                guardTenBitFrameZero = true,
+                                onFrameZeroTenBitDowngrade = { frameZeroTenBitDowngraded.set(true) }
                             )
                         } else {
                             val cleanTier3 = CleanHardwareEncoderFactory(
@@ -1492,18 +1696,49 @@ object Media3TurboEngine {
                     progressPoller = null
                 }
 
+                val transformerRef = AtomicReference<Transformer?>(null)
                 val transformerBuilder = Transformer.Builder(context)
                     .setLooper(turboLooper)
                     .setVideoMimeType(videoMime)
                     .setEncoderFactory(encoderFactory)
                     .setMaxDelayBetweenMuxerSamplesMs(30_000L)
                     .addListener(object : Transformer.Listener {
+                        override fun onFallbackApplied(
+                            composition: Composition,
+                            originalTransformationRequest: TransformationRequest,
+                            fallbackTransformationRequest: TransformationRequest
+                        ) {
+                            if (!wants10BitHevc || finished.get() || cancelledFlag.get()) return
+                            val hdrDowngraded = originalTransformationRequest.hdrMode == Composition.HDR_MODE_KEEP_HDR &&
+                                fallbackTransformationRequest.hdrMode != Composition.HDR_MODE_KEEP_HDR
+                            val mimeDowngraded = fallbackTransformationRequest.videoMimeType != null &&
+                                !fallbackTransformationRequest.videoMimeType.equals(MimeTypes.VIDEO_H265, ignoreCase = true)
+                            if (hdrDowngraded || mimeDowngraded) {
+                                // Fail fast at Frame 0 (~20ms, 0%) if Media3 silently downgraded
+                                // HDR_MODE_KEEP_HDR to 8-bit SDR instead of wasting a full 0%->100% pass.
+                                stopPolling()
+                                runCatching { transformerRef.get()?.cancel() }
+                                val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
+                                completeOnce(
+                                    Media3TurboResult(
+                                        success = false,
+                                        cancelled = false,
+                                        isUnsupportedFormat = false,
+                                        errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
+                                        errorDetail = "Media3 silently downgraded 10-bit/HDR (hdrMode=${fallbackTransformationRequest.hdrMode}, mime=${fallbackTransformationRequest.videoMimeType})",
+                                        elapsedSec = elapsedSec,
+                                        outputIs10Bit = false
+                                    )
+                                )
+                            }
+                        }
+
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             stopPolling()
                             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
                             val hasOutAudio = !media.hasAudio ||
                                 (!exportResult.audioMimeType.isNullOrBlank() && exportResult.channelCount > 0)
-                            onProgress(100, elapsedSec, plan.effectiveDurationSec)
+                            onProgress(if (wants10BitHevc) 99 else 100, elapsedSec, plan.effectiveDurationSec)
                             completeOnce(
                                 Media3TurboResult(
                                     success = true,
@@ -1527,6 +1762,18 @@ object Media3TurboEngine {
                                         success = false,
                                         cancelled = true,
                                         elapsedSec = elapsedSec
+                                    )
+                                )
+                            } else if (frameZeroTenBitDowngraded.get()) {
+                                completeOnce(
+                                    Media3TurboResult(
+                                        success = false,
+                                        cancelled = false,
+                                        isUnsupportedFormat = false,
+                                        errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
+                                        errorDetail = "Media3 hardware encoder silently reverted to 8-bit HEVC at Frame 0",
+                                        elapsedSec = elapsedSec,
+                                        outputIs10Bit = false
                                     )
                                 )
                             } else {
@@ -1553,6 +1800,7 @@ object Media3TurboEngine {
                 }
 
                 val transformer = transformerBuilder.build()
+                transformerRef.set(transformer)
 
                 val cancelOnTurboLooper: () -> Unit = {
                     if (cancelledFlag.compareAndSet(false, true)) {
@@ -1672,7 +1920,11 @@ object Media3TurboEngine {
         var audioSampleRate: Int? = null
         var videoFps: Double? = fallbackMedia.fps
         var sourceIsHdr: Boolean = fallbackMedia.isHdrVideo
-        var sourceHasExplicitHdrTransfer: Boolean = fallbackMedia.hasExplicitHdrTransfer
+        // Track whether Android's MediaExtractor itself reports an explicit HDR transfer (ST2084/HLG)
+        // separately from FFprobe's fallbackMedia so we detect VP9/MKV/WebM HDR streams where Media3
+        // would miss the transfer tag and silently encode 8-bit SDR.
+        var sourceHasExplicitHdrTransfer = false
+        var sourceColorTransfer: Int? = null
 
         val retriever = MediaMetadataRetriever()
         try {
@@ -1752,6 +2004,12 @@ object Media3TurboEngine {
                     if (DirectTranscodeMath.isExplicitHdrTransfer(trackFormat)) {
                         sourceHasExplicitHdrTransfer = true
                     }
+                    if (sourceColorTransfer == null) {
+                        val trc = DirectTranscodeMath.readIntOrNull(trackFormat, MediaFormat.KEY_COLOR_TRANSFER)
+                        if (trc != null && trc > 0) {
+                            sourceColorTransfer = trc
+                        }
+                    }
                     if (videoFps == null && trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                         val fps = runCatching { trackFormat.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
                             .getOrElse { runCatching { trackFormat.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull() }
@@ -1777,14 +2035,15 @@ object Media3TurboEngine {
             sourceAudioSampleRate = audioSampleRate,
             sourceVideoFps = videoFps,
             sourceIsHdr = sourceIsHdr,
-            sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer
+            sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer,
+            sourceColorTransfer = sourceColorTransfer
         )
     }
 
     /**
      * Queries and caches the device's real hardware video encoder capabilities for [mimeType],
      * including Android 13+ `FEATURE_HdrEditing`, `COLOR_Format32bitABGR2101010`, and highest
-     * `HEVCProfileMain10` encoding level.
+     * `HEVCProfileMain10` / `HEVCProfileMain10HDR10` encoding levels.
      */
     private fun queryHardwareVideoEncoderCaps(mimeType: String): HardwareVideoEncoderCaps {
         videoCapsCache[mimeType]?.let { return it }
@@ -1814,43 +2073,82 @@ object Media3TurboEngine {
                 return@runCatching HardwareVideoEncoderCaps(null, 100_000, 32_000_000, false, false, false, false, null)
             }
 
-            // On Snapdragon/Android 13+, devices may expose a dedicated HDR-capable HEVC encoder entry.
-            var hdrCodecName: String? = null
+            // On Snapdragon/Android 13+, devices may expose multiple HEVC encoder entries including
+            // .cq, .low_latency, and aliases. Scan preferred hardware encoders first, upgrade
+            // hdrCodecName across capability tiers (HdrEditing+ABGR > ABGR > Main10), and mirror
+            // Media3 1.11.1 EncoderUtil.isHdrEditingSupported() per transfer curve (PQ vs HLG).
+            var hdrEditCodecName: String? = null
+            var abgrCodecName: String? = null
+            var main10CodecName: String? = null
             var supportsHdrEdit = false
+            var supportsPqHdrEdit = false
+            var supportsHlgHdrEdit = false
             var supportsAbgr10 = false
-            var highestHevc10Level = -1
+            var maxHevc10LevelAny = -1
+            var maxHevc10HdrLevelAny = -1
+            val perCodecLevels = HashMap<String, Pair<Int, Int>>()
             var anyHevc10 = false
 
             if (mimeType == MimeTypes.VIDEO_H265) {
-                for (enc in (hwEncoders.ifEmpty { listOf(primaryEncoder) })) {
+                val hevcCandidates = preferredHwEncoders.ifEmpty { hwEncoders }.ifEmpty { listOf(primaryEncoder) }
+                for (enc in hevcCandidates) {
                     val encCaps = runCatching { enc.getCapabilitiesForType(mimeType) }.getOrNull() ?: continue
-                    val main10Levels = encCaps.profileLevels.orEmpty().filter {
+                    val profiles = encCaps.profileLevels.orEmpty()
+                    val main10Profiles = profiles.filter {
+                        it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                    }
+                    val main10Hdr10Profiles = profiles.filter {
+                        it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                    }
+                    val allMain10Profiles = profiles.filter {
                         it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
                             it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
                             (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                                 it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
                     }
-                    if (main10Levels.isNotEmpty()) {
+                    if (allMain10Profiles.isNotEmpty()) {
                         anyHevc10 = true
-                        val maxLvl = encCaps.profileLevels.orEmpty()
-                            .filter { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
-                            .maxOfOrNull { it.level } ?: -1
-                        if (maxLvl > highestHevc10Level) {
-                            highestHevc10Level = maxLvl
+                        val maxMain10Lvl = main10Profiles.maxOfOrNull { it.level }
+                            ?: allMain10Profiles.maxOfOrNull { it.level }
+                            ?: -1
+                        val maxHdr10Lvl = main10Hdr10Profiles.maxOfOrNull { it.level } ?: -1
+                        perCodecLevels[enc.name] = maxMain10Lvl to maxHdr10Lvl
+                        if (maxMain10Lvl > maxHevc10LevelAny) {
+                            maxHevc10LevelAny = maxMain10Lvl
                         }
+                        if (maxHdr10Lvl > maxHevc10HdrLevelAny) {
+                            maxHevc10HdrLevelAny = maxHdr10Lvl
+                        }
+                        val isAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && enc.isAlias
                         val hasAbgr = encCaps.colorFormats?.contains(0x7F00AAA2) == true
                         val hasHdrFeat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             encCaps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing)
-                        if (hasAbgr) supportsAbgr10 = true
-                        if (hasHdrFeat && hasAbgr) {
-                            supportsHdrEdit = true
-                            if (hdrCodecName == null) hdrCodecName = enc.name
-                        } else if (hdrCodecName == null) {
-                            hdrCodecName = enc.name
+                        val hasHlgFeat = Build.VERSION.SDK_INT >= 35 &&
+                            runCatching { encCaps.isFeatureSupported("hlg-editing") }.getOrDefault(false)
+                        if (hasAbgr) {
+                            supportsAbgr10 = true
+                            if (abgrCodecName == null) abgrCodecName = enc.name
+                        }
+                        if (!isAlias && hasAbgr) {
+                            val encSupportsPq = hasHdrFeat && main10Hdr10Profiles.isNotEmpty()
+                            val encSupportsHlg = (hasHdrFeat || hasHlgFeat) && main10Profiles.isNotEmpty()
+                            if (encSupportsPq) supportsPqHdrEdit = true
+                            if (encSupportsHlg) supportsHlgHdrEdit = true
+                            if (hasHdrFeat || encSupportsPq || encSupportsHlg) {
+                                supportsHdrEdit = true
+                                if (hdrEditCodecName == null) hdrEditCodecName = enc.name
+                            }
+                        }
+                        if (main10CodecName == null) {
+                            main10CodecName = enc.name
                         }
                     }
                 }
             }
+            val selectedHdrCodecName = hdrEditCodecName ?: abgrCodecName ?: main10CodecName ?: primaryEncoder.name
+            val selectedLevels = perCodecLevels[selectedHdrCodecName]
+            val highestHevc10Level = selectedLevels?.first?.takeIf { it > 0 } ?: maxHevc10LevelAny
+            val highestHevc10HdrLevel = selectedLevels?.second?.takeIf { it > 0 } ?: maxHevc10HdrLevelAny
 
             val caps = primaryEncoder.getCapabilitiesForType(mimeType)
             val videoCaps = caps?.videoCapabilities
@@ -1891,10 +2189,13 @@ object Media3TurboEngine {
                 supportsAvcHighLevel52 = supports52,
                 supportsHevc10Bit = anyHevc10,
                 videoCapabilities = videoCaps,
-                hdrCodecName = hdrCodecName ?: primaryEncoder.name,
+                hdrCodecName = selectedHdrCodecName,
                 supportsHdrEditing = supportsHdrEdit,
                 supportsAbgr2101010 = supportsAbgr10,
                 highestHevc10Level = highestHevc10Level,
+                highestHevc10HdrLevel = highestHevc10HdrLevel,
+                supportsPqHdrEditing = supportsPqHdrEdit,
+                supportsHlgHdrEditing = supportsHlgHdrEdit,
                 isMediaTekEncoder = isMediaTek,
                 highestAvcHighLevel = highestAvcHighLevel,
                 highestHevcMainLevel = highestHevcMainLevel
@@ -2021,6 +2322,41 @@ object Media3TurboEngine {
      * 4. Any CBR init failure falls back in-place to VBR (and optionally [CleanHardwareEncoderFactory])
      *    inside Tier 1 without dropping Media3's scaling or AVC High Profile quality.
      */
+    /**
+     * Wraps a Media3 video [Codec] on 10-bit HEVC runs so that the very first non-null
+     * `getOutputFormat()` (emitted at `INFO_OUTPUT_FORMAT_CHANGED`, Frame 0 / ~15ms) is checked
+     * via [parseHevcCsdIsTenBit]. If an OEM hardware driver silently reverted to 8-bit HEVC Main,
+     * aborts immediately at 0% instead of encoding a full 0%->100% pass that would later fail
+     * 10-bit verification and trigger a double encode.
+     */
+    internal class TenBitGuardedVideoCodec(
+        private val delegate: Codec,
+        private val onFrameZeroDowngrade: () -> Unit
+    ) : Codec by delegate {
+        private var checkedFirstFormat = false
+
+        override fun getMaxPendingFrameCount(): Int = delegate.maxPendingFrameCount
+
+        override fun getOutputFormat(): Format? {
+            val fmt = delegate.outputFormat ?: return null
+            if (!checkedFirstFormat) {
+                checkedFirstFormat = true
+                val detected10Bit = fmt.initializationData.asSequence()
+                    .mapNotNull { parseHevcCsdIsTenBit(it) }
+                    .firstOrNull()
+                if (detected10Bit == false) {
+                    onFrameZeroDowngrade()
+                    throw ExportException.createForCodec(
+                        IllegalStateException("Hardware encoder silently reverted to 8-bit HEVC at Frame 0"),
+                        ExportException.ERROR_CODE_ENCODING_FORMAT_UNSUPPORTED,
+                        ExportException.CodecInfo(fmt.toString(), true, false, delegate.name)
+                    )
+                }
+            }
+            return fmt
+        }
+    }
+
     private class TurboEncoderFactory(
         private val primaryDelegate: Codec.EncoderFactory,
         private val vbrFallbackDelegate: Codec.EncoderFactory?,
@@ -2029,7 +2365,9 @@ object Media3TurboEngine {
         private val targetVideoBitrateBps: Int,
         private val vbrFallbackBitrateBps: Int,
         private val targetAudioBitrateBps: Int?,
-        private val aacCaps: HardwareAudioEncoderCaps
+        private val aacCaps: HardwareAudioEncoderCaps,
+        private val guardTenBitFrameZero: Boolean = false,
+        private val onFrameZeroTenBitDowngrade: (() -> Unit)? = null
     ) : Codec.EncoderFactory {
 
         private fun prepareVideoFormat(format: Format, bitrateBps: Int): Format {
@@ -2043,6 +2381,12 @@ object Media3TurboEngine {
             return builder.build()
         }
 
+        private fun wrapVideoCodec(codec: Codec): Codec = if (guardTenBitFrameZero) {
+            TenBitGuardedVideoCodec(codec) { onFrameZeroTenBitDowngrade?.invoke() }
+        } else {
+            codec
+        }
+
         override fun createForAudioEncoding(format: Format, logSessionId: LogSessionId?): Codec {
             val adjusted = applySafeAudioFormat(format, targetAudioBitrateBps, aacCaps)
             return primaryDelegate.createForAudioEncoding(adjusted, logSessionId)
@@ -2050,25 +2394,27 @@ object Media3TurboEngine {
 
         override fun createForVideoEncoding(format: Format, logSessionId: LogSessionId?): Codec {
             val primaryFormat = prepareVideoFormat(format, targetVideoBitrateBps)
-            return try {
+            val created = try {
                 primaryDelegate.createForVideoEncoding(primaryFormat, logSessionId)
             } catch (primaryErr: Exception) {
                 if (vbrFallbackDelegate != null) {
                     val vbrFormat = prepareVideoFormat(format, vbrFallbackBitrateBps)
                     try {
-                        return vbrFallbackDelegate.createForVideoEncoding(vbrFormat, logSessionId)
+                        vbrFallbackDelegate.createForVideoEncoding(vbrFormat, logSessionId)
                     } catch (vbrErr: Exception) {
                         if (cleanFallbackDelegate != null) {
-                            return cleanFallbackDelegate.createForVideoEncoding(vbrFormat, logSessionId)
+                            cleanFallbackDelegate.createForVideoEncoding(vbrFormat, logSessionId)
+                        } else {
+                            throw vbrErr
                         }
-                        throw vbrErr
                     }
+                } else if (cleanFallbackDelegate != null) {
+                    cleanFallbackDelegate.createForVideoEncoding(primaryFormat, logSessionId)
+                } else {
+                    throw primaryErr
                 }
-                if (cleanFallbackDelegate != null) {
-                    return cleanFallbackDelegate.createForVideoEncoding(primaryFormat, logSessionId)
-                }
-                throw primaryErr
             }
+            return wrapVideoCodec(created)
         }
 
         override fun audioNeedsEncoding(): Boolean = primaryDelegate.audioNeedsEncoding()

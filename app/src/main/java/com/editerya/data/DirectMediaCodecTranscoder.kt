@@ -462,12 +462,15 @@ data class DirectTranscodeRequest(
     val hdrEncoderName: String? = null,
     val highestAvcHighLevel: Int = -1,
     val highestHevcMainLevel: Int = -1,
+    val highestHevc10Level: Int = -1,
+    val highestHevc10HdrLevel: Int = -1,
     val vbrFallbackBitrateBps: Int = videoBitrateBps,
     val sourceColorPrimaries: String? = null,
     val sourceColorTransfer: String? = null,
     val sourceColorSpace: String? = null,
     val sourceColorRange: String? = null,
-    val sourceIsHighBitDepth: Boolean = false
+    val sourceIsHighBitDepth: Boolean = false,
+    val reportCompletionAs100: Boolean = true
 )
 
 /**
@@ -726,6 +729,8 @@ internal object DirectMediaCodecTranscoder {
                 inputIsHdr = inputIsHdr,
                 highestAvcHighLevel = request.highestAvcHighLevel,
                 highestHevcMainLevel = request.highestHevcMainLevel,
+                highestHevc10Level = request.highestHevc10Level,
+                highestHevc10HdrLevel = request.highestHevc10HdrLevel,
                 vbrFallbackBitrateBps = request.vbrFallbackBitrateBps
             )
             videoEncoder = encoder
@@ -850,6 +855,8 @@ internal object DirectMediaCodecTranscoder {
                 }
             }
 
+            var tenBitDowngradedAtFrameZero = false
+
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) {
                     encoder.signalEndOfInputStream()
@@ -868,6 +875,15 @@ internal object DirectMediaCodecTranscoder {
                         encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
                                 val outVideoFormat = encoder.outputFormat
+                                // Fail fast at Frame 0 (~15ms, 0%) if an OEM hardware encoder silently
+                                // reverted to 8-bit HEVCProfileMain instead of wasting a full 0%->100% pass.
+                                if (wants10BitHevc &&
+                                    Media3TurboEngine.evaluateExtractorTenBitFormat(outVideoFormat) == false
+                                ) {
+                                    tenBitDowngradedAtFrameZero = true
+                                    encoderDone = true
+                                    break
+                                }
                                 if (wants10BitHevc || !inputIsHdr) {
                                     backfillMuxerColorMetadata(
                                         muxerFormat = outVideoFormat,
@@ -1018,6 +1034,18 @@ internal object DirectMediaCodecTranscoder {
                 }
             }
 
+            if (tenBitDowngradedAtFrameZero) {
+                return Media3TurboResult(
+                    success = false,
+                    cancelled = false,
+                    isUnsupportedFormat = false,
+                    errorCodeName = "ERROR_CODE_10BIT_NOT_PRESERVED",
+                    errorDetail = "Hardware encoder silently reverted to 8-bit HEVC at Frame 0",
+                    elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0,
+                    outputIs10Bit = false
+                )
+            }
+
             if (cancelFlag.get()) {
                 return Media3TurboResult(
                     success = false,
@@ -1055,7 +1083,7 @@ internal object DirectMediaCodecTranscoder {
             }
 
             val elapsedSec = (SystemClock.elapsedRealtime() - startUptimeMs) / 1000.0
-            onProgress(100, elapsedSec, request.effectiveDurationSec)
+            onProgress(if (request.reportCompletionAs100) 100 else 99, elapsedSec, request.effectiveDurationSec)
             return Media3TurboResult(
                 success = true,
                 elapsedSec = elapsedSec,
@@ -1237,12 +1265,67 @@ internal object DirectMediaCodecTranscoder {
             }
         }
 
-    private data class TenBitEncoderAttempt(
+    internal data class TenBitEncoderAttempt(
         val withCbr: Boolean,
         val profile: Int,
+        val level: Int?,
         val use10BitEgl: Boolean,
         val useAbgr2101010: Boolean
     )
+
+    internal fun buildTenBitEncoderAttempts(
+        primaryProfile: Int,
+        useCbr: Boolean,
+        allow10BitSurface: Boolean,
+        inputIsHdr: Boolean,
+        highestHevc10Level: Int = -1,
+        highestHevc10HdrLevel: Int = -1
+    ): List<TenBitEncoderAttempt> {
+        val main10Level = highestHevc10Level.takeIf { it > 0 }
+        val primaryLevel = if (primaryProfile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10) {
+            highestHevc10HdrLevel.takeIf { it > 0 } ?: main10Level
+        } else {
+            main10Level
+        }
+        val main10Profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+
+        fun MutableList<TenBitEncoderAttempt>.addWithLevelFallback(
+            cbr: Boolean,
+            profile: Int,
+            level: Int?,
+            use10BitEgl: Boolean,
+            useAbgr2101010: Boolean
+        ) {
+            if (level != null) {
+                add(TenBitEncoderAttempt(cbr, profile, level, use10BitEgl, useAbgr2101010))
+            }
+            add(TenBitEncoderAttempt(cbr, profile, null, use10BitEgl, useAbgr2101010))
+        }
+
+        return buildList {
+            if (allow10BitSurface) {
+                // Try true 10-bit surface format (COLOR_Format32bitABGR2101010) first on API 33+,
+                // pairing KEY_PROFILE with highest supported KEY_LEVEL so C2 HALs never reject
+                // {Main10, defaultLevel} on 4K and silently revert to 8-bit HEVCProfileMain.
+                if (useCbr) addWithLevelFallback(true, primaryProfile, primaryLevel, use10BitEgl = true, useAbgr2101010 = true)
+                addWithLevelFallback(false, primaryProfile, primaryLevel, use10BitEgl = true, useAbgr2101010 = true)
+                if (primaryProfile != main10Profile) {
+                    addWithLevelFallback(false, main10Profile, main10Level, use10BitEgl = true, useAbgr2101010 = true)
+                }
+                // Automatic COLOR_FormatSurface fallback with 10-bit RGBA1010102 EGL if OEM codec rejects ABGR2101010
+                if (useCbr) addWithLevelFallback(true, primaryProfile, primaryLevel, use10BitEgl = true, useAbgr2101010 = false)
+                addWithLevelFallback(false, primaryProfile, primaryLevel, use10BitEgl = true, useAbgr2101010 = false)
+                if (primaryProfile != main10Profile) {
+                    addWithLevelFallback(false, main10Profile, main10Level, use10BitEgl = true, useAbgr2101010 = false)
+                }
+            }
+            // For 10-bit SDR sources on older devices without 10-bit surface support, try Main10 + standard Surface
+            if (!inputIsHdr) {
+                if (useCbr) addWithLevelFallback(true, main10Profile, main10Level, use10BitEgl = false, useAbgr2101010 = false)
+                addWithLevelFallback(false, main10Profile, main10Level, use10BitEgl = false, useAbgr2101010 = false)
+            }
+        }.distinct()
+    }
 
     private fun createAndConfigureVideoEncoder(
         videoMime: String,
@@ -1259,6 +1342,8 @@ internal object DirectMediaCodecTranscoder {
         inputIsHdr: Boolean,
         highestAvcHighLevel: Int = -1,
         highestHevcMainLevel: Int = -1,
+        highestHevc10Level: Int = -1,
+        highestHevc10HdrLevel: Int = -1,
         vbrFallbackBitrateBps: Int = bitrateBps
     ): Triple<MediaCodec, Surface, Boolean> {
         fun buildFormat(
@@ -1299,27 +1384,14 @@ internal object DirectMediaCodecTranscoder {
             } else {
                 MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
             }
-            val attempts = buildList {
-                if (allow10BitSurface) {
-                    // Try true 10-bit surface format (COLOR_Format32bitABGR2101010) first on API 33+
-                    if (useCbr) add(TenBitEncoderAttempt(true, primaryProfile, use10BitEgl = true, useAbgr2101010 = true))
-                    add(TenBitEncoderAttempt(false, primaryProfile, use10BitEgl = true, useAbgr2101010 = true))
-                    if (primaryProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10) {
-                        add(TenBitEncoderAttempt(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = true, useAbgr2101010 = true))
-                    }
-                    // Automatic COLOR_FormatSurface fallback with 10-bit RGBA1010102 EGL if OEM codec rejects ABGR2101010
-                    if (useCbr) add(TenBitEncoderAttempt(true, primaryProfile, use10BitEgl = true, useAbgr2101010 = false))
-                    add(TenBitEncoderAttempt(false, primaryProfile, use10BitEgl = true, useAbgr2101010 = false))
-                    if (primaryProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10) {
-                        add(TenBitEncoderAttempt(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = true, useAbgr2101010 = false))
-                    }
-                }
-                // For 10-bit SDR sources on older devices without 10-bit surface support, try Main10 + standard Surface
-                if (!inputIsHdr) {
-                    if (useCbr) add(TenBitEncoderAttempt(true, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = false, useAbgr2101010 = false))
-                    add(TenBitEncoderAttempt(false, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, use10BitEgl = false, useAbgr2101010 = false))
-                }
-            }.distinct()
+            val attempts = buildTenBitEncoderAttempts(
+                primaryProfile = primaryProfile,
+                useCbr = useCbr,
+                allow10BitSurface = allow10BitSurface,
+                inputIsHdr = inputIsHdr,
+                highestHevc10Level = highestHevc10Level,
+                highestHevc10HdrLevel = highestHevc10HdrLevel
+            )
             var lastErr: Throwable? = null
             for (attempt in attempts) {
                 val codec = openCodec()
@@ -1328,7 +1400,7 @@ internal object DirectMediaCodecTranscoder {
                         buildFormat(
                             withCbr = attempt.withCbr,
                             profile = attempt.profile,
-                            level = null,
+                            level = attempt.level,
                             useAbgr2101010 = attempt.useAbgr2101010
                         ),
                         null,
