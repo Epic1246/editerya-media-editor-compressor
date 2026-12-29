@@ -21,6 +21,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 // Realistic Variation 1 ("Altın Sedir · Oyma Yaka & Parlak Grafit · İkon Master") palette
@@ -75,7 +76,7 @@ private val PencilGraphite = Color(0xFF24150E)
  * for section headers (`Target Size`, `Trim Video`, `More Tools`).
  * Matches Editerya's launcher icon with multi-stop 3-facet golden-cedar lacquer gradients, a
  * 3-arch scalloped wood collar, cedar wood-grain fibers, a crimped brushed-brass ferrule,
- * a glossy graphite point with specular glint, and a soft paper shadow at a `14°` italic slant.
+ * a glossy graphite point with specular glint, and a soft paper shadow at a `38°` editorial slant.
  */
 @Composable
 fun EditorialSectionPencilAccent(
@@ -91,9 +92,9 @@ fun EditorialSectionPencilAccent(
     val eraserSheenPath = remember { Path() }
 
     Canvas(
-        modifier = modifier.size(width = 15.dp, height = 23.dp)
+        modifier = modifier.size(width = 18.dp, height = 23.dp)
     ) {
-        val sx = size.width / 22f
+        val sx = size.width / 26f
         val sy = size.height / 33f
         val unit = (sx + sy) * 0.5f
 
@@ -125,8 +126,8 @@ fun EditorialSectionPencilAccent(
 
         // 0. Soft offset cast shadow on Cream paper
         withTransform({
-            translate(left = 1.15f * sx, top = 0.95f * sy)
-            rotate(degrees = 14f, pivot = Offset(10f * sx, 16f * sy))
+            translate(left = 2.65f * sx, top = 1.85f * sy)
+            rotate(degrees = 38f, pivot = Offset(10f * sx, 16f * sy))
         }) {
             shadowPath.reset()
             shadowPath.moveTo(left + 0.2f * sx, yEraseTop + 1.7f * sy)
@@ -143,8 +144,8 @@ fun EditorialSectionPencilAccent(
         }
 
         withTransform({
-            translate(left = 0.9f * sx, top = 0.3f * sy)
-            rotate(degrees = 14f, pivot = Offset(10f * sx, 16f * sy))
+            translate(left = 2.2f * sx, top = 1.2f * sy)
+            rotate(degrees = 38f, pivot = Offset(10f * sx, 16f * sy))
         }) {
             // 1. Shaved cedar wood cone (drawn behind the scalloped lacquer collar)
             conePath.reset()
@@ -502,3 +503,73 @@ fun EditorialPencilInfoIcon(
         drawPath(path = graphitePath, color = PencilGraphite)
     }
 }
+
+/**
+ * Aesthetic single-tint diagonal pencil silhouette ("V1 · Klasik Diyagonal Kesik")
+ * used inside option chips, recommended badges, and selected keyframe / trim boxes
+ * in place of star (`★`) markers. Stays razor-sharp down to `10.dp–15.dp`.
+ */
+@Composable
+fun EditorialPencilSilhouetteBadge(
+    modifier: Modifier = Modifier,
+    size: Dp = 12.dp,
+    tint: Color = MaterialTheme.colorScheme.primary,
+    contentDescription: String? = null
+) {
+    val eraserPath = remember { Path() }
+    val tipPath = remember { Path() }
+
+    val semanticsModifier = if (contentDescription != null) {
+        modifier
+            .size(size)
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Image
+            }
+    } else {
+        modifier.size(size)
+    }
+
+    Canvas(modifier = semanticsModifier) {
+        val s = minOf(this.size.width, this.size.height) / 24f
+
+        withTransform({
+            rotate(degrees = 42f, pivot = Offset(12f * s, 12f * s))
+        }) {
+            // 1. Rounded eraser cap
+            eraserPath.reset()
+            eraserPath.moveTo(9.1f * s, 3.4f * s)
+            eraserPath.cubicTo(
+                9.1f * s, 2.05f * s,
+                10.2f * s, 1.2f * s,
+                12.0f * s, 1.2f * s
+            )
+            eraserPath.cubicTo(
+                13.8f * s, 1.2f * s,
+                14.9f * s, 2.05f * s,
+                14.9f * s, 3.4f * s
+            )
+            eraserPath.lineTo(14.9f * s, 5.1f * s)
+            eraserPath.lineTo(9.1f * s, 5.1f * s)
+            eraserPath.close()
+            drawPath(path = eraserPath, color = tint)
+
+            // 2. Solid barrel below crisp ferrule negative-space gap
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(9.1f * s, 6.8f * s),
+                size = Size(5.8f * s, 10.4f * s),
+                cornerRadius = CornerRadius(0.5f * s, 0.5f * s)
+            )
+
+            // 3. Sharp tapered tip below micro collar cut
+            tipPath.reset()
+            tipPath.moveTo(9.25f * s, 18.6f * s)
+            tipPath.lineTo(14.75f * s, 18.6f * s)
+            tipPath.lineTo(12.0f * s, 23.1f * s)
+            tipPath.close()
+            drawPath(path = tipPath, color = tint)
+        }
+    }
+}
+

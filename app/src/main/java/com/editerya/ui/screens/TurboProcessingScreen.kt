@@ -113,6 +113,7 @@ import com.editerya.domain.Media3CompatibilityAdvisor
 import com.editerya.domain.TurboRecoveryStep
 import com.editerya.service.CpuPerformanceBooster
 import com.editerya.ui.components.AutoFitSingleLineText
+import com.editerya.ui.components.EditorialPencilSilhouetteBadge
 import com.editerya.ui.theme.LocalExtendedColors
 import com.editerya.ui.theme.MonoCodeStyle
 import com.editerya.ui.theme.MonoLabelStyle
@@ -651,15 +652,24 @@ fun TurboProcessingScreen(
                             }
                         }
                     }
-                    Text(
-                        text = strings.turboAudioConvertSourceHint(
-                            failedState.sourceAudioBitrateKbps,
-                            failedState.isLosslessSourceAudio,
-                            failedState.recommendedAudioBitrateKbps
-                        ),
-                        style = MonoLabelStyle.copy(fontSize = 11.sp),
-                        color = MaterialTheme.colorScheme.secondary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        EditorialPencilSilhouetteBadge(
+                            size = 11.dp,
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                        Text(
+                            text = strings.turboAudioConvertSourceHint(
+                                failedState.sourceAudioBitrateKbps,
+                                failedState.isLosslessSourceAudio,
+                                failedState.recommendedAudioBitrateKbps
+                            ),
+                            style = MonoLabelStyle.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -667,14 +677,30 @@ fun TurboProcessingScreen(
                         audioRecoveryChoices.forEach { kbps ->
                             val kbpsStr = kbps.toString()
                             val isSelected = recoveryAudioInput.trim().replace("k", "", ignoreCase = true) == kbpsStr
+                            val isRecommended = kbps == failedState.recommendedAudioBitrateKbps
                             FilterChip(
                                 selected = isSelected,
                                 onClick = { recoveryAudioInput = kbpsStr },
                                 label = {
-                                    Text(
-                                        text = if (kbps == failedState.recommendedAudioBitrateKbps) "${kbpsStr}k ★" else "${kbpsStr}k",
-                                        style = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold)
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text(
+                                            text = "${kbpsStr}k",
+                                            style = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        if (isRecommended) {
+                                            EditorialPencilSilhouetteBadge(
+                                                size = 11.dp,
+                                                tint = if (isSelected) {
+                                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        }
+                                    }
                                 },
                                 modifier = Modifier.testTag("turbo_audio_kbps_$kbpsStr"),
                                 colors = FilterChipDefaults.filterChipColors(

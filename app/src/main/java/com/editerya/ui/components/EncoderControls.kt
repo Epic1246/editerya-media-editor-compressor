@@ -503,10 +503,11 @@ fun PresetSection(
             PresetOption.entries.forEach { preset ->
                 val isRec = preset == recommendedPreset
                 AlignedOptionChip(
-                    label = if (isRec) "${preset.label} ★" else preset.label,
+                    label = preset.label,
                     selected = preset == selectedPreset,
                     onClick = { onSelectPreset(preset) },
                     useSecondarySelection = false,
+                    isRecommended = isRec,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("preset_${preset.value}")
@@ -661,12 +662,13 @@ fun AudioBitrateSection(
                         val presetStr = presetKbps.toString()
                         val selected = bitrateInput.trim().replace("k", "", ignoreCase = true) == presetStr
                         AlignedOptionChip(
-                            label = if (presetKbps == effectiveDefaultKbps) "${presetStr}k ★" else "${presetStr}k",
+                            label = "${presetStr}k",
                             selected = selected,
                             onClick = { onBitrateChange(presetStr) },
                             useSecondarySelection = true,
                             horizontalPadding = audioChipHorizontalPad,
                             minFontSize = 9.5.sp,
+                            isRecommended = (presetKbps == effectiveDefaultKbps),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("audio_kbps_$presetStr")
@@ -734,7 +736,8 @@ private fun AlignedOptionChip(
     useSecondarySelection: Boolean,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 8.dp,
-    minFontSize: TextUnit = 10.sp
+    minFontSize: TextUnit = 10.sp,
+    isRecommended: Boolean = false
 ) {
     val containerColor = when {
         selected && useSecondarySelection -> MaterialTheme.colorScheme.secondaryContainer
@@ -765,11 +768,12 @@ private fun AlignedOptionChip(
             color = borderColor
         )
     ) {
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = horizontalPadding, vertical = 8.dp),
-            contentAlignment = Alignment.Center
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
         ) {
             AutoFitSingleLineText(
                 text = label,
@@ -779,8 +783,15 @@ private fun AlignedOptionChip(
                 ),
                 color = labelColor,
                 minFontSize = minFontSize,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            if (isRecommended) {
+                EditorialPencilSilhouetteBadge(
+                    size = 11.5.dp,
+                    tint = labelColor
+                )
+            }
         }
     }
 }
