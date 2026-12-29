@@ -286,11 +286,21 @@ def patch_function_android(root: Path) -> None:
             count=1,
         )
 
+    # 8. Guarantee APP_STL=c++_shared when optional Vulkan + glslang + libplacebo is enabled
+    #    (consistent with zimg.pc and x265 so libc++_shared.so is always bundled in the AAR).
+    if "FFMPEGKIT_ENABLE_LIBPLACEBO" not in updated and "CUSTOM_LIBRARY_USES_CPP" in updated:
+        updated = re.sub(
+            r'(\[\[\s+-n\s+\$\{CUSTOM_LIBRARY_USES_CPP\}\s+\]\])',
+            r'\1 || [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO:-0}" == "1" ]]',
+            updated,
+            count=1,
+        )
+
     if updated != original:
         target.write_text(updated, encoding="utf-8")
         print(
             f"[patch] OK: Patched {target.relative_to(root)} "
-            "(-O3, -Wl,--lto-O3, clean LTO CFLAGS, zero-PLT on both APP_LDFLAGS & arm64 LDFLAGS, Clang 21 compat, CC_FOR_BUILD)"
+            "(-O3, -Wl,--lto-O3, clean LTO CFLAGS, zero-PLT on both APP_LDFLAGS & arm64 LDFLAGS, Clang 21 compat, CC_FOR_BUILD, libplacebo STL guard)"
         )
     else:
         print(f"[patch] INFO: {target.relative_to(root)} already up to date.")
@@ -364,6 +374,47 @@ def patch_ffmpeg_script(root: Path) -> None:
         else:
             print(f"[patch] WARN: Could not locate ./configure in {target.relative_to(root)}")
 
+    # Optional Vulkan-Headers + glslang + libplacebo wiring (active ONLY when FFMPEGKIT_ENABLE_LIBPLACEBO=1).
+    # Placed right before `export CFLAGS="${HIGH_PRIORITY_INCLUDES} ${CFLAGS}"` so vulkan.pc's newer
+    # Vulkan-Headers (>= 1.4.337) shadow NDK r27d's older sysroot vulkan_core.h (1.3.275).
+    lp_marker = "# FFMPEG-OPTIONAL-VULKAN-LIBPLACEBO"
+    if lp_marker not in updated:
+        lp_hook = (
+            f"\n{lp_marker}\n"
+            'if [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO:-0}" == "1" ]] && [[ "${ARCH:-}" == "arm64-v8a" || "${FFMPEG_KIT_ARCH:-}" == "arm64-v8a" ]]; then\n'
+            '  if ! "${HOST_PKG_CONFIG_PATH:-pkg-config}" --exists vulkan; then\n'
+            '    echo "[ffmpeg] ERROR: FFMPEGKIT_ENABLE_LIBPLACEBO=1 but vulkan.pc not found in PKG_CONFIG_LIBDIR=${PKG_CONFIG_LIBDIR:-}" >&2\n'
+            '    exit 1\n'
+            '  fi\n'
+            '  if ! "${HOST_PKG_CONFIG_PATH:-pkg-config}" --exists libplacebo; then\n'
+            '    echo "[ffmpeg] ERROR: FFMPEGKIT_ENABLE_LIBPLACEBO=1 but libplacebo.pc not found in PKG_CONFIG_LIBDIR=${PKG_CONFIG_LIBDIR:-}" >&2\n'
+            '    exit 1\n'
+            '  fi\n'
+            '  VK_PC_CFLAGS="$("${HOST_PKG_CONFIG_PATH:-pkg-config}" --cflags vulkan 2>>"${BASEDIR}"/build.log)"\n'
+            '  LP_PC_CFLAGS="$("${HOST_PKG_CONFIG_PATH:-pkg-config}" --cflags libplacebo 2>>"${BASEDIR}"/build.log)"\n'
+            '  LP_PC_LIBS="$("${HOST_PKG_CONFIG_PATH:-pkg-config}" --libs --static libplacebo 2>>"${BASEDIR}"/build.log)"\n'
+            '  HIGH_PRIORITY_INCLUDES+=" ${VK_PC_CFLAGS}"\n'
+            '  CFLAGS+=" ${LP_PC_CFLAGS}"\n'
+            '  LDFLAGS+=" ${LP_PC_LIBS}"\n'
+            '  CONFIGURE_POSTFIX+=" --enable-vulkan --enable-libplacebo"\n'
+            '  echo "[ffmpeg] Enabled optional Vulkan + libplacebo: VK=${VK_PC_CFLAGS} | LP_CFLAGS=${LP_PC_CFLAGS} | LP_LIBS=${LP_PC_LIBS}" 1>>"${BASEDIR}"/build.log 2>&1\n'
+            'fi\n'
+        )
+        cflags_export_match = re.search(
+            r'^[ \t]*export[ \t]+CFLAGS="\$\{HIGH_PRIORITY_INCLUDES\}[ \t]+\$\{CFLAGS\}"',
+            updated,
+            flags=re.MULTILINE,
+        )
+        if cflags_export_match:
+            updated = (
+                updated[: cflags_export_match.start()]
+                + lp_hook
+                + "\n"
+                + updated[cflags_export_match.start() :]
+            )
+        else:
+            print(f"[patch] WARN: Could not locate HIGH_PRIORITY_INCLUDES export in {target.relative_to(root)}")
+
     # Inject post-configure & post-compile verification logging (visible in CI stdout!)
     diag_marker = "# FFmpeg-ARM64-CONFIG-VERIFY"
     if diag_marker not in updated:
@@ -373,7 +424,15 @@ def patch_ffmpeg_script(root: Path) -> None:
             '  echo "[ffmpeg-verify] === ffbuild/config.mak summary ==="\n'
             '  grep -E "^(CC_IDENT|CC|AS|ARCH|CFLAGS|LDFLAGS|ASFLAGS|SHFLAGS)=" ffbuild/config.mak || true\n'
             '  echo "[ffmpeg-verify] === config.h SIMD/OPT flags ==="\n'
-            '  grep -E "^#define (HAVE_ARMV8|HAVE_NEON|HAVE_DOTPROD|HAVE_I8MM|HAVE_ASM|HAVE_INLINE_ASM|CONFIG_SMALL|CONFIG_OPTIMIZATIONS|HAVE_GETAUXVAL) " config.h || true\n'
+            '  grep -E "^#define (HAVE_ARMV8|HAVE_NEON|HAVE_DOTPROD|HAVE_I8MM|HAVE_ASM|HAVE_INLINE_ASM|CONFIG_SMALL|CONFIG_OPTIMIZATIONS|HAVE_GETAUXVAL|CONFIG_VULKAN|CONFIG_VULKAN_1_4|CONFIG_LIBPLACEBO) " config.h || true\n'
+            '  if [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO:-0}" == "1" ]]; then\n'
+            '    echo "[ffmpeg-verify] === Vulkan / libplacebo component flags ==="\n'
+            '    grep -E "^#define (CONFIG_VULKAN|CONFIG_VULKAN_1_4|CONFIG_LIBPLACEBO|CONFIG_LIBPLACEBO_FILTER) " config.h config_components.h 2>/dev/null || true\n'
+            '    if ! grep -qE "^#define CONFIG_LIBPLACEBO_FILTER 1$" config.h config_components.h 2>/dev/null; then\n'
+            '      echo "[ffmpeg-verify] ERROR: FFMPEGKIT_ENABLE_LIBPLACEBO=1 but CONFIG_LIBPLACEBO_FILTER is not enabled after ./configure!" >&2\n'
+            '      exit 1\n'
+            '    fi\n'
+            '  fi\n'
             'fi\n'
         )
         # Insert right after configure's exit-code check
@@ -398,7 +457,7 @@ def patch_ffmpeg_script(root: Path) -> None:
         target.write_text(updated, encoding="utf-8")
         print(
             f"[patch] OK: Patched {target.relative_to(root)} "
-            "(fixed dotprod/i8mm probe, explicit --as/--optflags/--extra-cflags/--extra-ldflags/-Wl,--lto-O3, config/object verify)"
+            "(fixed dotprod/i8mm probe, explicit --as/--optflags/--extra-cflags/--extra-ldflags/-Wl,--lto-O3, optional Vulkan+libplacebo, config/object verify)"
         )
     else:
         print(f"[patch] INFO: No changes needed for {target.relative_to(root)}")
@@ -845,12 +904,74 @@ def patch_fribidi_script(root: Path) -> None:
         print(f"[patch] OK: Patched {target.relative_to(root)} (Nix HOST_CC CC_FOR_BUILD for gen.tab)")
 
 
+def patch_main_android_for_libplacebo(root: Path, stack_script_path: Path) -> None:
+    """
+    Copies build_libplacebo_stack_android.sh into ffmpeg-kit-next/scripts/android/ and hooks
+    scripts/main-android.sh right before ffmpeg.sh so the Vulkan-Headers + glslang + libplacebo
+    static stack builds inside Nix with the active NDK (including automatic NDK fallback rebuilds)
+    ONLY when FFMPEGKIT_ENABLE_LIBPLACEBO=1 on arm64-v8a.
+    """
+    if not stack_script_path.is_file():
+        print(f"[patch] WARN: libplacebo stack script not found at {stack_script_path}, skipping main-android.sh hook.")
+        return
+
+    dest_script = root / "scripts" / "android" / "build_libplacebo_stack_android.sh"
+    dest_script.parent.mkdir(parents=True, exist_ok=True)
+    dest_script.write_text(stack_script_path.read_text(encoding="utf-8"), encoding="utf-8")
+    dest_script.chmod(0o755)
+
+    target = find_first(root, "scripts/main-android.sh", "main-android.sh")
+    if target is None:
+        print("[patch] WARN: scripts/main-android.sh not found, skipping libplacebo stack hook.")
+        return
+
+    original = target.read_text(encoding="utf-8", errors="replace")
+    updated = original
+
+    marker = "# FFMPEGKIT-OPTIONAL-LIBPLACEBO-STACK"
+    if marker not in updated:
+        hook = (
+            f"\n{marker}\n"
+            'if [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO:-0}" == "1" ]] && [[ "${ARCH:-}" == "arm64-v8a" ]]; then\n'
+            '  echo -n "libplacebo-stack: "\n'
+            '  export ANDROID_SYSROOT="${ANDROID_TOOLCHAIN}/sysroot"\n'
+            '  export INSTALL_PKG_CONFIG_DIR="${LIB_INSTALL_BASE}/pkgconfig"\n'
+            '  export HOST="$(get_host)"\n'
+            '  bash "${BASEDIR}/scripts/android/build_libplacebo_stack_android.sh" 1>>"${BASEDIR}"/build.log 2>&1\n'
+            '  RC=$?\n'
+            '  if [ $RC -eq 0 ]; then\n'
+            '    echo "ok"\n'
+            '  else\n'
+            '    exit 1\n'
+            '  fi\n'
+            'fi\n\n'
+        )
+        m = re.search(r'^[ \t]*if \[\[ \$\{SKIP_ffmpeg\} -ne 1 \]\]; then\b', updated, flags=re.MULTILINE)
+        if m is None:
+            m = re.search(r'^[ \t]*source[ \t]+"?\$\{BASEDIR\}"?/scripts/android/ffmpeg\.sh\b', updated, flags=re.MULTILINE)
+        if m:
+            updated = updated[: m.start()] + hook + updated[m.start() :]
+        else:
+            print(f"[patch] WARN: Could not locate ffmpeg.sh invocation in {target.relative_to(root)}")
+
+    if updated != original:
+        target.write_text(updated, encoding="utf-8")
+        print(f"[patch] OK: Hooked optional libplacebo stack build into {target.relative_to(root)}")
+    else:
+        print(f"[patch] INFO: {target.relative_to(root)} already has optional libplacebo stack hook.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Patch arthenica/ffmpeg-kit-next for ARM64-O3 LTO-O3 zero-PLT + runtime-dispatched SIMD."
     )
     parser.add_argument("--repo", type=Path, help="Path to cloned arthenica/ffmpeg-kit-next repo")
     parser.add_argument("--inspect-x265", type=Path, help="Inspect x265 source/build dir and print safe CMake flags")
+    parser.add_argument(
+        "--libplacebo-stack-script",
+        type=Path,
+        help="Path to build_libplacebo_stack_android.sh (defaults to sibling script)",
+    )
     args = parser.parse_args()
 
     if args.inspect_x265 is not None:
@@ -862,8 +983,10 @@ def main() -> int:
         return 1
 
     self_path = Path(__file__).resolve()
+    stack_script = (args.libplacebo_stack_script or (self_path.parent / "build_libplacebo_stack_android.sh")).resolve()
     patch_android_sh(args.repo)
     patch_function_android(args.repo)
+    patch_main_android_for_libplacebo(args.repo, stack_script)
     patch_ffmpeg_script(args.repo)
     patch_ffkitsaf_protocol(args.repo)
     patch_dav1d_script(args.repo)
