@@ -100,6 +100,7 @@ import com.editerya.ui.components.AudioBitrateSection
 import com.editerya.ui.components.AutoFitSingleLineText
 import com.editerya.ui.components.CodecAndBitDepthSection
 import com.editerya.ui.components.ConfigSectionCard
+import com.editerya.ui.components.EditorialPencilSilhouetteBadge
 import com.editerya.ui.components.FpsAndResolutionSection
 import com.editerya.ui.components.OutputAndCommandPreviewCard
 import com.editerya.ui.components.PresetSection
@@ -1512,20 +1513,34 @@ private fun RemuxFormatPickerCard(
                                         maxLines = 1
                                     )
                                     if (fmt.isRecommended) {
+                                        val badgeContentColor = if (selected) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        }
                                         Surface(
                                             shape = RoundedCornerShape(5.dp),
                                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer
                                         ) {
-                                            Text(
-                                                text = "★ ${strings.remuxRecommendedTag}",
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                ),
-                                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
-                                                maxLines = 1,
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.5.dp)
+                                            ) {
+                                                EditorialPencilSilhouetteBadge(
+                                                    size = 9.dp,
+                                                    tint = badgeContentColor
+                                                )
+                                                Text(
+                                                    text = strings.remuxRecommendedTag,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    ),
+                                                    color = badgeContentColor,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
                                 }

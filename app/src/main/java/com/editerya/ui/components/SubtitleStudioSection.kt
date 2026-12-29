@@ -3268,20 +3268,35 @@ fun SubtitleFontAndSizeSection(
                             color = if (selected) MaterialTheme.colorScheme.primary else extColors.subtleBorder
                         )
                     ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
-                            contentAlignment = Alignment.Center
+                        val contentColor = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
                         ) {
                             Text(
-                                text = sizeOpt.localizedLabel(strings) + if (sizeOpt.isRecommended) " ★" else "",
+                                text = sizeOpt.localizedLabel(strings),
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontSize = 11.5.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                 ),
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                color = contentColor,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
+                            if (sizeOpt.isRecommended) {
+                                EditorialPencilSilhouetteBadge(
+                                    size = 11.dp,
+                                    tint = contentColor
+                                )
+                            }
                         }
                     }
                 }

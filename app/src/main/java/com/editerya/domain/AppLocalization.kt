@@ -1196,9 +1196,9 @@ object TurkishStrings : AppStrings {
     override val turboAudioConvertBitrateLabel = "Ses Kalitesi (AAC)"
     override val turboAudioConvertSourceHint: (Int?, Boolean, Int) -> String = { src, isLossless, rec ->
         when {
-            isLossless -> "Kaynak ses kayıpsız · Kaynak kalitesi: ${rec}k (★)"
-            src != null -> "Kaynak ses: ${src}k · Kaynağa uygun üst kalite: ${rec}k (★)"
-            else -> "Kaynak için önerilen üst kalite: ${rec}k (★)"
+            isLossless -> "Kaynak ses kayıpsız · Kaynak kalitesi: ${rec}k"
+            src != null -> "Kaynak ses: ${src}k · Kaynağa uygun üst kalite: ${rec}k"
+            else -> "Kaynak için önerilen üst kalite: ${rec}k"
         }
     }
     override val turboAudioConvertPromptYes = "Sesi Dönüştür & Dene"
@@ -1901,9 +1901,9 @@ object EnglishStrings : AppStrings {
     override val turboAudioConvertBitrateLabel = "Audio Quality (AAC)"
     override val turboAudioConvertSourceHint: (Int?, Boolean, Int) -> String = { src, isLossless, rec ->
         when {
-            isLossless -> "Lossless source audio · Full-fidelity tier: ${rec}k (★)"
-            src != null -> "Source audio: ${src}k · Source-matched ceiling: ${rec}k (★)"
-            else -> "Recommended high-quality tier: ${rec}k (★)"
+            isLossless -> "Lossless source audio · Full-fidelity tier: ${rec}k"
+            src != null -> "Source audio: ${src}k · Source-matched ceiling: ${rec}k"
+            else -> "Recommended high-quality tier: ${rec}k"
         }
     }
     override val turboAudioConvertPromptYes = "Convert Audio & Retry"

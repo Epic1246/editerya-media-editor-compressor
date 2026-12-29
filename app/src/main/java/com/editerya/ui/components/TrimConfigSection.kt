@@ -34,7 +34,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
@@ -1381,11 +1380,9 @@ fun TrimTimeAndKeyframeSection(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.Star,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(15.dp)
+                        EditorialPencilSilhouetteBadge(
+                            size = 15.dp,
+                            tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(Modifier.width(6.dp))
                         val startLabel = if (isActivelyScrubbing) {
@@ -1896,11 +1893,10 @@ private fun KeyframeGridBlock(
                                 horizontalArrangement = Arrangement.Center
                             ) {
                                 if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Star,
-                                        contentDescription = strings.selectedKeyframeCd,
+                                    EditorialPencilSilhouetteBadge(
+                                        size = 12.dp,
                                         tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(12.dp)
+                                        contentDescription = strings.selectedKeyframeCd
                                     )
                                     Spacer(Modifier.width(3.dp))
                                 }
