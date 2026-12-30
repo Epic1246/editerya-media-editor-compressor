@@ -9,6 +9,9 @@ Editerya Media Studio builds on the work of the open-source media, speech, and m
 - **x265** (`https://www.videolan.org/developers/x265.html`) — GPLv2+
 - **libass** (`https://github.com/libass/libass`) — ISC License
 - **zimg (`libzimg`)** (`https://github.com/sekrit-twc/zimg`) — WTFPL
+- **libplacebo (`v7.360.1`)** (`https://github.com/haasn/libplacebo`) — LGPL-2.1-or-later
+- **glslang (`15.4.0`)** (`https://github.com/KhronosGroup/glslang`) — BSD-3-Clause / Apache License 2.0
+- **Vulkan-Headers** (`https://github.com/KhronosGroup/Vulkan-Headers`) — Apache License 2.0 / MIT License
 - **LAME (`libmp3lame`)** — LGPLv2+
 
 ## Android & UI

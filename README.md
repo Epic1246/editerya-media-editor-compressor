@@ -52,7 +52,7 @@
 🛡️ **Zero permissions & 100% offline privacy** — No gallery, storage, or account permissions required; every compression, 10-bit HDR trim, and AI subtitle runs locally on-device with zero cloud uploads, zero ads, and zero tracking (optional offline AI models download straight into private app storage and clean up automatically on uninstall).<br/>
 ✅ **Exact file sizes, first try** — Hit Discord (`20 MB`), WhatsApp (`100 MB`), Gmail (`25 MB`), or custom MB targets with adaptive 2-pass ABR.<br/>
 ✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
-✅ **Intact 10-bit HDR color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata or cleanly tone-map to 8-bit SDR.<br/>
+✅ **Intact 10-bit HDR & wide-gamut color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata, or cleanly convert HDR and wide-gamut SDR to 8-bit BT.709 via Vulkan `libplacebo` (with automatic CPU `zscale` fallback).<br/>
 ✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 surface pipeline with instant FFmpeg fallback.<br/>
 ✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45 curated target languages in-app (powered by the 102-language Tencent Hy-MT3-1.8B model) running completely on your phone.<br/>
 ✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
@@ -63,7 +63,7 @@
 ## Tech Highlights
 
 - **Engine:** `FFmpeg 9.0.2` (`ffmpeg-kit-next`) · `NDK r30 Clang 21` · `-O3` · `LTO-O3` · `Zero-PLT` · `16 KB ELF`
-- **ARM64 SIMD:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `libzimg`
+- **ARM64 SIMD & GPU Color:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `Vulkan` `libplacebo` (`glslang`) · `libzimg`
 - **Isolation:** Headless `:encoder` & `:turbo` processes · Full-core affinity · `256 KB` buffered `ffkitsaf:` · `Scudo` tuning
 - **Hardware:** `DirectMediaCodec` (`RGBA1010102` / `ABGR2101010` 10-bit EGL) · `Media3 Transformer` · H.264 BPP limit advisor
 - **Offline AI:** `Silero VAD` · `Smart-Turn v3.2` · `Qwen3-ASR 0.6B` (Auto-LID) · `Parakeet Ultra 0.6B` · `Balbal-v2-Manas` · `Hy-MT3-1.8B INT8` (`LiteRT-LM`, `prefill_128` batching)
@@ -80,6 +80,7 @@ Editerya is distributed under **GNU GPL-3.0-or-later** (`SPDX-License-Identifier
 | :--- | :--- | :--- |
 | **FFmpeg & `ffmpeg-kit-next`** | Core transcoding, muxing, `ffprobe`, `libass`, `libzimg` | LGPL / GPLv3 |
 | **`libx264` & `libx265`** | H.264 & 10-bit HEVC software encoders | GPLv2+ |
+| **`libplacebo`, `glslang` & `Vulkan-Headers`** | Vulkan GPU HDR→SDR tone-mapping & wide-gamut SDR compression | LGPL-2.1+ / BSD-3 / Apache 2.0 / MIT |
 | **AndroidX Media3 & Jetpack Compose** | Hardware Transformer, ExoPlayer, 120Hz UI | Apache 2.0 |
 | **Sherpa-ONNX & ONNX Runtime** | On-device ASR & VAD inference runtimes | Apache 2.0 / MIT |
 | **Silero VAD & Smart-Turn v3.2** | Voice activity & natural turn segmentation *(optional download)* | MIT / BSD-2 |
