@@ -9,12 +9,14 @@ env:
   BETA_SURUM_BASLIGI: "Editerya v2.4.11 Beta"
   LIBPLACEBO_SURUM_ETIKETI: "v2.4.11-libplacebo-exp"
   LIBPLACEBO_SURUM_BASLIGI: "Editerya v2.4.11 Libplacebo Test"
+  MEDIACODEC_SURUM_ETIKETI: "v2.4.11-mediacodec-exp"
+  MEDIACODEC_SURUM_BASLIGI: "Editerya v2.4.11 MediaCodec Test"
 
 on:
   push:
-    branches: [ "main", "main-test", "libscale" ]
+    branches: [ "main", "main-test", "mediacodec" ]
   pull_request:
-    branches: [ "main", "main-test", "libscale" ]
+    branches: [ "main", "main-test", "mediacodec" ]
   workflow_dispatch:
     inputs:
       rebuild_ffmpeg_aar:
@@ -32,29 +34,34 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Release Kanalini Belirle (main -> Latest / libscale -> Libplacebo Test / main-test -> Beta)
+      - name: Release Kanalini Belirle (main -> Latest / mediacodec -> MediaCodec Test / main-test -> Beta)
         id: release-channel
         run: |
+          # Vulkan + libplacebo AAR destegi tum mevcut ve gelecek dallar icin kalici olarak aktiftir.
+          echo "enable_libplacebo=1" >> "$GITHUB_OUTPUT"
           if [ "${{ github.ref_name }}" = "main" ]; then
             echo "tag=${{ env.SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
             echo "title=${{ env.SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "make_latest=true" >> "$GITHUB_OUTPUT"
-            echo "enable_libplacebo=1" >> "$GITHUB_OUTPUT"
             echo "Aktif kanal: STABLE LATEST (${{ env.SURUM_ETIKETI }})"
+          elif [ "${{ github.ref_name }}" = "mediacodec" ]; then
+            echo "tag=${{ env.MEDIACODEC_SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
+            echo "title=${{ env.MEDIACODEC_SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "Aktif kanal: MEDIACODEC EXPERIMENTAL PRERELEASE (${{ env.MEDIACODEC_SURUM_ETIKETI }})"
           elif [ "${{ github.ref_name }}" = "libscale" ]; then
             echo "tag=${{ env.LIBPLACEBO_SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
             echo "title=${{ env.LIBPLACEBO_SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
-            echo "enable_libplacebo=1" >> "$GITHUB_OUTPUT"
             echo "Aktif kanal: LIBPLACEBO EXPERIMENTAL PRERELEASE (${{ env.LIBPLACEBO_SURUM_ETIKETI }})"
           else
             echo "tag=${{ env.BETA_SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
             echo "title=${{ env.BETA_SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
-            echo "enable_libplacebo=1" >> "$GITHUB_OUTPUT"
             echo "Aktif kanal: BETA PRERELEASE (${{ env.BETA_SURUM_ETIKETI }})"
           fi
 

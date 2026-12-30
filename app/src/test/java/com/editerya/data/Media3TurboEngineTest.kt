@@ -982,6 +982,123 @@ class Media3TurboEngineTest {
         assertTrue(guard10.outputFormat != null)
         assertFalse("10-bit HEVC Frame-0 output must not trigger downgrade", downgraded10)
     }
+
+    @Test
+    fun eightBitH264AndHevc8RouteHdrAndWideGamutToDirectGlslWhilePreservingHardsubDvAndTenBit() {
+        // 1) 8-bit H.264 and 8-bit H.265 (hevc8) -> Direct Tier 1 for PQ, HLG, and 4K wide-gamut BT.2020 SDR
+        for (mode in listOf(
+            ShaderColorMode.HDR_PQ_TO_SDR_BT2390,
+            ShaderColorMode.HDR_HLG_TO_SDR_BT2390,
+            ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
+        )) {
+            assertTrue(
+                "8-bit target with $mode must prefer Direct GLSL Tier 1",
+                Media3TurboEngine.shouldPreferDirectForEightBitColorMapping(
+                    wants10BitHevc = false,
+                    shaderColorMode = mode,
+                    hasHardsubOverlay = false,
+                    isDolbyVision = false
+                )
+            )
+            // Hardsub must stay on Media3 FIRST so GPU subtitle overlay runs
+            assertFalse(
+                Media3TurboEngine.shouldPreferDirectForEightBitColorMapping(
+                    wants10BitHevc = false,
+                    shaderColorMode = mode,
+                    hasHardsubOverlay = true,
+                    isDolbyVision = false
+                )
+            )
+            // Dolby Vision must stay on Media3 FIRST
+            assertFalse(
+                Media3TurboEngine.shouldPreferDirectForEightBitColorMapping(
+                    wants10BitHevc = false,
+                    shaderColorMode = mode,
+                    hasHardsubOverlay = false,
+                    isDolbyVision = true
+                )
+            )
+            // 10-bit HEVC never enters the 8-bit GLSL mapping branch
+            assertFalse(
+                Media3TurboEngine.shouldPreferDirectForEightBitColorMapping(
+                    wants10BitHevc = true,
+                    shaderColorMode = mode,
+                    hasHardsubOverlay = false,
+                    isDolbyVision = false
+                )
+            )
+        }
+
+        // Normal 8-bit SDR (PASSTHROUGH) stays on existing Media3 Tier 1 (0% overhead)
+        assertFalse(
+            Media3TurboEngine.shouldPreferDirectForEightBitColorMapping(
+                wants10BitHevc = false,
+                shaderColorMode = ShaderColorMode.PASSTHROUGH,
+                hasHardsubOverlay = false,
+                isDolbyVision = false
+            )
+        )
+
+        // 2) Media3 fallback hdrMode:
+        //    - 10-bit HEVC ALWAYS keeps HDR_MODE_KEEP_HDR
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR,
+            Media3TurboEngine.resolveMedia3HdrMode(
+                wants10BitHevc = true,
+                isOptimizedAttempt = true,
+                isDolbyVision = false,
+                sdkInt = 35
+            )
+        )
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR,
+            Media3TurboEngine.resolveMedia3HdrMode(
+                wants10BitHevc = true,
+                isOptimizedAttempt = false,
+                isDolbyVision = true,
+                sdkInt = 35
+            )
+        )
+        //    - Non-DV 8-bit (H.264 & hevc8) uses deterministic OPEN_GL tone-mapping across all tiers & API levels
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            Media3TurboEngine.resolveMedia3HdrMode(
+                wants10BitHevc = false,
+                isOptimizedAttempt = true,
+                isDolbyVision = false,
+                sdkInt = 35
+            )
+        )
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            Media3TurboEngine.resolveMedia3HdrMode(
+                wants10BitHevc = false,
+                isOptimizedAttempt = false,
+                isDolbyVision = false,
+                sdkInt = 30
+            )
+        )
+        //    - Dolby Vision 8-bit Tier 1 on API 31+ keeps MEDIACODEC (for hardware DV RPU), Tier 3 uses OPEN_GL
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC,
+            Media3TurboEngine.resolveMedia3HdrMode(
+                wants10BitHevc = false,
+                isOptimizedAttempt = true,
+                isDolbyVision = true,
+                sdkInt = 35
+            )
+        )
+        assertEquals(
+            androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            Media3TurboEngine.resolveMedia3HdrMode(
+                wants10BitHevc = false,
+                isOptimizedAttempt = false,
+                isDolbyVision = true,
+                sdkInt = 35
+            )
+        )
+    }
 }
+
 
 
