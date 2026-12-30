@@ -2997,7 +2997,57 @@ class FfmpegMathTest {
         assertArgPair(zscaleArgs, "-colorspace", "bt709")
         assertArgPair(zscaleArgs, "-color_range", "tv")
 
-        // 2) 4K 10-bit SDR (bt709/unknown/unknown) NEVER triggers libplacebo or zscale tonemap
+        // 2) Normal SDR sources (8-bit 1080p/4K, 1080p 10-bit BT.709, 4K 10-bit explicit bt709, SD Rec.601)
+        //    NEVER trigger libplacebo or zscale even when both flags are enabled.
+        val normalSdr1080p8Bit = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "clip_1080p_8bit_sdr.mp4",
+            baseName = "clip_1080p_8bit_sdr",
+            extension = "mp4",
+            sizeBytes = 60_000_000L,
+            durationSec = 30.0,
+            videoCodec = "h264",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            videoProfile = "High",
+            colorRange = "tv",
+            colorSpace = "bt709",
+            colorTransfer = "bt709",
+            colorPrimaries = "bt709",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            fps = 30.0
+        )
+        val normalSdrCases = listOf(
+            normalSdr1080p8Bit,
+            normalSdr1080p8Bit.copy(width = 3840, height = 2160, colorTransfer = "unknown", colorPrimaries = "unknown"),
+            normalSdr1080p8Bit.copy(pixFmt = "yuv420p10le", videoProfile = "Main 10", colorTransfer = "unknown", colorPrimaries = "unknown"),
+            normalSdr1080p8Bit.copy(width = 3840, height = 2160, pixFmt = "yuv420p10le", videoProfile = "Main 10"),
+            normalSdr1080p8Bit.copy(width = 720, height = 480, colorSpace = "smpte170m", colorTransfer = "unknown", colorPrimaries = "unknown"),
+            normalSdr1080p8Bit.copy(width = 720, height = 576, colorSpace = "bt470bg", colorTransfer = "unknown", colorPrimaries = "unknown")
+        )
+        for (sdrCase in normalSdrCases) {
+            val sdr8BitArgs = FfmpegMath.buildFfmpegSteps(
+                media = sdrCase,
+                config = ModeConfigState(
+                    mode = ProcessingMode.VIDEO_ONLY_CRF,
+                    codec = VideoCodecOption.H264,
+                    bitDepth = BitDepthOption.BIT_8
+                ),
+                inputTokenProvider = { "in.mp4" },
+                outputPath = "out.mp4",
+                passLogPrefix = "/tmp/p",
+                enableHdrToSdrTonemap = true,
+                useLibplaceboTonemap = true
+            ).single().args
+            val sdr8Vf = sdr8BitArgs[sdr8BitArgs.indexOf("-vf") + 1]
+            assertFalse("Normal SDR must never invoke libplacebo: $sdr8Vf", sdr8Vf.contains("libplacebo"))
+            assertFalse("Normal SDR must never invoke zscale: $sdr8Vf", sdr8Vf.contains("zscale"))
+            assertFalse("Normal SDR must never delete sidedata: $sdr8Vf", sdr8Vf.contains("sidedata"))
+        }
+
+        // 3) 4K 10-bit SDR (bt709/unknown/unknown) -> 10-bit HEVC keeps existing AOSP wide-gamut bt2020 primaries untouched
         val uhd4kSdrPartial = MediaInfo(
             uri = Uri.EMPTY,
             fileName = "clip_4k_10bit_sdr.mp4",
@@ -3019,27 +3069,6 @@ class FfmpegMathTest {
             fps = 30.0
         )
         assertFalse(uhd4kSdrPartial.hasExplicitHdrTransfer)
-
-        val sdr8BitArgs = FfmpegMath.buildFfmpegSteps(
-            media = uhd4kSdrPartial,
-            config = ModeConfigState(
-                mode = ProcessingMode.VIDEO_ONLY_CRF,
-                codec = VideoCodecOption.H264,
-                bitDepth = BitDepthOption.BIT_8
-            ),
-            inputTokenProvider = { "in.mp4" },
-            outputPath = "out.mp4",
-            passLogPrefix = "/tmp/p",
-            enableHdrToSdrTonemap = true,
-            useLibplaceboTonemap = true
-        ).single().args
-        val sdr8Vf = sdr8BitArgs[sdr8BitArgs.indexOf("-vf") + 1]
-        assertEquals("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv", sdr8Vf)
-        assertFalse(sdr8Vf.contains("libplacebo"))
-        assertFalse(sdr8Vf.contains("zscale"))
-        assertFalse(sdr8Vf.contains("sidedata"))
-
-        // 4K 10-bit SDR -> 10-bit HEVC keeps existing AOSP wide-gamut bt2020 primaries untouched
         val sdr10BitArgs = FfmpegMath.buildFfmpegSteps(
             media = uhd4kSdrPartial,
             config = ModeConfigState(
@@ -3053,9 +3082,276 @@ class FfmpegMathTest {
             enableHdrToSdrTonemap = true,
             useLibplaceboTonemap = true
         ).single().args
-        assertEquals(
-            "setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709:range=tv",
-            sdr10BitArgs[sdr10BitArgs.indexOf("-vf") + 1]
+        val sdr10Vf = sdr10BitArgs[sdr10BitArgs.indexOf("-vf") + 1]
+        assertEquals("setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709:range=tv", sdr10Vf)
+        assertFalse(sdr10Vf.contains("libplacebo"))
+        assertFalse(sdr10Vf.contains("zscale"))
+        assertArgPair(sdr10BitArgs, "-color_primaries", "bt2020")
+        assertArgPair(sdr10BitArgs, "-color_trc", "bt709")
+        assertArgPair(sdr10BitArgs, "-colorspace", "bt709")
+    }
+
+    @Test
+    fun wideGamutSdrTo8BitBt709UsesLibplaceboPerceptualWithZscaleFallback() {
+        fun assertArgPair(args: List<String>, flag: String, expected: String) {
+            val idx = args.indexOf(flag)
+            assertTrue("Expected $flag $expected in $args", idx >= 0 && args.getOrNull(idx + 1) == expected)
+        }
+
+        val uhd4kSdrPartial = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "El_Camino_4k_10bit.mkv",
+            baseName = "El_Camino_4k_10bit",
+            extension = "mkv",
+            sizeBytes = 180_000_000L,
+            durationSec = 45.0,
+            videoCodec = "hevc",
+            width = 3840,
+            height = 2160,
+            pixFmt = "yuv420p10le",
+            videoProfile = "Main 10",
+            colorRange = "tv",
+            colorSpace = "bt709",
+            colorTransfer = "unknown",
+            colorPrimaries = "unknown",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            fps = 24.0
         )
+
+        // 1) Case A (4K 10-bit bt709/unknown/unknown -> 8-bit) with Vulkan libplacebo GPU
+        val caseAGpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kSdrPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            useLibplaceboTonemap = true
+        ).single().args
+        val expectedCaseAGpuVf =
+            "setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709:range=tv," +
+                "libplacebo=gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
+        val caseAGpuVf = caseAGpuArgs[caseAGpuArgs.indexOf("-vf") + 1]
+        assertEquals(expectedCaseAGpuVf, caseAGpuVf)
+        assertFalse("Wide-gamut SDR must not apply HDR bt.2390 tonemapping: $caseAGpuVf", caseAGpuVf.contains("bt.2390"))
+        assertFalse("Wide-gamut SDR must not apply peak_detect: $caseAGpuVf", caseAGpuVf.contains("peak_detect"))
+        assertFalse("Wide-gamut SDR must not delete sidedata: $caseAGpuVf", caseAGpuVf.contains("sidedata"))
+        assertArgPair(caseAGpuArgs, "-color_primaries", "bt709")
+        assertArgPair(caseAGpuArgs, "-color_trc", "bt709")
+        assertArgPair(caseAGpuArgs, "-colorspace", "bt709")
+        assertArgPair(caseAGpuArgs, "-color_range", "tv")
+
+        // 2) Case A with 4K -> 1080p downscale (H.265 2-pass): scale runs first without scaleColorSpace injection
+        val caseADownscaleSteps = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kSdrPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_8,
+                resolution = ResolutionOption.P1080
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            useLibplaceboTonemap = true
+        )
+        assertEquals(2, caseADownscaleSteps.size)
+        for (step in caseADownscaleSteps) {
+            val args = step.args
+            assertEquals("scale=-2:1080,$expectedCaseAGpuVf", args[args.indexOf("-vf") + 1])
+            assertArgPair(args, "-color_primaries", "bt709")
+            assertArgPair(args, "-color_trc", "bt709")
+            assertArgPair(args, "-colorspace", "bt709")
+            assertArgPair(args, "-color_range", "tv")
+            val x265Str = args[args.indexOf("-x265-params") + 1]
+            assertTrue(x265Str.contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"))
+            assertFalse(x265Str.contains("hdr10=1"))
+        }
+
+        // 3) Case A Hardsub places ass filter AFTER setparams + libplacebo
+        val caseAHardsubArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kSdrPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.EMBED_SUBTITLES,
+                subtitleEmbedMode = SubtitleEmbedMode.HARDSUB,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            subtitleFilePath = "/tmp/subs.ass",
+            useLibplaceboTonemap = true
+        ).single().args
+        assertEquals("$expectedCaseAGpuVf,ass='/tmp/subs.ass'", caseAHardsubArgs[caseAHardsubArgs.indexOf("-vf") + 1])
+
+        // 4) Case A CPU fallback (useLibplaceboTonemap = false, enableHdrToSdrTonemap = true) uses zscale
+        val caseACpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4kSdrPartial,
+            config = ModeConfigState(
+                mode = ProcessingMode.DISCORD_20MB,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_8,
+                resolution = ResolutionOption.P1080
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            useLibplaceboTonemap = false
+        )[1].args
+        assertEquals(
+            "scale=-2:1080,zscale=pin=bt2020:tin=bt709:min=bt709:rin=tv:p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p",
+            caseACpuArgs[caseACpuArgs.indexOf("-vf") + 1]
+        )
+        assertArgPair(caseACpuArgs, "-color_primaries", "bt709")
+        assertArgPair(caseACpuArgs, "-color_trc", "bt709")
+        assertArgPair(caseACpuArgs, "-colorspace", "bt709")
+        assertArgPair(caseACpuArgs, "-color_range", "tv")
+
+        // 5) Case A 12-bit full-range preserves pc input range into setparams/zscale and outputs tv range
+        val uhd4k12BitPc = uhd4kSdrPartial.copy(pixFmt = "yuv420p12le", videoProfile = "Main 12", colorRange = "pc")
+        val caseA12BitCpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = uhd4k12BitPc,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            useLibplaceboTonemap = false
+        ).single().args
+        assertEquals(
+            "zscale=pin=bt2020:tin=bt709:min=bt709:rin=pc:p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p",
+            caseA12BitCpuArgs[caseA12BitCpuArgs.indexOf("-vf") + 1]
+        )
+        assertArgPair(caseA12BitCpuArgs, "-color_range", "tv")
+
+        // 6) Case B: Explicit BT.2020 SDR (no HDR transfer) -> 8-bit GPU & CPU
+        val bt2020Sdr = uhd4kSdrPartial.copy(
+            width = 1920,
+            height = 1080,
+            colorPrimaries = "bt2020",
+            colorTransfer = "bt2020-10",
+            colorSpace = "bt2020nc",
+            colorRange = "tv"
+        )
+        assertFalse(bt2020Sdr.hasExplicitHdrTransfer)
+        val bt2020GpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = bt2020Sdr,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            useLibplaceboTonemap = true
+        ).single().args
+        assertEquals(
+            "setparams=color_primaries=bt2020:color_trc=bt2020-10:colorspace=bt2020nc:range=tv," +
+                "libplacebo=gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p",
+            bt2020GpuArgs[bt2020GpuArgs.indexOf("-vf") + 1]
+        )
+        assertArgPair(bt2020GpuArgs, "-color_primaries", "bt709")
+        assertArgPair(bt2020GpuArgs, "-color_trc", "bt709")
+        assertArgPair(bt2020GpuArgs, "-colorspace", "bt709")
+        assertArgPair(bt2020GpuArgs, "-color_range", "tv")
+
+        val bt2020CpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = bt2020Sdr,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            useLibplaceboTonemap = false
+        ).single().args
+        assertEquals(
+            "zscale=pin=bt2020:tin=bt2020-10:min=bt2020nc:rin=tv:p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p",
+            bt2020CpuArgs[bt2020CpuArgs.indexOf("-vf") + 1]
+        )
+
+        // 7) Case B: Display P3 (smpte432) and matrix-only bt2020c SDR -> 8-bit
+        val displayP3Sdr = bt2020Sdr.copy(
+            pixFmt = "yuv420p",
+            videoProfile = "High",
+            colorPrimaries = "smpte432",
+            colorTransfer = "bt709",
+            colorSpace = "bt709"
+        )
+        val p3GpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = displayP3Sdr,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            useLibplaceboTonemap = true
+        ).single().args
+        assertEquals(
+            "setparams=color_primaries=smpte432:color_trc=bt709:colorspace=bt709:range=tv," +
+                "libplacebo=gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p",
+            p3GpuArgs[p3GpuArgs.indexOf("-vf") + 1]
+        )
+
+        val bt2020cMatrixOnly = bt2020Sdr.copy(
+            colorPrimaries = "unknown",
+            colorTransfer = "unknown",
+            colorSpace = "bt2020c",
+            colorRange = null
+        )
+        val bt2020cCpuArgs = FfmpegMath.buildFfmpegSteps(
+            media = bt2020cMatrixOnly,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H264,
+                bitDepth = BitDepthOption.BIT_8
+            ),
+            inputTokenProvider = { "in.mp4" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            useLibplaceboTonemap = false
+        ).single().args
+        assertEquals(
+            "zscale=pin=bt2020:tin=bt709:min=bt2020c:rin=tv:p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p",
+            bt2020cCpuArgs[bt2020cCpuArgs.indexOf("-vf") + 1]
+        )
+
+        // 8) Case B targeting 10-bit HEVC NEVER invokes libplacebo/zscale (preserves source wide-gamut tags)
+        val bt2020TenBitArgs = FfmpegMath.buildFfmpegSteps(
+            media = bt2020Sdr,
+            config = ModeConfigState(
+                mode = ProcessingMode.VIDEO_ONLY_CRF,
+                codec = VideoCodecOption.H265,
+                bitDepth = BitDepthOption.BIT_10
+            ),
+            inputTokenProvider = { "in.mkv" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p",
+            enableHdrToSdrTonemap = true,
+            useLibplaceboTonemap = true
+        ).single().args
+        val bt2020TenBitVf = bt2020TenBitArgs[bt2020TenBitArgs.indexOf("-vf") + 1]
+        assertFalse(bt2020TenBitVf.contains("libplacebo"))
+        assertFalse(bt2020TenBitVf.contains("zscale"))
+        assertArgPair(bt2020TenBitArgs, "-color_primaries", "bt2020")
+        assertArgPair(bt2020TenBitArgs, "-colorspace", "bt2020nc")
     }
 }

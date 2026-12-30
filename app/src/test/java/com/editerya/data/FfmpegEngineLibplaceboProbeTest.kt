@@ -159,16 +159,65 @@ class FfmpegEngineLibplaceboProbeTest {
             assertFalse(plan.enableHdrToSdrTonemap)
         }
 
-        // 5) 4K 10-bit SDR (bt709/unknown/unknown) never triggers HDR->SDR tone-mapping
-        val sdr4kMedia = hdr10Media.copy(
+        // 5) 4K 10-bit wide-gamut SDR (Case A: bt709/unknown/unknown) resolves Gamut->BT.709 GPU/CPU plans
+        val sdr4kWideGamutMedia = hdr10Media.copy(
             colorSpace = "bt709",
             colorTransfer = "unknown",
             colorPrimaries = "unknown"
         )
-        val sdrPlan = FfmpegEngine.resolveHdrTonemapPlan(sdr4kMedia, reencode8Bit, bothCaps)
-        assertEquals(FfmpegEngine.HdrTonemapEngine.NONE, sdrPlan.engine)
-        assertFalse(sdrPlan.useLibplaceboTonemap)
-        assertFalse(sdrPlan.enableHdrToSdrTonemap)
+        val gamutGpuPlan = FfmpegEngine.resolveHdrTonemapPlan(sdr4kWideGamutMedia, reencode8Bit, bothCaps)
+        assertEquals(FfmpegEngine.HdrTonemapEngine.GAMUT_LIBPLACEBO_VULKAN, gamutGpuPlan.engine)
+        assertTrue(gamutGpuPlan.useLibplaceboTonemap)
+        assertFalse(gamutGpuPlan.enableHdrToSdrTonemap)
+        assertTrue(gamutGpuPlan.canFallbackToZscale)
+        assertEquals("[Gamut→BT.709] libplacebo (Vulkan GPU · perceptual)", gamutGpuPlan.engine.terminalLogLine)
+        assertEquals(
+            "[Gamut→BT.709] Vulkan/libplacebo hatası — zscale (CPU) yedeğine geçiliyor",
+            gamutGpuPlan.engine.fallbackLogLine
+        )
+
+        val gamutCpuPlan = FfmpegEngine.resolveHdrTonemapPlan(sdr4kWideGamutMedia, reencode8Bit, cpuOnlyCaps)
+        assertEquals(FfmpegEngine.HdrTonemapEngine.GAMUT_ZSCALE_CPU, gamutCpuPlan.engine)
+        assertFalse(gamutCpuPlan.useLibplaceboTonemap)
+        assertTrue(gamutCpuPlan.enableHdrToSdrTonemap)
+        assertFalse(gamutCpuPlan.canFallbackToZscale)
+        assertEquals("[Gamut→BT.709] zscale (CPU)", gamutCpuPlan.engine.terminalLogLine)
+
+        val gamut10BitPlan = FfmpegEngine.resolveHdrTonemapPlan(
+            sdr4kWideGamutMedia,
+            reencode8Bit.copy(bitDepth = BitDepthOption.BIT_10),
+            bothCaps
+        )
+        assertEquals(FfmpegEngine.HdrTonemapEngine.NONE, gamut10BitPlan.engine)
+
+        // 6) Explicit wide-gamut SDR (Case B: smpte432 / bt2020 without HDR transfer) also resolves Gamut->BT.709
+        val displayP3SdrMedia = hdr10Media.copy(
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            colorSpace = "bt709",
+            colorTransfer = "bt709",
+            colorPrimaries = "smpte432"
+        )
+        val p3GpuPlan = FfmpegEngine.resolveHdrTonemapPlan(displayP3SdrMedia, reencode8Bit, bothCaps)
+        assertEquals(FfmpegEngine.HdrTonemapEngine.GAMUT_LIBPLACEBO_VULKAN, p3GpuPlan.engine)
+        assertTrue(p3GpuPlan.useLibplaceboTonemap)
+        assertTrue(p3GpuPlan.canFallbackToZscale)
+
+        // 7) Normal SDR (8-bit 1080p/4K BT.709, 1080p 10-bit BT.709, 4K 10-bit explicit bt709) -> NONE
+        val normalSdrCases = listOf(
+            hdr10Media.copy(width = 1920, height = 1080, pixFmt = "yuv420p", colorSpace = "bt709", colorTransfer = "bt709", colorPrimaries = "bt709"),
+            hdr10Media.copy(pixFmt = "yuv420p", colorSpace = "bt709", colorTransfer = "unknown", colorPrimaries = "unknown"),
+            hdr10Media.copy(width = 1920, height = 1080, colorSpace = "bt709", colorTransfer = "unknown", colorPrimaries = "unknown"),
+            hdr10Media.copy(colorSpace = "bt709", colorTransfer = "bt709", colorPrimaries = "bt709")
+        )
+        for (normalSdr in normalSdrCases) {
+            val sdrPlan = FfmpegEngine.resolveHdrTonemapPlan(normalSdr, reencode8Bit, bothCaps)
+            assertEquals(FfmpegEngine.HdrTonemapEngine.NONE, sdrPlan.engine)
+            assertFalse(sdrPlan.useLibplaceboTonemap)
+            assertFalse(sdrPlan.enableHdrToSdrTonemap)
+            assertNull(sdrPlan.engine.terminalLogLine)
+        }
     }
 
     @Test

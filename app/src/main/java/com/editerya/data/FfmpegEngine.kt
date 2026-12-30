@@ -1548,10 +1548,20 @@ object FfmpegEngine {
     internal const val LOG_HDR_TONEMAP_FALLBACK =
         "[HDR→SDR] Vulkan/libplacebo hatası — zscale + hable (CPU) yedeğine geçiliyor"
 
-    internal enum class HdrTonemapEngine(val terminalLogLine: String?) {
-        NONE(null),
-        LIBPLACEBO_VULKAN(LOG_HDR_TONEMAP_LIBPLACEBO),
-        ZSCALE_CPU(LOG_HDR_TONEMAP_ZSCALE)
+    internal const val LOG_GAMUT_MAP_LIBPLACEBO = "[Gamut→BT.709] libplacebo (Vulkan GPU · perceptual)"
+    internal const val LOG_GAMUT_MAP_ZSCALE = "[Gamut→BT.709] zscale (CPU)"
+    internal const val LOG_GAMUT_MAP_FALLBACK =
+        "[Gamut→BT.709] Vulkan/libplacebo hatası — zscale (CPU) yedeğine geçiliyor"
+
+    internal enum class HdrTonemapEngine(
+        val terminalLogLine: String?,
+        val fallbackLogLine: String? = null
+    ) {
+        NONE(null, null),
+        LIBPLACEBO_VULKAN(LOG_HDR_TONEMAP_LIBPLACEBO, LOG_HDR_TONEMAP_FALLBACK),
+        ZSCALE_CPU(LOG_HDR_TONEMAP_ZSCALE, null),
+        GAMUT_LIBPLACEBO_VULKAN(LOG_GAMUT_MAP_LIBPLACEBO, LOG_GAMUT_MAP_FALLBACK),
+        GAMUT_ZSCALE_CPU(LOG_GAMUT_MAP_ZSCALE, null)
     }
 
     internal data class HdrTonemapPlan(
@@ -1566,8 +1576,7 @@ object FfmpegEngine {
         config: ModeConfigState,
         capabilities: EncoderCapabilities
     ): HdrTonemapPlan {
-        if (!media.hasExplicitHdrTransfer ||
-            config.bitDepth != BitDepthOption.BIT_8 ||
+        if (config.bitDepth != BitDepthOption.BIT_8 ||
             !FfmpegMath.modeReencodesVideo(config)
         ) {
             return HdrTonemapPlan(
@@ -1577,26 +1586,56 @@ object FfmpegEngine {
                 canFallbackToZscale = false
             )
         }
-        return when {
-            capabilities.libplaceboSupportsVulkan -> HdrTonemapPlan(
-                engine = HdrTonemapEngine.LIBPLACEBO_VULKAN,
-                useLibplaceboTonemap = true,
-                enableHdrToSdrTonemap = false,
-                canFallbackToZscale = capabilities.zscaleSupportsTonemap
-            )
-            capabilities.zscaleSupportsTonemap -> HdrTonemapPlan(
-                engine = HdrTonemapEngine.ZSCALE_CPU,
-                useLibplaceboTonemap = false,
-                enableHdrToSdrTonemap = true,
-                canFallbackToZscale = false
-            )
-            else -> HdrTonemapPlan(
-                engine = HdrTonemapEngine.NONE,
-                useLibplaceboTonemap = false,
-                enableHdrToSdrTonemap = false,
-                canFallbackToZscale = false
-            )
+        if (media.hasExplicitHdrTransfer) {
+            return when {
+                capabilities.libplaceboSupportsVulkan -> HdrTonemapPlan(
+                    engine = HdrTonemapEngine.LIBPLACEBO_VULKAN,
+                    useLibplaceboTonemap = true,
+                    enableHdrToSdrTonemap = false,
+                    canFallbackToZscale = capabilities.zscaleSupportsTonemap
+                )
+                capabilities.zscaleSupportsTonemap -> HdrTonemapPlan(
+                    engine = HdrTonemapEngine.ZSCALE_CPU,
+                    useLibplaceboTonemap = false,
+                    enableHdrToSdrTonemap = true,
+                    canFallbackToZscale = false
+                )
+                else -> HdrTonemapPlan(
+                    engine = HdrTonemapEngine.NONE,
+                    useLibplaceboTonemap = false,
+                    enableHdrToSdrTonemap = false,
+                    canFallbackToZscale = false
+                )
+            }
         }
+        if (FfmpegMath.hasWideGamutSdrSource(media)) {
+            return when {
+                capabilities.libplaceboSupportsVulkan -> HdrTonemapPlan(
+                    engine = HdrTonemapEngine.GAMUT_LIBPLACEBO_VULKAN,
+                    useLibplaceboTonemap = true,
+                    enableHdrToSdrTonemap = false,
+                    canFallbackToZscale = capabilities.zscaleSupportsTonemap
+                )
+                capabilities.zscaleSupportsTonemap -> HdrTonemapPlan(
+                    engine = HdrTonemapEngine.GAMUT_ZSCALE_CPU,
+                    useLibplaceboTonemap = false,
+                    enableHdrToSdrTonemap = true,
+                    canFallbackToZscale = false
+                )
+                else -> HdrTonemapPlan(
+                    engine = HdrTonemapEngine.NONE,
+                    useLibplaceboTonemap = false,
+                    enableHdrToSdrTonemap = false,
+                    canFallbackToZscale = false
+                )
+            }
+        }
+        return HdrTonemapPlan(
+            engine = HdrTonemapEngine.NONE,
+            useLibplaceboTonemap = false,
+            enableHdrToSdrTonemap = false,
+            canFallbackToZscale = false
+        )
     }
 
     /**
