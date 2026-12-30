@@ -736,4 +736,94 @@ class CustomFfmpegParserTest {
             }
         }
     }
+
+    @Test
+    fun preservesVulkanDeviceFlagsAndHwTransfersWhenLibplaceboIsPresent() {
+        val paste = """
+            ffmpeg -init_hw_device vulkan=vk:0 -filter_hw_device vk -hwaccel vulkan -hwaccel_output_format vulkan \
+              -i input.mp4 \
+              -vf "format=yuv420p,hwupload,libplacebo=w=1280:h=720:tonemapping=bt.2390:format=yuv420p,hwdownload,format=yuv420p" \
+              -c:v libx264 -crf 20 out.mp4
+        """.trimIndent()
+
+        val plan = buildSamplePlan(paste) { "saf_1" }
+
+        assertEquals(1, plan.steps.size)
+        assertEquals(0, plan.adaptations.adaptedDesktopCodecCount)
+        val args = plan.steps[0].args
+        val initIdx = args.indexOf("-init_hw_device")
+        assertTrue(initIdx >= 0 && args[initIdx + 1] == "vulkan=vk:0")
+        val fhwIdx = args.indexOf("-filter_hw_device")
+        assertTrue(fhwIdx >= 0 && args[fhwIdx + 1] == "vk")
+        val hwIdx = args.indexOf("-hwaccel")
+        assertTrue(hwIdx >= 0 && args[hwIdx + 1] == "vulkan")
+        val outFmtIdx = args.indexOf("-hwaccel_output_format")
+        assertTrue(outFmtIdx >= 0 && args[outFmtIdx + 1] == "vulkan")
+        val vfIdx = args.indexOf("-vf")
+        assertTrue(vfIdx >= 0)
+        val vf = args[vfIdx + 1]
+        assertTrue(vf.contains("hwupload"))
+        assertTrue(vf.contains("libplacebo=w=1280:h=720:tonemapping=bt.2390:format=yuv420p"))
+        assertTrue(vf.contains("hwdownload"))
+    }
+
+    @Test
+    fun preScansUnquotedSpaceSplitLibplaceboFilterAndKeepsVulkanFlags() {
+        val paste = "ffmpeg -init_hw_device vulkan -filter_hw_device vulkan -i input.mp4 -vf hwupload, libplacebo=w=1920:h=1080, hwdownload out.mp4"
+
+        val plan = buildSamplePlan(paste) { "saf_1" }
+
+        assertEquals(1, plan.steps.size)
+        val args = plan.steps[0].args
+        assertTrue(args.contains("-init_hw_device"))
+        assertTrue(args.contains("-filter_hw_device"))
+        val vfIdx = args.indexOf("-vf")
+        assertTrue(vfIdx >= 0)
+        assertEquals("hwupload,libplacebo=w=1920:h=1080,hwdownload", args[vfIdx + 1])
+    }
+
+    @Test
+    fun stillStripsVulkanFlagsAndHwTransfersWhenLibplaceboIsAbsent() {
+        val paste = """
+            ffmpeg -init_hw_device vulkan=vk:0 -filter_hw_device vk -hwaccel vulkan -hwaccel_output_format vulkan \
+              -i input.mp4 -vf "hwupload,scale=1280:-2,hwdownload" -c:v libx264 out.mp4
+        """.trimIndent()
+
+        val plan = buildSamplePlan(paste) { "saf_1" }
+
+        assertEquals(1, plan.steps.size)
+        assertTrue(plan.adaptations.adaptedDesktopCodecCount > 0)
+        val args = plan.steps[0].args
+        assertFalse(args.contains("-init_hw_device"))
+        assertFalse(args.contains("-filter_hw_device"))
+        assertFalse(args.contains("-hwaccel"))
+        assertFalse(args.contains("-hwaccel_output_format"))
+        val vfIdx = args.indexOf("-vf")
+        assertTrue(vfIdx >= 0)
+        assertEquals("scale=1280:-2", args[vfIdx + 1])
+    }
+
+    @Test
+    fun mixedCudaAndLibplaceboStripsCudaFlagsWhileKeepingVulkan() {
+        val paste = """
+            ffmpeg -hwaccel cuda -init_hw_device cuda=cu:0 -init_hw_device vulkan=vk:0 -filter_hw_device vk \
+              -i input.mp4 -vf "hwupload_cuda,hwupload,libplacebo=w=1280:h=720,hwdownload" \
+              -c:v h264_nvenc out.mp4
+        """.trimIndent()
+
+        val plan = buildSamplePlan(paste) { "saf_1" }
+
+        assertEquals(1, plan.steps.size)
+        val args = plan.steps[0].args
+        assertFalse(args.contains("-hwaccel"))
+        assertFalse(args.contains("cuda=cu:0"))
+        assertTrue(args.contains("-init_hw_device"))
+        assertTrue(args.contains("vulkan=vk:0"))
+        assertTrue(args.contains("-filter_hw_device"))
+        assertTrue(args.contains("libx264"))
+        val vfIdx = args.indexOf("-vf")
+        assertTrue(vfIdx >= 0)
+        assertFalse(args[vfIdx + 1].contains("hwupload_cuda"))
+        assertTrue(args[vfIdx + 1].contains("hwupload,libplacebo=w=1280:h=720,hwdownload"))
+    }
 }

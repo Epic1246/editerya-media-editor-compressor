@@ -31,6 +31,10 @@ val customAarBundlesSmartException =
   useCustomSimdFfmpeg &&
     customFfmpegInfoFile.isFile &&
     customFfmpegInfoFile.readText().contains("bundles_smart_exception=true")
+val customAarBundlesLibplacebo =
+  useCustomSimdFfmpeg &&
+    customFfmpegInfoFile.isFile &&
+    customFfmpegInfoFile.readText().contains("libplacebo_enabled=true")
 val sherpaOnnxAarFile = file("libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar")
 if (!sherpaOnnxAarFile.isFile || sherpaOnnxAarFile.length() < 1_000_000L) {
   throw GradleException(
@@ -51,11 +55,16 @@ android {
     versionName = "2.4.10"
 
     buildConfigField("boolean", "CUSTOM_ARM64_SIMD_FFMPEG", useCustomSimdFfmpeg.toString())
+    buildConfigField("boolean", "LIBPLACEBO_BUNDLED", customAarBundlesLibplacebo.toString())
     buildConfigField("boolean", "AI_SUBTITLE_NATIVE_BUNDLED", "true")
     buildConfigField(
       "String",
       "FFMPEG_ENGINE_VARIANT",
-      if (useCustomSimdFfmpeg) "\"FFmpegKit Next · ARM64-O3\"" else "\"FFmpegKit 8.1.9\""
+      when {
+        customAarBundlesLibplacebo -> "\"FFmpegKit Next · ARM64-O3 · Libplacebo\""
+        useCustomSimdFfmpeg -> "\"FFmpegKit Next · ARM64-O3\""
+        else -> "\"FFmpegKit 8.1.9\""
+      }
     )
     if (useCustomSimdFfmpeg) {
       ndk {
