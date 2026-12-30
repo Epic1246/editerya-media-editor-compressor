@@ -2313,6 +2313,65 @@ object FfmpegMath {
             "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA," +
             "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
 
+    internal const val LIBPLACEBO_WIDE_GAMUT_SDR_TO_BT709_FILTER =
+        "libplacebo=gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
+
+    private val WIDE_GAMUT_SDR_PRIMARIES = setOf("bt2020", "smpte432", "smpte431")
+    private val WIDE_GAMUT_SDR_MATRICES = setOf("bt2020nc", "bt2020c")
+
+    internal data class WideGamutSdrInput(
+        val inPrim: String,
+        val inTrc: String,
+        val inMatrix: String,
+        val inRange: String
+    )
+
+    /**
+     * Resolves explicit source colorimetry for non-HDR wide-gamut SDR sources that lose color/contrast
+     * when encoded straight down to 8-bit BT.709 without gamut compression:
+     * - Case A (AOSP 4K wide-gamut default): 4K+ 10-bit/12-bit source with `space == "bt709"` and
+     *   unspecified primaries/transfer → `bt2020 / bt709 / bt709 / <range>`.
+     * - Case B (Explicit wide-gamut SDR): non-HDR-transfer source tagged with BT.2020 / P3 primaries
+     *   (`bt2020`, `smpte432`, `smpte431`) or BT.2020 matrix (`bt2020nc`, `bt2020c`).
+     * Returns `null` for explicit HDR (PQ/HLG) and normal SDR (`bt709`, `smpte170m`, `bt470bg`, <4K, 8-bit).
+     */
+    internal fun resolveWideGamutSdrInput(media: MediaInfo): WideGamutSdrInput? {
+        if (media.hasExplicitHdrTransfer) return null
+        val prim = normalizeColorPrimary(media.colorPrimaries)
+        val trc = normalizeColorTransfer(media.colorTransfer)
+        val space = normalizeColorSpace(media.colorSpace)
+        val inRange = normalizeColorRange(media.colorRange)?.first ?: "tv"
+        val isSourceHighBitDepth = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
+
+        if (isSourceHighBitDepth &&
+            media.isUhd4kOrLarger &&
+            prim == null &&
+            trc == null &&
+            space == "bt709"
+        ) {
+            return WideGamutSdrInput(
+                inPrim = "bt2020",
+                inTrc = "bt709",
+                inMatrix = "bt709",
+                inRange = inRange
+            )
+        }
+
+        if (prim in WIDE_GAMUT_SDR_PRIMARIES || space in WIDE_GAMUT_SDR_MATRICES) {
+            return WideGamutSdrInput(
+                inPrim = prim ?: "bt2020",
+                inTrc = trc ?: "bt709",
+                inMatrix = space ?: "bt2020nc",
+                inRange = inRange
+            )
+        }
+
+        return null
+    }
+
+    internal fun hasWideGamutSdrSource(media: MediaInfo): Boolean =
+        resolveWideGamutSdrInput(media) != null
+
     /**
      * Returns `true` when [config] runs a video re-encode filtergraph (so HDR->SDR tone-mapping
      * can actually execute) rather than video stream-copy or audio-only extraction.
@@ -2336,14 +2395,19 @@ object FfmpegMath {
     }
 
     /**
-     * Resolves colorimetry preservation (zero encoding-speed overhead) and HDR->SDR tone-mapping:
+     * Resolves colorimetry preservation (zero encoding-speed overhead), HDR->SDR tone-mapping,
+     * and wide-gamut SDR->BT.709 gamut compression:
      * - Explicit HDR (`smpte2084` / `arib-std-b67`) encoded down to 8-bit (`BIT_8`):
      *   - When [useLibplaceboTonemap] is true: uses Vulkan GPU `libplacebo` BT.2390 tone-mapping
      *     with perceptual gamut compression and strips ONLY HDR10 static side data
      *     (`MASTERING_DISPLAY_METADATA`, `CONTENT_LIGHT_LEVEL`) so portrait `DISPLAYMATRIX` stays intact.
      *   - Else when [enableHdrToSdrTonemap] is true (`zscale` + `tonemap` available): inserts Hable
      *     HDR->SDR BT.709 tone-mapping after any downscale so 8-bit outputs never look washed out in HW/HW+.
-     * - 10-bit HEVC (`BIT_10`) or SDR encodes: preserves exact valid source VUI colorimetry
+     * - Non-HDR wide-gamut SDR ([resolveWideGamutSdrInput]) encoded down to 8-bit (`BIT_8`):
+     *   - When [useLibplaceboTonemap] is true: tags source gamut via `setparams` and maps perceptually
+     *     to BT.709 8-bit via Vulkan GPU `libplacebo`.
+     *   - Else when [enableHdrToSdrTonemap] is true (`zscale` available): maps gamut to BT.709 8-bit via CPU `zscale`.
+     * - 10-bit HEVC (`BIT_10`) or normal SDR encodes: preserves exact valid source VUI colorimetry
      *   (`-color_primaries`, `-color_trc`, `-colorspace`, `-color_range`, x265 VUI & HDR10 SEI,
      *   and metadata-only `setparams` so FFmpeg 9.0.2 never overwrites encoder `color_primaries`/
      *   `color_trc` from untagged AVFrames and always emits the MP4 `colr` (`nclx`) box).
@@ -2399,6 +2463,44 @@ object FfmpegMath {
                 resolvedColorSpace = "bt709",
                 resolvedColorRange = "tv"
             )
+        }
+
+        // Wide-gamut SDR (non-HDR transfer) -> 8-bit BT.709 gamut compression
+        if (targetBitDepth == BitDepthOption.BIT_8 && !media.hasExplicitHdrTransfer) {
+            val wideGamut = resolveWideGamutSdrInput(media)
+            if (wideGamut != null && (useLibplaceboTonemap || enableHdrToSdrTonemap)) {
+                val gamutVf = if (useLibplaceboTonemap) {
+                    "setparams=color_primaries=${wideGamut.inPrim}:" +
+                        "color_trc=${wideGamut.inTrc}:" +
+                        "colorspace=${wideGamut.inMatrix}:" +
+                        "range=${wideGamut.inRange}," +
+                        LIBPLACEBO_WIDE_GAMUT_SDR_TO_BT709_FILTER
+                } else {
+                    "zscale=pin=${wideGamut.inPrim}:" +
+                        "tin=${wideGamut.inTrc}:" +
+                        "min=${wideGamut.inMatrix}:" +
+                        "rin=${wideGamut.inRange}:" +
+                        "p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
+                }
+                return ColorAndHdrPlan(
+                    tonemapFilter = gamutVf,
+                    setparamsFilter = null,
+                    ffmpegColorArgs = listOf(
+                        "-color_primaries", "bt709",
+                        "-color_trc", "bt709",
+                        "-colorspace", "bt709",
+                        "-color_range", "tv"
+                    ),
+                    x265ColorParams = listOf(
+                        "colorprim=bt709",
+                        "transfer=bt709",
+                        "colormatrix=bt709",
+                        "range=limited"
+                    ),
+                    resolvedColorSpace = "bt709",
+                    resolvedColorRange = "tv"
+                )
+            }
         }
 
         // Do not stamp wide-gamut HDR tags onto an un-tonemapped 8-bit output

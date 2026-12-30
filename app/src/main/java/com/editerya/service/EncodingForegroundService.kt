@@ -1609,11 +1609,12 @@ class EncodingForegroundService : Service() {
             val initialRemoteCpu = remoteEncoderSession?.queryInitialLiveCpu()
             val liveAllowedCpuCount = initialRemoteCpu?.activeCores
                 ?: NativeCpuAffinity.getAllowedCpus().size.takeIf { it > 0 }
-            val needsHdrToSdrTonemap =
-                media.hasExplicitHdrTransfer &&
-                    effectiveConfig.bitDepth == BitDepthOption.BIT_8 &&
-                    FfmpegMath.modeReencodesVideo(effectiveConfig)
-            val hdrTonemapPlan = if (needsHdrToSdrTonemap) {
+            val needsWideGamutSdrToBt709 = FfmpegMath.hasWideGamutSdrSource(media)
+            val needsColorTransformFor8Bit =
+                effectiveConfig.bitDepth == BitDepthOption.BIT_8 &&
+                    FfmpegMath.modeReencodesVideo(effectiveConfig) &&
+                    (media.hasExplicitHdrTransfer || needsWideGamutSdrToBt709)
+            val hdrTonemapPlan = if (needsColorTransformFor8Bit) {
                 FfmpegEngine.resolveHdrTonemapPlan(
                     media = media,
                     config = effectiveConfig,
@@ -1803,7 +1804,7 @@ class EncodingForegroundService : Service() {
                             canFallbackToZscale &&
                             FfmpegEngine.isLibplaceboVulkanFailure(stepResult)
                         ) {
-                            appendLog(FfmpegEngine.LOG_HDR_TONEMAP_FALLBACK)
+                            appendLog(hdrTonemapPlan.engine.fallbackLogLine ?: FfmpegEngine.LOG_HDR_TONEMAP_FALLBACK)
                             val curState = EncodingJobController.state.value
                             if (curState is EncodingState.Running) {
                                 EncodingJobController.updateStateIfActive(
@@ -2779,11 +2780,12 @@ class EncodingForegroundService : Service() {
         var handedOffToTurbo = false
 
         try {
-            val needsPrepHdrToSdrTonemap =
-                media.hasExplicitHdrTransfer &&
-                    prepConfig.bitDepth == BitDepthOption.BIT_8 &&
-                    FfmpegMath.modeReencodesVideo(prepConfig)
-            val prepHdrTonemapPlan = if (needsPrepHdrToSdrTonemap) {
+            val needsPrepWideGamutSdrToBt709 = FfmpegMath.hasWideGamutSdrSource(media)
+            val needsPrepColorTransformFor8Bit =
+                prepConfig.bitDepth == BitDepthOption.BIT_8 &&
+                    FfmpegMath.modeReencodesVideo(prepConfig) &&
+                    (media.hasExplicitHdrTransfer || needsPrepWideGamutSdrToBt709)
+            val prepHdrTonemapPlan = if (needsPrepColorTransformFor8Bit) {
                 FfmpegEngine.resolveHdrTonemapPlan(
                     media = media,
                     config = prepConfig,
@@ -2947,7 +2949,7 @@ class EncodingForegroundService : Service() {
                             canPrepFallbackToZscale &&
                             FfmpegEngine.isLibplaceboVulkanFailure(stepResult)
                         ) {
-                            appendLog(FfmpegEngine.LOG_HDR_TONEMAP_FALLBACK)
+                            appendLog(prepHdrTonemapPlan.engine.fallbackLogLine ?: FfmpegEngine.LOG_HDR_TONEMAP_FALLBACK)
                             val curState = EncodingJobController.state.value
                             if (curState is EncodingState.Running && !curState.isHardwareTurbo) {
                                 EncodingJobController.updateStateIfActive(
