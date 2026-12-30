@@ -7,12 +7,14 @@ env:
   SURUM_BASLIGI: "Editerya v2.4.10"
   BETA_SURUM_ETIKETI: "v2.4.11-beta"
   BETA_SURUM_BASLIGI: "Editerya v2.4.11 Beta"
+  LIBPLACEBO_SURUM_ETIKETI: "v2.4.11-libplacebo-exp"
+  LIBPLACEBO_SURUM_BASLIGI: "Editerya v2.4.11 Libplacebo Test"
 
 on:
   push:
-    branches: [ "main", "main-test" ]
+    branches: [ "main", "main-test", "libscale" ]
   pull_request:
-    branches: [ "main", "main-test" ]
+    branches: [ "main", "main-test", "libscale" ]
   workflow_dispatch:
     inputs:
       rebuild_ffmpeg_aar:
@@ -30,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Release Kanalini Belirle (main -> Latest / main-test -> Beta)
+      - name: Release Kanalini Belirle (main -> Latest / libscale -> Libplacebo Test / main-test -> Beta)
         id: release-channel
         run: |
           if [ "${{ github.ref_name }}" = "main" ]; then
@@ -38,12 +40,21 @@ jobs:
             echo "title=${{ env.SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            echo "enable_libplacebo=0" >> "$GITHUB_OUTPUT"
             echo "Aktif kanal: STABLE LATEST (${{ env.SURUM_ETIKETI }})"
+          elif [ "${{ github.ref_name }}" = "libscale" ]; then
+            echo "tag=${{ env.LIBPLACEBO_SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
+            echo "title=${{ env.LIBPLACEBO_SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "enable_libplacebo=1" >> "$GITHUB_OUTPUT"
+            echo "Aktif kanal: LIBPLACEBO EXPERIMENTAL PRERELEASE (${{ env.LIBPLACEBO_SURUM_ETIKETI }})"
           else
             echo "tag=${{ env.BETA_SURUM_ETIKETI }}" >> "$GITHUB_OUTPUT"
             echo "title=${{ env.BETA_SURUM_BASLIGI }}" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "enable_libplacebo=0" >> "$GITHUB_OUTPUT"
             echo "Aktif kanal: BETA PRERELEASE (${{ env.BETA_SURUM_ETIKETI }})"
           fi
 
@@ -63,7 +74,7 @@ jobs:
           path: |
             app/libs/ffmpeg-kit-custom-arm64-gpl.aar
             app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt
-          key: ffmpeg-kit-next-arm64-simd-v6-${{ hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py') }}
+          key: ${{ steps.release-channel.outputs.enable_libplacebo == '1' && format('ffmpeg-kit-next-arm64-libplacebo-v1-{0}', hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py', 'scripts/build_libplacebo_stack_android.sh')) || format('ffmpeg-kit-next-arm64-simd-v6-{0}', hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py')) }}
 
       - name: Sherpa-ONNX v2.0.3 (Moonshine TR + Parakeet v3 + SenseVoice) AAR Onbellegi
         id: sherpa-cache
@@ -103,10 +114,12 @@ jobs:
       - name: FFmpegKit Next (FFmpeg 9.0.x · ARM64-O3 SIMD) AAR Derle
         id: build-ffmpeg-next
         if: ${{ github.event_name != 'pull_request' && (steps.ffmpeg-cache.outputs.cache-hit != 'true' || inputs.rebuild_ffmpeg_aar == true) }}
-        timeout-minutes: 75
+        timeout-minutes: 90
+        env:
+          FFMPEGKIT_ENABLE_LIBPLACEBO: ${{ steps.release-channel.outputs.enable_libplacebo }}
         run: |
           rm -f app/libs/ffmpeg-kit-custom-arm64-gpl.aar app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt
-          chmod +x scripts/build_optimized_ffmpegkit_arm64.sh scripts/patch_ffmpegkit_arm64_simd.py
+          chmod +x scripts/build_optimized_ffmpegkit_arm64.sh scripts/patch_ffmpegkit_arm64_simd.py scripts/build_libplacebo_stack_android.sh
           bash scripts/build_optimized_ffmpegkit_arm64.sh
 
       - name: FFmpegKit Next ARM64-O3 Onbellegi (Kaydet)
@@ -117,7 +130,7 @@ jobs:
           path: |
             app/libs/ffmpeg-kit-custom-arm64-gpl.aar
             app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt
-          key: ffmpeg-kit-next-arm64-simd-v6-${{ hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py') }}
+          key: ${{ steps.release-channel.outputs.enable_libplacebo == '1' && format('ffmpeg-kit-next-arm64-libplacebo-v1-{0}', hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py', 'scripts/build_libplacebo_stack_android.sh')) || format('ffmpeg-kit-next-arm64-simd-v6-{0}', hashFiles('scripts/build_optimized_ffmpegkit_arm64.sh', 'scripts/patch_ffmpegkit_arm64_simd.py')) }}
 
       - name: Aktif FFmpeg Motorunu Dogrula ve Raporla
         id: engine-info
@@ -135,7 +148,11 @@ jobs:
                 ;;
             esac
             UPSTREAM_COMMIT="$(grep -E '^upstream_commit=' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null | cut -d= -f2 || true)"
-            SUMMARY="FFmpegKit Next (FFmpeg ${FF_VER} · ARM64-O3 Runtime SIMD)"
+            if grep -q '^libplacebo_enabled=true$' app/libs/ffmpeg-kit-custom-arm64-gpl.aar.info.txt 2>/dev/null; then
+              SUMMARY="FFmpegKit Next (FFmpeg ${FF_VER} · ARM64-O3 Runtime SIMD · Vulkan + libplacebo)"
+            else
+              SUMMARY="FFmpegKit Next (FFmpeg ${FF_VER} · ARM64-O3 Runtime SIMD)"
+            fi
             echo "mode=ffmpeg-kit-next" >> "$GITHUB_OUTPUT"
             echo "summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
             echo "upstream_commit=${UPSTREAM_COMMIT:-unknown}" >> "$GITHUB_OUTPUT"
@@ -356,6 +373,27 @@ jobs:
           if ! strings /tmp/verify-release-apk/lib/arm64-v8a/libavfilter.so /tmp/verify-release-apk/lib/arm64-v8a/libavutil.so 2>/dev/null | grep -qE '(ass_render_frame|--enable-libass)'; then
             echo "::error::KRITIK HATA: Release APK libavfilter icinde libass (hardsub) destegi bulunamadi!"
             exit 1
+          fi
+
+          if [ "${{ steps.release-channel.outputs.enable_libplacebo }}" = "1" ]; then
+            APK_AVF_STRINGS="$(strings /tmp/verify-release-apk/lib/arm64-v8a/libavfilter.so /tmp/verify-release-apk/lib/arm64-v8a/libavutil.so 2>/dev/null || true)"
+            if ! grep -qF -- "--enable-libplacebo" <<< "${APK_AVF_STRINGS}" || ! grep -qF -- "--enable-vulkan" <<< "${APK_AVF_STRINGS}"; then
+              echo "::error::KRITIK HATA: Release APK FFmpeg yapilandirmasinda --enable-libplacebo / --enable-vulkan bulunamadi!"
+              exit 1
+            fi
+            if ! grep -qE '(pl_vulkan_create|pl_vulkan_import|vf_libplacebo)' <<< "${APK_AVF_STRINGS}"; then
+              echo "::error::KRITIK HATA: Release APK libavfilter.so icinde libplacebo sembolleri bulunamadi!"
+              exit 1
+            fi
+            if [ ! -f "/tmp/verify-release-apk/lib/arm64-v8a/libc++_shared.so" ]; then
+              echo "::error::KRITIK HATA: Release APK icinde libc++_shared.so bulunamadi!"
+              exit 1
+            fi
+            if ! readelf -d /tmp/verify-release-apk/lib/arm64-v8a/libavfilter.so 2>/dev/null | grep '(NEEDED)' | grep -qF 'libvulkan.so'; then
+              echo "::error::KRITIK HATA: Release APK libavfilter.so libvulkan.so baglantisini icermiyor!"
+              exit 1
+            fi
+            echo "Dogrulandi! Release APK Vulkan + libplacebo + libc++_shared destegi aktif."
           fi
 
           for ai_lib in libsherpa-onnx-jni.so libonnxruntime.so libonnxruntime4j_jni.so; do

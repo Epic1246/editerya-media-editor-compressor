@@ -19,6 +19,23 @@ OUT_AAR="${OUT_DIR}/ffmpeg-kit-custom-arm64-gpl.aar"
 OUT_INFO="${OUT_DIR}/ffmpeg-kit-custom-arm64-gpl.aar.info.txt"
 FFMPEGKIT_REPO_URL="${FFMPEGKIT_REPO_URL:-https://github.com/arthenica/ffmpeg-kit-next.git}"
 FFMPEGKIT_REF="${FFMPEGKIT_REF:-}"
+FFMPEGKIT_ENABLE_LIBPLACEBO="${FFMPEGKIT_ENABLE_LIBPLACEBO:-0}"
+
+for arg in "$@"; do
+  case "${arg}" in
+    --enable-libplacebo)
+      FFMPEGKIT_ENABLE_LIBPLACEBO="1"
+      ;;
+    --disable-libplacebo)
+      FFMPEGKIT_ENABLE_LIBPLACEBO="0"
+      ;;
+    *)
+      echo "[error] Unknown argument: ${arg}" >&2
+      exit 1
+      ;;
+  esac
+done
+export FFMPEGKIT_ENABLE_LIBPLACEBO
 
 echo "=================================================================="
 echo " FFmpeg Compressor & Editor — FFmpegKit Next (ARM64-O3 SIMD) Build"
@@ -45,6 +62,7 @@ fi
 export NIXPKGS_ALLOW_UNFREE=1
 echo "[env] nix = $(nix --version)"
 echo "[env] repo = ${FFMPEGKIT_REPO_URL}"
+echo "[env] libplacebo = ${FFMPEGKIT_ENABLE_LIBPLACEBO}"
 
 # 2. Clone arthenica/ffmpeg-kit-next
 rm -rf "${WORK_DIR}"
@@ -70,8 +88,11 @@ chmod +x ./nix-android.sh
 [[ -f "./android.sh" ]] && chmod +x ./android.sh
 
 # 3. Apply surgical ARM64-O3 + runtime-dispatched SIMD patches (baseline armv8-a, zero SIGILL)
+#    plus optional Vulkan-Headers + glslang + libplacebo hooks (active only when FFMPEGKIT_ENABLE_LIBPLACEBO=1)
 echo "[patch] Applying ARM64-O3 runtime-dispatched SIMD patches..."
-python3 "${REPO_ROOT}/scripts/patch_ffmpegkit_arm64_simd.py" --repo "${WORK_DIR}/ffmpeg-kit-next"
+python3 "${REPO_ROOT}/scripts/patch_ffmpegkit_arm64_simd.py" \
+  --repo "${WORK_DIR}/ffmpeg-kit-next" \
+  --libplacebo-stack-script "${REPO_ROOT}/scripts/build_libplacebo_stack_android.sh"
 
 # 4. Auto-discover the newest Android NDK r27+/r28+ Nix profile from ./nix-android.sh --list-profiles
 PROFILES_RAW="$(./nix-android.sh --list-profiles 2>&1 || true)"
@@ -542,7 +563,39 @@ if ! grep -qE '(ass_render_frame|--enable-libass)' <<< "${CODEC_STRINGS}"; then
   echo "[error] Compiled arm64-v8a libavfilter does not include libass hardsub support!" >&2
   exit 1
 fi
-echo "[verify] Gate 2 passed (arm64-v8a .so + libx264, libx265 8-bit+10-bit Main10, libmp3lame, libass verified)."
+if [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO}" == "1" ]]; then
+  AVFILTER_STRINGS="$(strings "${ARM64_JNI_DIR}/libavfilter.so" "${ARM64_JNI_DIR}/libavutil.so" 2>/dev/null || true)"
+  if ! grep -qF -- "--enable-libplacebo" <<< "${AVFILTER_STRINGS}"; then
+    echo "[error] FFMPEGKIT_ENABLE_LIBPLACEBO=1 but compiled libraries are missing '--enable-libplacebo'!" >&2
+    exit 1
+  fi
+  if ! grep -qF -- "--enable-vulkan" <<< "${AVFILTER_STRINGS}"; then
+    echo "[error] FFMPEGKIT_ENABLE_LIBPLACEBO=1 but compiled libraries are missing '--enable-vulkan'!" >&2
+    exit 1
+  fi
+  if ! grep -qE '(pl_vulkan_create|pl_vulkan_import|vf_libplacebo|libplacebo)' <<< "${AVFILTER_STRINGS}"; then
+    echo "[error] FFMPEGKIT_ENABLE_LIBPLACEBO=1 but libavfilter.so does not contain libplacebo Vulkan symbols!" >&2
+    exit 1
+  fi
+  if [[ ! -f "${ARM64_JNI_DIR}/libc++_shared.so" ]]; then
+    echo "[error] FFMPEGKIT_ENABLE_LIBPLACEBO=1 but libc++_shared.so is missing from ${ARM64_JNI_DIR}!" >&2
+    exit 1
+  fi
+  AVFILTER_NEEDED="$(readelf -d "${ARM64_JNI_DIR}/libavfilter.so" 2>/dev/null | grep '(NEEDED)' || true)"
+  echo "[verify] libavfilter.so DT_NEEDED entries:"
+  echo "${AVFILTER_NEEDED}"
+  if ! grep -qF "libvulkan.so" <<< "${AVFILTER_NEEDED}"; then
+    echo "[error] FFMPEGKIT_ENABLE_LIBPLACEBO=1 but libavfilter.so does not link libvulkan.so!" >&2
+    exit 1
+  fi
+  if ! grep -qF "libc++_shared.so" <<< "${AVFILTER_NEEDED}"; then
+    echo "[error] FFMPEGKIT_ENABLE_LIBPLACEBO=1 but libavfilter.so does not link libc++_shared.so!" >&2
+    exit 1
+  fi
+  echo "[verify] Gate 2 passed (arm64-v8a .so + libx264, libx265 8-bit+10-bit Main10, libmp3lame, libass, Vulkan + libplacebo + glslang verified)."
+else
+  echo "[verify] Gate 2 passed (arm64-v8a .so + libx264, libx265 8-bit+10-bit Main10, libmp3lame, libass verified)."
+fi
 
 # Gate 3: 16 KB ELF page-size alignment check across EVERY bundled arm64-v8a .so library
 echo "[verify] Checking 16 KB ELF page alignment across arm64-v8a .so libraries..."
@@ -570,7 +623,7 @@ PYEOF
 # Gate 4: Extract compiled FFmpeg version + compiler + configuration + SIMD capability telemetry
 if [[ -f "${WORK_DIR}/ffmpeg-kit-next/build.log" ]]; then
   echo "[verify] === Build log FFmpeg/NDK verification lines ==="
-  grep -E '\[(ndk-override|ffmpeg|ffmpeg-verify|dav1d|libvpx|x264|x265)\]' "${WORK_DIR}/ffmpeg-kit-next/build.log" | tail -n 50 || true
+  grep -E '\[(ndk-override|libplacebo-stack|ffmpeg|ffmpeg-verify|dav1d|libvpx|x264|x265)\]' "${WORK_DIR}/ffmpeg-kit-next/build.log" | tail -n 60 || true
 fi
 DETECTED_FFMPEG_VER="$(grep -oE '^[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._]+)?$' <<< "$(strings "${ARM64_JNI_DIR}/libavutil.so" 2>/dev/null || true)" | grep -E '^[7-9]\.|^[1-9][0-9]\.' | head -n 1 || true)"
 DETECTED_CLANG_VER="$(readelf -p .comment "${ARM64_JNI_DIR}/libavcodec.so" 2>/dev/null | grep -i 'clang' | head -n 1 | sed 's/^[[:space:]]*\[[^]]*\][[:space:]]*//' || true)"
@@ -581,9 +634,27 @@ DETECTED_FFMPEG_CONF="$(strings "${ARM64_JNI_DIR}/libavutil.so" 2>/dev/null | gr
 SIMD_REPORT="$(grep -iE 'DotProd|I8MM|Neon_DotProd|Neon_I8MM|using cpu capabilities' <<< "${CODEC_STRINGS}" | sort -u | head -n 12 || true)"
 AAR_MB="$(awk "BEGIN { printf \"%.2f\", ${AAR_SIZE} / 1048576 }")"
 
+LIBPLACEBO_ENABLED_STR="false"
+LIBPLACEBO_VER_STR="none"
+GLSLANG_VER_STR="none"
+VULKAN_HDR_VER_STR="none"
+if [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO}" == "1" ]]; then
+  LIBPLACEBO_ENABLED_STR="true"
+  LP_STACK_INFO="$(find "${WORK_DIR}/ffmpeg-kit-next/prebuilt" -maxdepth 3 -type f -name 'libplacebo-stack.info' 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${LP_STACK_INFO}" && -f "${LP_STACK_INFO}" ]]; then
+    LIBPLACEBO_VER_STR="$(sed -nE 's/^libplacebo_version=(.*)$/\1/p' "${LP_STACK_INFO}" | head -n 1 || true)"
+    GLSLANG_VER_STR="$(sed -nE 's/^glslang_version=(.*)$/\1/p' "${LP_STACK_INFO}" | head -n 1 || true)"
+    VULKAN_HDR_VER_STR="$(sed -nE 's/^vulkan_headers_version=(.*)$/\1/p' "${LP_STACK_INFO}" | head -n 1 || true)"
+  fi
+fi
+
 cp "${BUILT_AAR}" "${OUT_AAR}"
 {
-  echo "engine=FFmpegKit-Next-ARM64-O3-LTO3-SIMD"
+  if [[ "${FFMPEGKIT_ENABLE_LIBPLACEBO}" == "1" ]]; then
+    echo "engine=FFmpegKit-Next-ARM64-O3-LTO3-SIMD-Libplacebo"
+  else
+    echo "engine=FFmpegKit-Next-ARM64-O3-LTO3-SIMD"
+  fi
   echo "upstream_repo=${FFMPEGKIT_REPO_URL}"
   echo "upstream_commit=${UPSTREAM_COMMIT}"
   echo "detected_ffmpeg_version=${DETECTED_FFMPEG_VER:-unknown}"
@@ -592,6 +663,10 @@ cp "${BUILT_AAR}" "${OUT_AAR}"
   echo "detected_clang=${DETECTED_CLANG_VER:-unknown}"
   echo "aar_size_mb=${AAR_MB}"
   echo "bundles_smart_exception=${BUNDLES_SMART_EXCEPTION}"
+  echo "libplacebo_enabled=${LIBPLACEBO_ENABLED_STR}"
+  echo "libplacebo_version=${LIBPLACEBO_VER_STR:-unknown}"
+  echo "glslang_version=${GLSLANG_VER_STR:-unknown}"
+  echo "vulkan_headers_version=${VULKAN_HDR_VER_STR:-unknown}"
   echo "flags=${BUILD_FLAGS[*]}"
   echo "ffmpeg_configuration=${DETECTED_FFMPEG_CONF:-unknown}"
   echo "simd_symbols_found:"

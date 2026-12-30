@@ -197,6 +197,8 @@ data class EncoderCapabilities(
     val x265Supports10Bit: Boolean = true,
     val libassSupportsHardsub: Boolean = true,
     val zscaleSupportsTonemap: Boolean = false,
+    val libplaceboCompiled: Boolean = false,
+    val libplaceboSupportsVulkan: Boolean = false,
     val probed: Boolean = false
 )
 

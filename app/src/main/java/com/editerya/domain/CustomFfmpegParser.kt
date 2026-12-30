@@ -389,6 +389,7 @@ object CustomFfmpegParser {
     )
     private val TURKISH_DECIMAL_REGEX = Regex("^(\\d+),(\\d+)$")
     private val TURKISH_TIMESTAMP_DECIMAL_REGEX = Regex("^(-?\\d{1,2}(?::\\d{1,2}){0,2}),(\\d+)$")
+    private val LIBPLACEBO_FILTER_REGEX = Regex("\\blibplacebo\\b", RegexOption.IGNORE_CASE)
 
     /**
      * Builds a full multi-step execution plan for either live preview (`inputTokenProvider = { "\$IN" }`)
@@ -530,6 +531,8 @@ object CustomFfmpegParser {
             var sawVnFlag = false
             var sawSingleFrameFlag = false
             var sawPaletteUse = false
+            var sawLibplacebo = false
+            var sawVulkanHwDevice = false
             var explicitOutputFormat: String? = null
             var detectedVideoCodec: String? = null
             var detectedAudioCodec: String? = null
@@ -548,8 +551,26 @@ object CustomFfmpegParser {
                 if ((lower == "-frames:v" || lower == "-vframes") && cleanedTokens.getOrNull(scanIdx + 1) == "1") {
                     sawSingleFrameFlag = true
                 }
-                if (lower in FILTER_FLAGS && cleanedTokens.getOrNull(scanIdx + 1)?.contains("paletteuse", ignoreCase = true) == true) {
-                    sawPaletteUse = true
+                val isVideoFilterFlag = lower in FILTER_FLAGS ||
+                    lower.startsWith("-vf:") ||
+                    lower.startsWith("-filter:v:")
+                if (isVideoFilterFlag && scanIdx + 1 < cleanedTokens.size) {
+                    val (preFilterVal, _, _) = collectFilterArgument(cleanedTokens, scanIdx + 1)
+                    if (preFilterVal.contains("paletteuse", ignoreCase = true)) {
+                        sawPaletteUse = true
+                    }
+                    if (LIBPLACEBO_FILTER_REGEX.containsMatchIn(preFilterVal)) {
+                        sawLibplacebo = true
+                    }
+                }
+                if (lower == "-hwaccel" && cleanedTokens.getOrNull(scanIdx + 1)?.equals("vulkan", ignoreCase = true) == true) {
+                    sawVulkanHwDevice = true
+                }
+                if (lower == "-init_hw_device" && scanIdx + 1 < cleanedTokens.size) {
+                    val initDevLower = cleanedTokens[scanIdx + 1].lowercase(Locale.US)
+                    if (initDevLower == "vulkan" || initDevLower.startsWith("vulkan=") || initDevLower.startsWith("vulkan:")) {
+                        sawVulkanHwDevice = true
+                    }
                 }
                 if (lower == "-lavfi" && scanIdx + 1 < cleanedTokens.size) {
                     val graphArg = cleanedTokens[scanIdx + 1]
@@ -727,9 +748,16 @@ object CustomFfmpegParser {
                     continue
                 }
 
-                // Strip desktop-only `-hwaccel <cuda|vaapi|videotoolbox|...>` and related HW device flags
+                // Strip desktop-only `-hwaccel <cuda|vaapi|videotoolbox|...>` and related HW device flags,
+                // EXCEPT preserve Vulkan device/accel flags when the command explicitly uses `libplacebo`.
                 if (lower == "-hwaccel" && i + 1 < cleanedTokens.size) {
                     val hwVal = cleanedTokens[i + 1].lowercase(Locale.US)
+                    if (sawLibplacebo && hwVal == "vulkan") {
+                        outArgs.add("-hwaccel")
+                        outArgs.add(cleanedTokens[i + 1])
+                        i += 2
+                        continue
+                    }
                     if (hwVal in DESKTOP_HWACCEL_VALUES) {
                         adaptedDesktopCodecCount++
                         i += 2
@@ -737,6 +765,22 @@ object CustomFfmpegParser {
                     }
                 }
                 if (lower in DESKTOP_HW_ONLY_VALUE_FLAGS && i + 1 < cleanedTokens.size) {
+                    val flagVal = cleanedTokens[i + 1]
+                    val flagValLower = flagVal.lowercase(Locale.US)
+                    val keepVulkanFlag = sawLibplacebo && when (lower) {
+                        "-init_hw_device" ->
+                            flagValLower == "vulkan" || flagValLower.startsWith("vulkan=") || flagValLower.startsWith("vulkan:")
+                        "-filter_hw_device" -> true
+                        "-hwaccel_output_format" -> flagValLower == "vulkan"
+                        "-hwaccel_device" -> sawVulkanHwDevice
+                        else -> false
+                    }
+                    if (keepVulkanFlag) {
+                        outArgs.add(lower)
+                        outArgs.add(flagVal)
+                        i += 2
+                        continue
+                    }
                     adaptedDesktopCodecCount++
                     i += 2
                     continue
@@ -811,13 +855,19 @@ object CustomFfmpegParser {
                     continue
                 }
 
-                // Handle filter flags (`-vf`, `-af`, `-filter_complex`, etc.):
+                // Handle filter flags (`-vf`, `-af`, `-filter_complex`, `-vf:0`, `-filter:v:0`, etc.):
                 // merge unquoted space-split filter fragments (`scale=1280:-2, fps=30`), adapt GPU filters,
                 // and route relative file paths (`subtitles=subs.srt`, `stats_file=psnr.log`, `result=t.trf`) to workDir
-                if (lower in FILTER_FLAGS && i + 1 < cleanedTokens.size) {
+                val isFilterArgFlag = lower in FILTER_FLAGS ||
+                    lower.startsWith("-vf:") ||
+                    lower.startsWith("-filter:v:")
+                if (isFilterArgFlag && i + 1 < cleanedTokens.size) {
                     val (mergedFilter, consumedCount, didMerge) = collectFilterArgument(cleanedTokens, i + 1)
                     if (didMerge) fixedSyntaxCount++
-                    val (androidFilter, didAdaptFilter) = adaptFilterForAndroid(mergedFilter)
+                    val (androidFilter, didAdaptFilter) = adaptFilterForAndroid(
+                        filter = mergedFilter,
+                        preserveVulkanTransfer = sawLibplacebo
+                    )
                     if (didAdaptFilter) adaptedDesktopCodecCount++
                     val routedFilter = rewriteFilterFilePaths(
                         filter = androidFilter,
@@ -2319,8 +2369,15 @@ object CustomFfmpegParser {
         return Triple(sb.toString(), consumed, merged)
     }
 
-    /** Rewrites desktop GPU filter names (`scale_cuda=`, `scale_vaapi=`, `hwupload_cuda`, `hwdownload`) to CPU filters. */
-    private fun adaptFilterForAndroid(filter: String): Pair<String, Boolean> {
+    /**
+     * Rewrites desktop GPU filter names (`scale_cuda=`, `scale_vaapi=`, `hwupload_cuda`, `hwdownload`)
+     * to CPU filters, preserving `hwupload` / `hwdownload` when [preserveVulkanTransfer] is true
+     * (i.e. the command explicitly invokes `libplacebo`).
+     */
+    private fun adaptFilterForAndroid(
+        filter: String,
+        preserveVulkanTransfer: Boolean = false
+    ): Pair<String, Boolean> {
         var result = filter
         var adapted = false
 
@@ -2334,7 +2391,11 @@ object CustomFfmpegParser {
             result = gpuFpsRegex.replace(result, "fps=")
             adapted = true
         }
-        val hwTransferRegex = Regex("\\b(?:hwupload_cuda|hwupload|hwdownload)(?:=[^,;\\s]+)?", RegexOption.IGNORE_CASE)
+        val hwTransferRegex = if (preserveVulkanTransfer) {
+            Regex("\\bhwupload_cuda(?:=[^,;\\s]+)?", RegexOption.IGNORE_CASE)
+        } else {
+            Regex("\\b(?:hwupload_cuda|hwupload|hwdownload)(?:=[^,;\\s]+)?", RegexOption.IGNORE_CASE)
+        }
         if (hwTransferRegex.containsMatchIn(result)) {
             result = hwTransferRegex.replace(result, "")
             // Clean up any leftover double/leading/trailing commas around removed hwupload/hwdownload stages

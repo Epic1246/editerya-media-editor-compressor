@@ -18,6 +18,7 @@ import com.arthenica.ffmpegkit.ReturnCode
 import com.editerya.BuildConfig
 import com.editerya.domain.ActiveEncoderSimdReport
 import com.editerya.domain.AppLanguageController
+import com.editerya.domain.BitDepthOption
 import com.editerya.domain.EncoderCapabilities
 import com.editerya.domain.FfmpegMath
 import com.editerya.domain.KeyframePointResult
@@ -153,8 +154,12 @@ object FfmpegEngine {
     @Volatile
     private var x265SimdProbed: Boolean = false
 
+    @Volatile
+    private var cachedLibplaceboVulkanRuntime: Boolean? = null
+
     private val previewFallbackMutex = Mutex()
     private val simdProbeMutex = Mutex()
+    private val libplaceboProbeMutex = Mutex()
     private val activeSessionCompletion = AtomicReference<CompletableDeferred<Unit>?>(null)
     private val ffmpegExecThreadCounter = AtomicInteger(1)
 
@@ -1422,11 +1427,44 @@ object FfmpegEngine {
                 else -> false
             }
 
+            // Tier 1: `-h filter=libplacebo` (may return empty on FFmpeg 9 due to AV_LOG_STDERR/stdout routing)
+            val lpHelpSession = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-h", "filter=libplacebo"))
+            val lpHelpOut = buildString {
+                append(lpHelpSession.getAllLogsAsString().orEmpty())
+                append('\n')
+                append(lpHelpSession.getOutput().orEmpty())
+            }
+            var libplaceboCompiled = parseLibplaceboHelpOutput(lpHelpOut)
+
+            // Tier 2: `-buildconf` logs at AV_LOG_INFO in ffmpeg-kit-next opt_common.c (reliable on FFmpeg 9)
+            if (libplaceboCompiled == null) {
+                val buildconfSession = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-buildconf"))
+                val buildconfOut = buildString {
+                    append(buildconfSession.getAllLogsAsString().orEmpty())
+                    append('\n')
+                    append(buildconfSession.getOutput().orEmpty())
+                }
+                libplaceboCompiled = parseLibplaceboBuildconfOutput(buildconfOut)
+            }
+
+            // Tier 3: Fall back ONLY to explicit BuildConfig.LIBPLACEBO_BUNDLED (never CUSTOM_ARM64_SIMD_FFMPEG)
+            val effectiveLibplaceboCompiled = libplaceboCompiled ?: BuildConfig.LIBPLACEBO_BUNDLED
+
+            // Verify real Android Vulkan ICD + glslang shader compilation via 1-frame 64x64 null smoke test
+            // ONLY when libplacebo is actually compiled into this build (0 ms overhead on main/main-test).
+            val libplaceboVulkanReady = if (effectiveLibplaceboCompiled) {
+                probeLibplaceboVulkanRuntime()
+            } else {
+                false
+            }
+
             val caps = EncoderCapabilities(
                 x264Supports10Bit = x264Out.contains("yuv420p10le"),
                 x265Supports10Bit = x265TenBit,
                 libassSupportsHardsub = libassSupported,
                 zscaleSupportsTonemap = zscaleSupported,
+                libplaceboCompiled = effectiveLibplaceboCompiled || libplaceboVulkanReady,
+                libplaceboSupportsVulkan = libplaceboVulkanReady && cachedLibplaceboVulkanRuntime != false,
                 probed = true
             )
             cachedCapabilities = caps
@@ -1437,6 +1475,212 @@ object FfmpegEngine {
             }
             EncoderCapabilities(probed = false)
         }
+    }
+
+    /**
+     * Parses `ffmpeg -hide_banner -h filter=libplacebo` output.
+     * Returns `true` / `false` when conclusive, or `null` when empty/ambiguous (FFmpeg 9 stdout/AV_LOG_STDERR).
+     */
+    internal fun parseLibplaceboHelpOutput(raw: String): Boolean? {
+        if (raw.isBlank()) return null
+        if (raw.contains("Unknown filter", ignoreCase = true)) return false
+        if (raw.contains("Filter libplacebo", ignoreCase = true) ||
+            raw.contains("libplacebo AVOptions", ignoreCase = true) ||
+            raw.contains("tonemapping", ignoreCase = true)
+        ) {
+            return true
+        }
+        return null
+    }
+
+    /**
+     * Parses `ffmpeg -hide_banner -buildconf` output (emitted at `AV_LOG_INFO` in ffmpeg-kit-next).
+     * Returns `true` when both `--enable-libplacebo` and `--enable-vulkan` are present, `false` when
+     * valid configure flags were returned without them, or `null` when output is blank/unrecognized.
+     */
+    internal fun parseLibplaceboBuildconfOutput(raw: String): Boolean? {
+        if (raw.isBlank()) return null
+        val hasLibplacebo = raw.contains("--enable-libplacebo")
+        val hasVulkan = raw.contains("--enable-vulkan")
+        if (hasLibplacebo && hasVulkan) return true
+        if (raw.contains("--enable-") || raw.contains("--disable-") || raw.contains("configuration:")) {
+            return false
+        }
+        return null
+    }
+
+    /**
+     * Verifies real runtime Vulkan ICD + `libplacebo` + `glslang` execution via a single 64x64
+     * CPU-frame null test (`ReturnCode.isSuccess` is independent of FFmpeg 9 stdout/av_log behavior,
+     * and avoids `hwupload` so mobile GPUs without multi-plane YCbCr Vulkan extensions still succeed).
+     * Cached process-wide so the GPU probe runs at most once.
+     */
+    suspend fun probeLibplaceboVulkanRuntime(): Boolean = withContext(Dispatchers.IO) {
+        cachedLibplaceboVulkanRuntime?.let { return@withContext it }
+        libplaceboProbeMutex.withLock {
+            cachedLibplaceboVulkanRuntime?.let { return@withLock it }
+            ensureSilentLogcat()
+            val ok = runCatching {
+                val session = FFmpegKit.executeWithArguments(
+                    arrayOf(
+                        "-hide_banner",
+                        "-loglevel", "error",
+                        "-f", "rawvideo",
+                        "-pix_fmt", "yuv420p",
+                        "-s", "64x64",
+                        "-r", "1",
+                        "-i", "/dev/zero",
+                        "-frames:v", "1",
+                        "-vf", "libplacebo=w=64:h=64:format=yuv420p",
+                        "-f", "null",
+                        "/dev/null"
+                    )
+                )
+                ReturnCode.isSuccess(session.getReturnCode())
+            }.getOrDefault(false)
+            cachedLibplaceboVulkanRuntime = ok
+            ok
+        }
+    }
+
+    internal const val LOG_HDR_TONEMAP_LIBPLACEBO = "[HDR→SDR] libplacebo (Vulkan GPU · BT.2390)"
+    internal const val LOG_HDR_TONEMAP_ZSCALE = "[HDR→SDR] zscale + hable (CPU)"
+    internal const val LOG_HDR_TONEMAP_FALLBACK =
+        "[HDR→SDR] Vulkan/libplacebo hatası — zscale + hable (CPU) yedeğine geçiliyor"
+
+    internal enum class HdrTonemapEngine(val terminalLogLine: String?) {
+        NONE(null),
+        LIBPLACEBO_VULKAN(LOG_HDR_TONEMAP_LIBPLACEBO),
+        ZSCALE_CPU(LOG_HDR_TONEMAP_ZSCALE)
+    }
+
+    internal data class HdrTonemapPlan(
+        val engine: HdrTonemapEngine,
+        val useLibplaceboTonemap: Boolean,
+        val enableHdrToSdrTonemap: Boolean,
+        val canFallbackToZscale: Boolean
+    )
+
+    internal fun resolveHdrTonemapPlan(
+        media: MediaInfo,
+        config: ModeConfigState,
+        capabilities: EncoderCapabilities
+    ): HdrTonemapPlan {
+        if (!media.hasExplicitHdrTransfer ||
+            config.bitDepth != BitDepthOption.BIT_8 ||
+            !FfmpegMath.modeReencodesVideo(config)
+        ) {
+            return HdrTonemapPlan(
+                engine = HdrTonemapEngine.NONE,
+                useLibplaceboTonemap = false,
+                enableHdrToSdrTonemap = false,
+                canFallbackToZscale = false
+            )
+        }
+        return when {
+            capabilities.libplaceboSupportsVulkan -> HdrTonemapPlan(
+                engine = HdrTonemapEngine.LIBPLACEBO_VULKAN,
+                useLibplaceboTonemap = true,
+                enableHdrToSdrTonemap = false,
+                canFallbackToZscale = capabilities.zscaleSupportsTonemap
+            )
+            capabilities.zscaleSupportsTonemap -> HdrTonemapPlan(
+                engine = HdrTonemapEngine.ZSCALE_CPU,
+                useLibplaceboTonemap = false,
+                enableHdrToSdrTonemap = true,
+                canFallbackToZscale = false
+            )
+            else -> HdrTonemapPlan(
+                engine = HdrTonemapEngine.NONE,
+                useLibplaceboTonemap = false,
+                enableHdrToSdrTonemap = false,
+                canFallbackToZscale = false
+            )
+        }
+    }
+
+    /**
+     * Disables Vulkan `libplacebo` for the remainder of the current process after a real-world
+     * HDR encode fails with a Vulkan/libplacebo runtime error despite passing the 64x64 probe.
+     * Updates both the runtime probe cache and any cached [EncoderCapabilities] snapshot so
+     * subsequent jobs immediately route to CPU `zscale + hable` without crashing again.
+     */
+    fun disableLibplaceboVulkanForSession() {
+        cachedLibplaceboVulkanRuntime = false
+        cachedCapabilities?.let { prev ->
+            if (prev.libplaceboSupportsVulkan) {
+                cachedCapabilities = prev.copy(libplaceboSupportsVulkan = false)
+            }
+        }
+    }
+
+    internal fun seedLibplaceboCacheForTest(
+        capabilities: EncoderCapabilities?,
+        vulkanRuntime: Boolean?
+    ) {
+        cachedCapabilities = capabilities
+        cachedLibplaceboVulkanRuntime = vulkanRuntime
+    }
+
+    internal fun getCachedCapabilitiesForTest(): EncoderCapabilities? = cachedCapabilities
+
+    internal fun getCachedLibplaceboVulkanRuntimeForTest(): Boolean? = cachedLibplaceboVulkanRuntime
+
+    private val LIBPLACEBO_VULKAN_ERROR_MARKERS = listOf(
+        "libplacebo",
+        "vulkan",
+        "vkcreatedevice",
+        "vkcreateinstance",
+        "vk_error_",
+        "vkqueue",
+        "vkallocate",
+        "vkmapmemory",
+        "vksubmit",
+        "failed creating vulkan device",
+        "found no suitable device",
+        "pl_vulkan",
+        "pl_gpu",
+        "pl_renderer",
+        "pl_dispatch",
+        "pl_shader",
+        "glslang",
+        "shaderc",
+        "spir-v",
+        "spirv"
+    )
+
+    internal fun isRemoteWorkerDisconnectedFailure(result: FfmpegStepResult): Boolean {
+        if (result.success || result.cancelled) return false
+        return result.rawOutput.contains("Encoder worker process disconnected", ignoreCase = true) ||
+            result.logs.any { it.contains("Encoder worker process disconnected", ignoreCase = true) }
+    }
+
+    /**
+     * Detects runtime Vulkan / `libplacebo` / shader-compiler failures (including `:encoder`
+     * worker disconnects caused by buggy mobile Vulkan ICDs) so software HDR->SDR jobs can
+     * transparently fall back to CPU `zscale + hable` without masking unrelated I/O or mux errors.
+     */
+    internal fun isLibplaceboVulkanFailure(result: FfmpegStepResult): Boolean {
+        if (result.success || result.cancelled) return false
+        val combined = buildString {
+            append(result.rawOutput)
+            if (result.logs.isNotEmpty()) {
+                append('\n')
+                result.logs.forEach {
+                    append(it)
+                    append('\n')
+                }
+            }
+        }
+        if (combined.isBlank()) return false
+        val lower = combined.lowercase(Locale.US)
+        if (lower.contains("no space left on device") || lower.contains("enospc")) {
+            return false
+        }
+        if (isRemoteWorkerDisconnectedFailure(result)) {
+            return true
+        }
+        return LIBPLACEBO_VULKAN_ERROR_MARKERS.any { marker -> lower.contains(marker) }
     }
 
     data class LoadedExternalSubtitle(

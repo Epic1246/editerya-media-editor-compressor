@@ -2307,11 +2307,42 @@ object FfmpegMath {
         }
     }
 
+    internal const val LIBPLACEBO_HDR_TO_SDR_TONEMAP_FILTER =
+        "libplacebo=tonemapping=bt.2390:peak_detect=true:contrast_recovery=0.3:gamut_mode=perceptual:" +
+            "colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p," +
+            "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA," +
+            "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
+
+    /**
+     * Returns `true` when [config] runs a video re-encode filtergraph (so HDR->SDR tone-mapping
+     * can actually execute) rather than video stream-copy or audio-only extraction.
+     */
+    internal fun modeReencodesVideo(config: ModeConfigState): Boolean = when (config.mode) {
+        ProcessingMode.DISCORD_20MB,
+        ProcessingMode.WHATSAPP_100MB,
+        ProcessingMode.GMAIL_25MB,
+        ProcessingMode.CUSTOM_SIZE,
+        ProcessingMode.VIDEO_ONLY_CRF,
+        ProcessingMode.VIDEO_AND_AUDIO_CRF -> true
+        ProcessingMode.TRIM_VIDEO ->
+            config.trimSubMode == TrimSubMode.CRF_AUDIO_COPY ||
+                config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC
+        ProcessingMode.EMBED_SUBTITLES ->
+            config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB
+        ProcessingMode.REMUX_FORMAT,
+        ProcessingMode.AUDIO_ONLY_AAC,
+        ProcessingMode.EXTRACT_AUDIO,
+        ProcessingMode.CUSTOM_COMMAND -> false
+    }
+
     /**
      * Resolves colorimetry preservation (zero encoding-speed overhead) and HDR->SDR tone-mapping:
-     * - Explicit HDR (`smpte2084` / `arib-std-b67`) encoded down to 8-bit (`BIT_8`) when
-     *   [enableHdrToSdrTonemap] is true (`zscale` + `tonemap` available): inserts Hable HDR->SDR
-     *   BT.709 tone-mapping after any downscale so 8-bit outputs never look washed out in HW/HW+.
+     * - Explicit HDR (`smpte2084` / `arib-std-b67`) encoded down to 8-bit (`BIT_8`):
+     *   - When [useLibplaceboTonemap] is true: uses Vulkan GPU `libplacebo` BT.2390 tone-mapping
+     *     with perceptual gamut compression and strips ONLY HDR10 static side data
+     *     (`MASTERING_DISPLAY_METADATA`, `CONTENT_LIGHT_LEVEL`) so portrait `DISPLAYMATRIX` stays intact.
+     *   - Else when [enableHdrToSdrTonemap] is true (`zscale` + `tonemap` available): inserts Hable
+     *     HDR->SDR BT.709 tone-mapping after any downscale so 8-bit outputs never look washed out in HW/HW+.
      * - 10-bit HEVC (`BIT_10`) or SDR encodes: preserves exact valid source VUI colorimetry
      *   (`-color_primaries`, `-color_trc`, `-colorspace`, `-color_range`, x265 VUI & HDR10 SEI,
      *   and metadata-only `setparams` so FFmpeg 9.0.2 never overwrites encoder `color_primaries`/
@@ -2324,7 +2355,8 @@ object FfmpegMath {
     private fun buildColorAndHdrPlan(
         media: MediaInfo,
         targetBitDepth: BitDepthOption,
-        enableHdrToSdrTonemap: Boolean
+        enableHdrToSdrTonemap: Boolean,
+        useLibplaceboTonemap: Boolean = false
     ): ColorAndHdrPlan {
         val prim = normalizeColorPrimary(media.colorPrimaries)
         val trc = normalizeColorTransfer(media.colorTransfer)
@@ -2333,19 +2365,22 @@ object FfmpegMath {
 
         // HDR -> 8-bit SDR tone-mapping (only when source carries an explicit HDR transfer curve)
         if (media.hasExplicitHdrTransfer && targetBitDepth == BitDepthOption.BIT_8) {
-            if (!enableHdrToSdrTonemap) {
+            if (!useLibplaceboTonemap && !enableHdrToSdrTonemap) {
                 return ColorAndHdrPlan()
             }
-            val inTrc = trc ?: "smpte2084"
-            val inPrim = prim ?: "bt2020"
-            val inMatrix = space ?: "bt2020nc"
-            val inRange = rangePair?.first ?: "tv"
-            val tonemapVf =
+            val tonemapVf = if (useLibplaceboTonemap) {
+                LIBPLACEBO_HDR_TO_SDR_TONEMAP_FILTER
+            } else {
+                val inTrc = trc ?: "smpte2084"
+                val inPrim = prim ?: "bt2020"
+                val inMatrix = space ?: "bt2020nc"
+                val inRange = rangePair?.first ?: "tv"
                 "zscale=tin=$inTrc:min=$inMatrix:pin=$inPrim:rin=$inRange:t=linear:npl=100," +
                     "format=gbrpf32le," +
                     "tonemap=tonemap=hable:desat=0," +
                     "zscale=p=bt709:t=bt709:m=bt709:r=tv," +
                     "format=yuv420p"
+            }
             return ColorAndHdrPlan(
                 tonemapFilter = tonemapVf,
                 setparamsFilter = null,
@@ -2669,7 +2704,8 @@ object FfmpegMath {
         subtitleFilePath: String? = null,
         subtitleFontsDirPath: String? = null,
         liveAllowedCpuCount: Int? = null,
-        enableHdrToSdrTonemap: Boolean = false
+        enableHdrToSdrTonemap: Boolean = false,
+        useLibplaceboTonemap: Boolean = false
     ): List<FfmpegStepSpec> {
         val codec = config.codec
         val pixFmt = config.bitDepth.pixFmt
@@ -2686,7 +2722,8 @@ object FfmpegMath {
         val colorPlan = buildColorAndHdrPlan(
             media = media,
             targetBitDepth = config.bitDepth,
-            enableHdrToSdrTonemap = enableHdrToSdrTonemap
+            enableHdrToSdrTonemap = enableHdrToSdrTonemap,
+            useLibplaceboTonemap = useLibplaceboTonemap
         )
         val scaleColorSpace = if (colorPlan.tonemapFilter == null) colorPlan.resolvedColorSpace else null
         val scaleColorRange = if (colorPlan.tonemapFilter == null) colorPlan.resolvedColorRange else null
