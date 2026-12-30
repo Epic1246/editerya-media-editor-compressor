@@ -18,6 +18,7 @@ import com.arthenica.ffmpegkit.ReturnCode
 import com.editerya.BuildConfig
 import com.editerya.domain.ActiveEncoderSimdReport
 import com.editerya.domain.AppLanguageController
+import com.editerya.domain.BitDepthOption
 import com.editerya.domain.EncoderCapabilities
 import com.editerya.domain.FfmpegMath
 import com.editerya.domain.KeyframePointResult
@@ -1463,7 +1464,7 @@ object FfmpegEngine {
                 libassSupportsHardsub = libassSupported,
                 zscaleSupportsTonemap = zscaleSupported,
                 libplaceboCompiled = effectiveLibplaceboCompiled || libplaceboVulkanReady,
-                libplaceboSupportsVulkan = libplaceboVulkanReady,
+                libplaceboSupportsVulkan = libplaceboVulkanReady && cachedLibplaceboVulkanRuntime != false,
                 probed = true
             )
             cachedCapabilities = caps
@@ -1540,6 +1541,146 @@ object FfmpegEngine {
             cachedLibplaceboVulkanRuntime = ok
             ok
         }
+    }
+
+    internal const val LOG_HDR_TONEMAP_LIBPLACEBO = "[HDR→SDR] libplacebo (Vulkan GPU · BT.2390)"
+    internal const val LOG_HDR_TONEMAP_ZSCALE = "[HDR→SDR] zscale + hable (CPU)"
+    internal const val LOG_HDR_TONEMAP_FALLBACK =
+        "[HDR→SDR] Vulkan/libplacebo hatası — zscale + hable (CPU) yedeğine geçiliyor"
+
+    internal enum class HdrTonemapEngine(val terminalLogLine: String?) {
+        NONE(null),
+        LIBPLACEBO_VULKAN(LOG_HDR_TONEMAP_LIBPLACEBO),
+        ZSCALE_CPU(LOG_HDR_TONEMAP_ZSCALE)
+    }
+
+    internal data class HdrTonemapPlan(
+        val engine: HdrTonemapEngine,
+        val useLibplaceboTonemap: Boolean,
+        val enableHdrToSdrTonemap: Boolean,
+        val canFallbackToZscale: Boolean
+    )
+
+    internal fun resolveHdrTonemapPlan(
+        media: MediaInfo,
+        config: ModeConfigState,
+        capabilities: EncoderCapabilities
+    ): HdrTonemapPlan {
+        if (!media.hasExplicitHdrTransfer ||
+            config.bitDepth != BitDepthOption.BIT_8 ||
+            !FfmpegMath.modeReencodesVideo(config)
+        ) {
+            return HdrTonemapPlan(
+                engine = HdrTonemapEngine.NONE,
+                useLibplaceboTonemap = false,
+                enableHdrToSdrTonemap = false,
+                canFallbackToZscale = false
+            )
+        }
+        return when {
+            capabilities.libplaceboSupportsVulkan -> HdrTonemapPlan(
+                engine = HdrTonemapEngine.LIBPLACEBO_VULKAN,
+                useLibplaceboTonemap = true,
+                enableHdrToSdrTonemap = false,
+                canFallbackToZscale = capabilities.zscaleSupportsTonemap
+            )
+            capabilities.zscaleSupportsTonemap -> HdrTonemapPlan(
+                engine = HdrTonemapEngine.ZSCALE_CPU,
+                useLibplaceboTonemap = false,
+                enableHdrToSdrTonemap = true,
+                canFallbackToZscale = false
+            )
+            else -> HdrTonemapPlan(
+                engine = HdrTonemapEngine.NONE,
+                useLibplaceboTonemap = false,
+                enableHdrToSdrTonemap = false,
+                canFallbackToZscale = false
+            )
+        }
+    }
+
+    /**
+     * Disables Vulkan `libplacebo` for the remainder of the current process after a real-world
+     * HDR encode fails with a Vulkan/libplacebo runtime error despite passing the 64x64 probe.
+     * Updates both the runtime probe cache and any cached [EncoderCapabilities] snapshot so
+     * subsequent jobs immediately route to CPU `zscale + hable` without crashing again.
+     */
+    fun disableLibplaceboVulkanForSession() {
+        cachedLibplaceboVulkanRuntime = false
+        cachedCapabilities?.let { prev ->
+            if (prev.libplaceboSupportsVulkan) {
+                cachedCapabilities = prev.copy(libplaceboSupportsVulkan = false)
+            }
+        }
+    }
+
+    internal fun seedLibplaceboCacheForTest(
+        capabilities: EncoderCapabilities?,
+        vulkanRuntime: Boolean?
+    ) {
+        cachedCapabilities = capabilities
+        cachedLibplaceboVulkanRuntime = vulkanRuntime
+    }
+
+    internal fun getCachedCapabilitiesForTest(): EncoderCapabilities? = cachedCapabilities
+
+    internal fun getCachedLibplaceboVulkanRuntimeForTest(): Boolean? = cachedLibplaceboVulkanRuntime
+
+    private val LIBPLACEBO_VULKAN_ERROR_MARKERS = listOf(
+        "libplacebo",
+        "vulkan",
+        "vkcreatedevice",
+        "vkcreateinstance",
+        "vk_error_",
+        "vkqueue",
+        "vkallocate",
+        "vkmapmemory",
+        "vksubmit",
+        "failed creating vulkan device",
+        "found no suitable device",
+        "pl_vulkan",
+        "pl_gpu",
+        "pl_renderer",
+        "pl_dispatch",
+        "pl_shader",
+        "glslang",
+        "shaderc",
+        "spir-v",
+        "spirv"
+    )
+
+    internal fun isRemoteWorkerDisconnectedFailure(result: FfmpegStepResult): Boolean {
+        if (result.success || result.cancelled) return false
+        return result.rawOutput.contains("Encoder worker process disconnected", ignoreCase = true) ||
+            result.logs.any { it.contains("Encoder worker process disconnected", ignoreCase = true) }
+    }
+
+    /**
+     * Detects runtime Vulkan / `libplacebo` / shader-compiler failures (including `:encoder`
+     * worker disconnects caused by buggy mobile Vulkan ICDs) so software HDR->SDR jobs can
+     * transparently fall back to CPU `zscale + hable` without masking unrelated I/O or mux errors.
+     */
+    internal fun isLibplaceboVulkanFailure(result: FfmpegStepResult): Boolean {
+        if (result.success || result.cancelled) return false
+        val combined = buildString {
+            append(result.rawOutput)
+            if (result.logs.isNotEmpty()) {
+                append('\n')
+                result.logs.forEach {
+                    append(it)
+                    append('\n')
+                }
+            }
+        }
+        if (combined.isBlank()) return false
+        val lower = combined.lowercase(Locale.US)
+        if (lower.contains("no space left on device") || lower.contains("enospc")) {
+            return false
+        }
+        if (isRemoteWorkerDisconnectedFailure(result)) {
+            return true
+        }
+        return LIBPLACEBO_VULKAN_ERROR_MARKERS.any { marker -> lower.contains(marker) }
     }
 
     data class LoadedExternalSubtitle(
