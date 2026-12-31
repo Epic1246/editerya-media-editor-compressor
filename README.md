@@ -6,8 +6,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.10](https://img.shields.io/badge/v2.4.10-2E7D32?style=flat-square)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.10)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.10)
+[![v2.4.11](https://img.shields.io/badge/v2.4.11-2E7D32?style=flat-square)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.11)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.11)
 [![GPL-3.0](https://img.shields.io/badge/License-GPLv3-1E293B?style=flat-square)](LICENSE)
 
 <p>
@@ -16,15 +16,15 @@
   </a>
 </p>
 
-<a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/download/v2.4.10/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.10)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.10" height="64" />
+<a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/download/v2.4.11/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.11)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.11" height="64" />
 </a>
 
 <br/>
 <br/>
 
 <sub>
-  <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.10">Release v2.4.10 (Signed APK &amp; Source Code ZIP)</a>
+  <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.11">Release v2.4.11 (Signed APK &amp; Source Code ZIP)</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases">All Releases &amp; Beta Builds</a>
 </sub>
@@ -52,8 +52,8 @@
 🛡️ **Zero permissions & 100% offline privacy** — No gallery, storage, or account permissions required; every compression, 10-bit HDR trim, and AI subtitle runs locally on-device with zero cloud uploads, zero ads, and zero tracking (optional offline AI models download straight into private app storage and clean up automatically on uninstall).<br/>
 ✅ **Exact file sizes, first try** — Hit Discord (`20 MB`), WhatsApp (`100 MB`), Gmail (`25 MB`), or custom MB targets with adaptive 2-pass ABR.<br/>
 ✅ **Zero-copy input** — Process 50 GB+ 4K MKV movies directly via SAF without duplicating gigabytes to cache.<br/>
-✅ **Intact 10-bit HDR & wide-gamut color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata, or cleanly convert HDR and wide-gamut SDR to 8-bit BT.709 via Vulkan `libplacebo` (with automatic CPU `zscale` fallback) in FFmpeg and zero-copy OpenGL ES 3.0 BT.2390 / BT.2020→BT.709 shaders in MediaCodec Turbo.<br/>
-✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 zero-copy EGL surface pipeline (10-bit `RGBA1010102` + 8-bit GLSL ES 3.0 BT.2390 & BT.2020→BT.709 shaders for H.264 / `hevc8`) with instant FFmpeg fallback.<br/>
+✅ **Intact 10-bit HDR & wide-gamut color** — Frame-accurate HEVC Main 10 trims keep HDR10 metadata and multi-track subtitles with exact clip duration, or cleanly convert HDR and wide-gamut SDR to 8-bit BT.709 via Vulkan `libplacebo` (with automatic CPU `zscale` fallback) in FFmpeg and zero-copy OpenGL ES 3.0 BT.2390 (BT.1886) / BT.2020→BT.709 shaders in MediaCodec Turbo.<br/>
+✅ **Multi-x Hardware Turbo** — Dedicated MediaCodec / Media3 zero-copy EGL surface pipeline (10-bit `RGBA1010102` + 8-bit GLSL ES 3.0 BT.2390/BT.1886 & BT.2020→BT.709 shaders for H.264 / `hevc8`) with instant FFmpeg fallback.<br/>
 ✅ **100% Offline Auto Subtitles** — Speech segmentation, 37-language ASR, and 45 curated target languages in-app (powered by the 102-language Tencent Hy-MT3-1.8B model) running completely on your phone.<br/>
 ✅ **Raw FFmpeg & FFprobe power** — Run custom multi-step commands and filtergraphs straight on your phone.<br/>
 ✅ **Cream & Cello editorial UI** — Warm, crisp 120Hz Jetpack Compose studio with full English & Turkish support.
@@ -65,7 +65,7 @@
 - **Engine:** `FFmpeg 9.0.2` (`ffmpeg-kit-next`) · `NDK r30 Clang 21` · `-O3` · `LTO-O3` · `Zero-PLT` · `16 KB ELF`
 - **ARM64 SIMD & GPU Color:** Runtime `NEON` · `DotProd` · `I8MM` · `10-bit libx265` (`Main 10` / `hvc1`) · `libass` · `Vulkan` `libplacebo` (`glslang`) · `libzimg`
 - **Isolation:** Headless `:encoder` & `:turbo` processes · Full-core affinity · `256 KB` buffered `ffkitsaf:` · `Scudo` tuning
-- **Hardware:** `DirectMediaCodec` (`RGBA1010102` / `ABGR2101010` 10-bit EGL · GLSL ES 3.0 BT.2390 & BT.2020→BT.709 8-bit shaders) · `Media3 Transformer` · H.264 BPP limit advisor
+- **Hardware:** `DirectMediaCodec` (`RGBA1010102` / `ABGR2101010` 10-bit EGL · GLSL ES 3.0 BT.2390/BT.1886 & BT.2020→BT.709 8-bit shaders) · `Media3 Transformer` · H.264 BPP limit advisor
 - **Offline AI:** `Silero VAD` · `Smart-Turn v3.2` · `Qwen3-ASR 0.6B` (Auto-LID) · `Parakeet Ultra 0.6B` · `Balbal-v2-Manas` · `Hy-MT3-1.8B INT8` (`LiteRT-LM`, `prefill_128` batching)
 - **Background:** `mediaProcessing` & `dataSync` foreground services · Parallel `HTTP Range` resume · Sliding `PARTIAL_WAKE_LOCK`
 - **UI & Packaging:** `Jetpack Compose` · `120Hz` draw-phase animations · Bilingual (`EN` / `TR`) · R8 `arm64-v8a` · Permanent signed `com.editerya`
