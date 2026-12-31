@@ -24,6 +24,7 @@ import com.editerya.domain.AudioExtractFormat
 import com.editerya.domain.BitDepthOption
 import com.editerya.domain.CompletedOutput
 import com.editerya.domain.CpuSimdProfile
+import com.editerya.domain.CustomCommandTurboCompatibility
 import com.editerya.domain.EncoderCapabilities
 import com.editerya.domain.EncodingState
 import com.editerya.domain.FfmpegMath
@@ -919,6 +920,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateCustomCommand(command: String) {
         updateConfig { it.copy(customCommandInput = command) }
+    }
+
+    fun customizeCommandInCustomMode(command: String) {
+        if (_uiState.value.mediaInfo == null) return
+        val trimmed = command.trim()
+        selectMode(ProcessingMode.CUSTOM_COMMAND)
+        if (trimmed.isNotEmpty()) {
+            updateCustomCommand(trimmed)
+        }
     }
 
     fun updatePreserveSubtitles(preserve: Boolean) {
@@ -2181,7 +2191,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resolveActiveJobTurboH264LimitAdvice(): TurboH264HwLimitAdvice? {
         val snapshot = EncodingJobController.activeJobSnapshot
         val media = snapshot?.media ?: _uiState.value.mediaInfo ?: return null
-        val cfg = snapshot?.config ?: _uiState.value.activeConfig ?: return null
+        val rawCfg = snapshot?.config ?: _uiState.value.activeConfig ?: return null
+        val cfg = if (rawCfg.mode == ProcessingMode.CUSTOM_COMMAND) {
+            CustomCommandTurboCompatibility.resolveTurboConfig(media, rawCfg) ?: return null
+        } else {
+            rawCfg
+        }
         if (cfg.codec != VideoCodecOption.H264) return null
         val targetMb = when (cfg.mode) {
             ProcessingMode.DISCORD_20MB -> 20.0
@@ -2241,7 +2256,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (cur !is EncodingState.Running || cur.isHardwareTurbo) return
         val snapshot = EncodingJobController.activeJobSnapshot
         val media = snapshot?.media ?: _uiState.value.mediaInfo ?: return
-        val cfg = snapshot?.config ?: _uiState.value.activeConfig ?: return
+        val rawCfg = snapshot?.config ?: _uiState.value.activeConfig ?: return
+        val cfg = if (rawCfg.mode == ProcessingMode.CUSTOM_COMMAND) {
+            CustomCommandTurboCompatibility.resolveTurboConfig(media, rawCfg) ?: return
+        } else {
+            rawCfg
+        }
         val effectiveCfg = cfg.copy(
             codec = overrideCodec ?: cfg.codec,
             resolution = overrideResolution ?: cfg.resolution

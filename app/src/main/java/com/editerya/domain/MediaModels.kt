@@ -152,6 +152,26 @@ data class MediaInfo(
             return tr == "smpte2084" || tr == "arib-std-b67"
         }
 
+    /**
+     * True only for genuine HDR video sources (PQ/HDR10, HLG, Dolby Vision, or explicit HDR
+     * profile / mastering-display / MaxCLL metadata) — excluding 10-bit SDR and non-HDR BT.2020
+     * wide-gamut SDR clips.
+     */
+    val isRealHdrSource: Boolean
+        get() {
+            if (!hasVideo) return false
+            if (hasExplicitHdrTransfer) return true
+            val codec = videoCodec?.lowercase(java.util.Locale.US).orEmpty()
+            val prof = videoProfile?.lowercase(java.util.Locale.US).orEmpty()
+            return codec == "dolbyvision" ||
+                codec == "dvhe" ||
+                codec == "dvh1" ||
+                prof.contains("hdr") ||
+                prof.contains("dolby") ||
+                !hdrMasterDisplay.isNullOrBlank() ||
+                !hdrMaxCll.isNullOrBlank()
+        }
+
     val needsEvenScale: Boolean
         get() = (width != null && width % 2 != 0) || (height != null && height % 2 != 0)
 
@@ -662,6 +682,8 @@ fun supportsMedia3HardwareTurbo(media: MediaInfo, config: ModeConfigState): Bool
                 config.trimSubMode == TrimSubMode.CRF_AUDIO_AAC
         ProcessingMode.EMBED_SUBTITLES ->
             config.subtitleEmbedMode == SubtitleEmbedMode.HARDSUB && config.subtitleCues.isNotEmpty()
+        ProcessingMode.CUSTOM_COMMAND ->
+            CustomCommandTurboCompatibility.resolveTurboConfig(media, config) != null
         else -> false
     }
 }

@@ -60,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -142,6 +143,11 @@ fun ModeConfigScreen(
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
     val listState = rememberLazyListState()
+    LaunchedEffect(config.mode) {
+        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            listState.scrollToItem(0)
+        }
+    }
     val scrollScope = rememberCoroutineScope()
     val downloadBarRequester = remember { BringIntoViewRequester() }
     val handleDownloadAiModelsClick: () -> Unit = {
@@ -899,7 +905,13 @@ fun ModeConfigScreen(
             item(key = "config_output_command_preview") {
                 OutputAndCommandPreviewCard(
                     outputFileName = outputFileName,
-                    commandPreview = commandPreview
+                    commandPreview = commandPreview,
+                    resetKey = config.mode,
+                    onCustomizeClick = if (config.mode != ProcessingMode.CUSTOM_COMMAND) {
+                        { viewModel.customizeCommandInCustomMode(commandPreview) }
+                    } else {
+                        null
+                    }
                 )
             }
         }
@@ -1528,7 +1540,7 @@ private fun RemuxFormatPickerCard(
                                                 horizontalArrangement = Arrangement.spacedBy(2.5.dp)
                                             ) {
                                                 EditorialPencilSilhouetteBadge(
-                                                    size = 9.dp,
+                                                    size = 10.5.dp,
                                                     tint = badgeContentColor
                                                 )
                                                 Text(

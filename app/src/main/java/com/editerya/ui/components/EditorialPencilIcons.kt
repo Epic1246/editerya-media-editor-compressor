@@ -507,12 +507,12 @@ fun EditorialPencilInfoIcon(
 /**
  * Aesthetic single-tint diagonal pencil silhouette ("V1 · Klasik Diyagonal Kesik")
  * used inside option chips, recommended badges, and selected keyframe / trim boxes
- * in place of star (`★`) markers. Stays razor-sharp down to `10.dp–15.dp`.
+ * in place of star (`★`) markers. Stays razor-sharp across compact and chip sizes.
  */
 @Composable
 fun EditorialPencilSilhouetteBadge(
     modifier: Modifier = Modifier,
-    size: Dp = 12.dp,
+    size: Dp = 14.dp,
     tint: Color = MaterialTheme.colorScheme.primary,
     contentDescription: String? = null
 ) {
@@ -534,6 +534,8 @@ fun EditorialPencilSilhouetteBadge(
         val s = minOf(this.size.width, this.size.height) / 24f
 
         withTransform({
+            translate(left = -0.35f * s, top = 0.45f * s)
+            scale(scaleX = 1.24f, scaleY = 1.24f, pivot = Offset(12f * s, 12f * s))
             rotate(degrees = 42f, pivot = Offset(12f * s, 12f * s))
         }) {
             // 1. Rounded eraser cap

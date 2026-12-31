@@ -121,10 +121,12 @@ fun ModeCategoryHeader(
         modifier = modifier
             .fillMaxWidth()
             .padding(top = 4.dp, bottom = 1.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        EditorialSectionPencilAccent()
+        EditorialSectionPencilAccent(
+            modifier = Modifier.testTag("category_header_pencil_${category.name}")
+        )
+        Spacer(Modifier.width(2.dp))
         Text(
             text = category.localizedTitle(strings),
             style = MaterialTheme.typography.titleLarge.copy(
@@ -137,8 +139,11 @@ fun ModeCategoryHeader(
             ),
             color = warmLightBrown
         )
+        Spacer(Modifier.width(8.dp))
         HorizontalDivider(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("category_header_divider_${category.name}"),
             thickness = 1.dp,
             color = warmLightBrown.copy(alpha = 0.22f)
         )

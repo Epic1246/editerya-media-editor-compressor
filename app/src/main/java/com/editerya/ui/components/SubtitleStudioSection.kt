@@ -3293,7 +3293,7 @@ fun SubtitleFontAndSizeSection(
                             )
                             if (sizeOpt.isRecommended) {
                                 EditorialPencilSilhouetteBadge(
-                                    size = 11.dp,
+                                    size = 14.dp,
                                     tint = contentColor
                                 )
                             }

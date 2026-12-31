@@ -1575,6 +1575,7 @@ class EncodingForegroundService : Service() {
                     workDir = workDir,
                     modeTitle = modeTitle,
                     summaryBanner = summaryBanner,
+                    canSwitchToTurbo = canSwitchToTurbo,
                     s = s,
                     currentLogs = ::currentLogs,
                     appendLog = ::appendLog,
@@ -3948,6 +3949,7 @@ class EncodingForegroundService : Service() {
         workDir: File,
         modeTitle: String,
         summaryBanner: String,
+        canSwitchToTurbo: Boolean = false,
         s: AppStrings,
         currentLogs: () -> List<String>,
         appendLog: (String) -> Unit,
@@ -4041,6 +4043,7 @@ class EncodingForegroundService : Service() {
                     sizeKb = 0L,
                     logs = currentLogs(),
                     summaryBanner = summaryBanner,
+                    canSwitchToTurbo = canSwitchToTurbo,
                     activePerfStamps = customActivePerfStamps,
                     executedCommand = stepTerminalCmd,
                     liveCpuStatus = initialLiveCpu
@@ -4126,6 +4129,7 @@ class EncodingForegroundService : Service() {
                                     sizeKb = kb,
                                     logs = currentLogs(),
                                     summaryBanner = summaryBanner,
+                                    canSwitchToTurbo = canSwitchToTurbo,
                                     activePerfStamps = customActivePerfStamps,
                                     executedCommand = stepTerminalCmd,
                                     liveCpuStatus = liveCpu ?: initialLiveCpu

@@ -657,7 +657,7 @@ fun TurboProcessingScreen(
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         EditorialPencilSilhouetteBadge(
-                            size = 11.dp,
+                            size = 13.5.dp,
                             tint = MaterialTheme.colorScheme.secondary
                         )
                         Text(
@@ -692,7 +692,7 @@ fun TurboProcessingScreen(
                                         )
                                         if (isRecommended) {
                                             EditorialPencilSilhouetteBadge(
-                                                size = 11.dp,
+                                                size = 14.dp,
                                                 tint = if (isSelected) {
                                                     MaterialTheme.colorScheme.onSecondaryContainer
                                                 } else {
@@ -1540,11 +1540,6 @@ private fun TurboSuccessBanner(
                     text = "$summary · ${strings.turboElapsedLabel(elapsedText)}",
                     style = MonoLabelStyle,
                     color = extColors.onLosslessContainer.copy(alpha = 0.85f)
-                )
-                Text(
-                    text = strings.successMediaStoreNote,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = extColors.onLosslessContainer.copy(alpha = 0.78f)
                 )
             }
         }
