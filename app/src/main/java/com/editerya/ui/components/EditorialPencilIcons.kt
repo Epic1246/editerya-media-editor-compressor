@@ -92,7 +92,7 @@ fun EditorialSectionPencilAccent(
     val eraserSheenPath = remember { Path() }
 
     Canvas(
-        modifier = modifier.size(width = 18.dp, height = 23.dp)
+        modifier = modifier.size(width = 24.dp, height = 30.5.dp)
     ) {
         val sx = size.width / 26f
         val sy = size.height / 33f

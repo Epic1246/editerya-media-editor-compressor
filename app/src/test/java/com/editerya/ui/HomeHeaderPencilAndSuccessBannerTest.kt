@@ -91,6 +91,11 @@ class HomeHeaderPencilAndSuccessBannerTest {
                 dividerBounds.width > 40.dp
             )
             assertTrue(
+                "Expected enlarged section pencil size (~24dp x 30.5dp) for ${category.name}, got ${pencilBounds.width} x ${pencilBounds.height}",
+                pencilBounds.width >= 23.5.dp && pencilBounds.width <= 24.5.dp &&
+                    pencilBounds.height >= 30.dp && pencilBounds.height <= 31.dp
+            )
+            assertTrue(
                 "Expected right gap strictly larger than left gap for ${category.name}",
                 rightGap > leftGap
             )
