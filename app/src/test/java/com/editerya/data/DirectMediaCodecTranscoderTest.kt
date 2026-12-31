@@ -415,5 +415,380 @@ class DirectMediaCodecTranscoderTest {
         assertEquals(lvl52, encFmt.getInteger(MediaFormat.KEY_LEVEL))
         assertEquals(DirectMediaCodecTranscoder.COLOR_FORMAT_32BIT_ABGR2101010, encFmt.getInteger(MediaFormat.KEY_COLOR_FORMAT))
     }
+
+    @Test
+    fun resolveShaderColorModeCoversEightBitH264AndHevc8WhileKeepingTenBitHevcPassthrough() {
+        // 1) Normal 8-bit SDR (H.264 & hevc8) -> PASSTHROUGH
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceColorStandard = MediaFormat.COLOR_STANDARD_BT709,
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                sourceCodedWidth = 1920,
+                sourceCodedHeight = 1080,
+                sourceIsHighBitDepth = false
+            )
+        )
+        // <4K 10-bit BT.709 partial-tag SDR -> PASSTHROUGH
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceColorStandard = 0x10007,
+                sourceColorTransfer = null,
+                hintSpace = "bt709",
+                sourceCodedWidth = 1920,
+                sourceCodedHeight = 1080,
+                sourceIsHighBitDepth = true
+            )
+        )
+        // Display-P3 SDR stays PASSTHROUGH (must NOT apply BT.2020 matrix to P3 primaries)
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceColorStandard = DirectTranscodeMath.COLOR_STANDARD_DISPLAY_P3,
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                hintPrimaries = "smpte432",
+                sourceCodedWidth = 3840,
+                sourceCodedHeight = 2160,
+                sourceIsHighBitDepth = false
+            )
+        )
+
+        // 2) CRITICAL PROTECTION: HDR 10-bit H.265 (PQ & HLG, wants10BitHevc = true) -> PASSTHROUGH
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = true,
+                sourceColorStandard = MediaFormat.COLOR_STANDARD_BT2020,
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_ST2084,
+                hintPrimaries = "bt2020",
+                hintTransfer = "smpte2084",
+                hintSpace = "bt2020nc",
+                sourceCodedWidth = 3840,
+                sourceCodedHeight = 2160,
+                sourceIsHighBitDepth = true
+            )
+        )
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = true,
+                sourceColorStandard = MediaFormat.COLOR_STANDARD_BT2020,
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_HLG,
+                hintTransfer = "arib-std-b67",
+                sourceCodedWidth = 3840,
+                sourceCodedHeight = 2160,
+                sourceIsHighBitDepth = true
+            )
+        )
+
+        // 3) CRITICAL PROTECTION: Non-HDR 10-bit H.265 (4K bt709/unknown/unknown, wants10BitHevc = true) -> PASSTHROUGH
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = true,
+                sourceColorStandard = 0x10007,
+                sourceColorTransfer = null,
+                hintPrimaries = "unknown",
+                hintTransfer = "unknown",
+                hintSpace = "bt709",
+                sourceCodedWidth = 3840,
+                sourceCodedHeight = 2160,
+                sourceIsHighBitDepth = true
+            )
+        )
+
+        // 4) Dolby Vision stays PASSTHROUGH even on 8-bit targets
+        assertEquals(
+            ShaderColorMode.PASSTHROUGH,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceColorStandard = MediaFormat.COLOR_STANDARD_BT2020,
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_ST2084,
+                sourceCodedWidth = 3840,
+                sourceCodedHeight = 2160,
+                sourceIsHighBitDepth = true,
+                isDolbyVision = true
+            )
+        )
+
+        // 5) 8-bit H.264 & 8-bit H.265 (hevc8) (both wants10BitHevc = false) + HDR10 PQ (MP4 & MKV/VP9 hint)
+        val pqMp4Format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+        }
+        assertEquals(
+            ShaderColorMode.HDR_PQ_TO_SDR_BT2390,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceFormat = pqMp4Format,
+                sourceIsHighBitDepth = true
+            )
+        )
+        // MKV/VP9 where MediaExtractor omits KEY_COLOR_TRANSFER but FFprobe probed smpte2084
+        val vp9MkvFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_VP9, 3840, 2160)
+        assertEquals(
+            ShaderColorMode.HDR_PQ_TO_SDR_BT2390,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceFormat = vp9MkvFormat,
+                hintPrimaries = "bt2020",
+                hintTransfer = "smpte2084",
+                hintSpace = "bt2020nc",
+                sourceIsHighBitDepth = true
+            )
+        )
+
+        // 6) 8-bit H.264 / hevc8 + HLG (container tag & FFprobe hint)
+        assertEquals(
+            ShaderColorMode.HDR_HLG_TO_SDR_BT2390,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceColorStandard = MediaFormat.COLOR_STANDARD_BT2020,
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_HLG,
+                sourceCodedWidth = 3840,
+                sourceCodedHeight = 2160,
+                sourceIsHighBitDepth = true
+            )
+        )
+        assertEquals(
+            ShaderColorMode.HDR_HLG_TO_SDR_BT2390,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceFormat = vp9MkvFormat,
+                hintTransfer = "arib-std-b67",
+                sourceIsHighBitDepth = true
+            )
+        )
+
+        // 7) 8-bit H.264 & hevc8 + 4K 10-bit wide-gamut SDR (bt709/unknown/unknown, 0x10007 or containerless)
+        val fourKPartialTag = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, 0x10007)
+        }
+        assertEquals(
+            ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceFormat = fourKPartialTag,
+                hintPrimaries = "unknown",
+                hintTransfer = "unknown",
+                hintSpace = "bt709",
+                sourceIsHighBitDepth = true
+            )
+        )
+        val fourKContainerless = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160)
+        assertEquals(
+            ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceFormat = fourKContainerless,
+                hintPrimaries = "unknown",
+                hintTransfer = "unknown",
+                hintSpace = "bt709",
+                sourceIsHighBitDepth = true
+            )
+        )
+        // Explicit BT.2020 non-HDR SDR -> WIDE_GAMUT_BT2020_SDR_TO_BT709
+        assertEquals(
+            ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709,
+            DirectTranscodeMath.resolveShaderColorMode(
+                wants10BitHevc = false,
+                sourceColorStandard = 0x1000D, // PrimariesBT2020 + MatrixBT709
+                sourceColorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                sourceCodedWidth = 1920,
+                sourceCodedHeight = 1080,
+                sourceIsHighBitDepth = true
+            )
+        )
+    }
+
+    @Test
+    fun peakNitsParserBt2390SplineAndColorMathAreMonotonicAndNanFree() {
+        // 1) Peak luminance resolution priority: MaxCLL -> CTA-861.3 -> MasterDisplay -> 1000 nit default
+        assertEquals(4000f, DirectTranscodeMath.resolveHdrPeakNits(hintMaxCll = "4000,800"), 0.01f)
+        assertEquals(
+            2000f,
+            DirectTranscodeMath.resolveHdrPeakNits(
+                hintMaxCll = "0,0",
+                hintMasterDisplay = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(20000000,50)"
+            ),
+            0.01f
+        )
+        val ctaBuf = ByteBuffer.allocate(25).apply {
+            put(0, 0.toByte()) // Type 1 static metadata
+            // max_display_mastering_luminance = 1500 (0x05DC LE)
+            put(17, 0xDC.toByte())
+            put(18, 0x05.toByte())
+            // MaxCLL = 0 (unset -> must fall back to max mastering luminance 1500)
+            put(21, 0)
+            put(22, 0)
+        }
+        assertEquals(1500f, DirectTranscodeMath.resolveHdrPeakNits(hdrStaticInfo = ctaBuf), 0.01f)
+        // Bogus / missing values fall back safely to 1000 nits
+        assertEquals(1000f, DirectTranscodeMath.resolveHdrPeakNits(hintMaxCll = "50,10"), 0.01f)
+        assertEquals(1000f, DirectTranscodeMath.resolveHdrPeakNits(), 0.01f)
+
+        // 2) BT.2390 uniform constants remain strictly finite and well-conditioned across [250, 10000] nits
+        for (peak in listOf(250f, 1000f, 4000f, 10000f)) {
+            val p = DirectTranscodeMath.computeBt2390Params(peak)
+            assertTrue(p.eMax in 0.5f..1.0f)
+            assertTrue(p.maxLum in 0.1f..0.99f)
+            assertTrue(p.ks in 0.0f..0.98f)
+            assertTrue(p.invOneMinusKs.isFinite() && p.invOneMinusKs > 0f)
+        }
+
+        // 3) PQ BT.2390 reference math: black=0, D65 gray monotonic & neutral, 1000-nit peak -> ~1.0, zero NaN
+        val params1000 = DirectTranscodeMath.computeBt2390Params(1000f)
+        val pqBlack = DirectTranscodeMath.applyPqBt2390ToSdrBt709(0.0, 0.0, 0.0, params1000)
+        assertEquals(0.0, pqBlack.first, 1e-6)
+        assertEquals(0.0, pqBlack.second, 1e-6)
+        assertEquals(0.0, pqBlack.third, 1e-6)
+
+        val pqPeak1000 = DirectTranscodeMath.linearToPqScalar(1000.0 / 10_000.0)
+        val pqWhite = DirectTranscodeMath.applyPqBt2390ToSdrBt709(pqPeak1000, pqPeak1000, pqPeak1000, params1000)
+        assertEquals(1.0, pqWhite.first, 0.01)
+        assertEquals(pqWhite.first, pqWhite.second, 1e-4)
+        assertEquals(pqWhite.first, pqWhite.third, 1e-4)
+
+        var prevLuma = -1.0
+        for (step in 0..10) {
+            val v = step / 10.0
+            val (r, g, b) = DirectTranscodeMath.applyPqBt2390ToSdrBt709(v, v, v, params1000)
+            assertTrue(r.isFinite() && g.isFinite() && b.isFinite())
+            assertEquals(r, g, 1e-4)
+            assertEquals(r, b, 1e-4)
+            assertTrue("PQ BT.2390 ramp must be monotonic (prev=$prevLuma, cur=$r)", r >= prevLuma - 1e-6)
+            prevLuma = r
+        }
+
+        // Saturated out-of-BT.709-gamut BT.2020 pure red at peak PQ must never produce NaN or out-of-range
+        val pqExtremeRed = DirectTranscodeMath.applyPqBt2390ToSdrBt709(1.0, 0.0, 0.0, params1000)
+        assertTrue(pqExtremeRed.first in 0.0..1.0 && pqExtremeRed.second in 0.0..1.0 && pqExtremeRed.third in 0.0..1.0)
+        assertTrue(pqExtremeRed.first > pqExtremeRed.second && pqExtremeRed.first > pqExtremeRed.third)
+
+        // 4) HLG BT.2390 reference math: black=0, 75% HLG diffuse white lands in healthy bright SDR, peak=1.0
+        val hlgBlack = DirectTranscodeMath.applyHlgBt2390ToSdrBt709(0.0, 0.0, 0.0)
+        assertEquals(0.0, hlgBlack.first, 1e-6)
+        val hlgDiffuse75 = DirectTranscodeMath.applyHlgBt2390ToSdrBt709(0.75, 0.75, 0.75)
+        assertTrue("HLG 75% diffuse white should map to bright SDR (got ${hlgDiffuse75.first})", hlgDiffuse75.first in 0.78..0.95)
+        assertEquals(hlgDiffuse75.first, hlgDiffuse75.second, 1e-4)
+        val hlgPeak = DirectTranscodeMath.applyHlgBt2390ToSdrBt709(1.0, 1.0, 1.0)
+        assertEquals(1.0, hlgPeak.first, 0.01)
+
+        // 5) Wide-gamut BT.2020 SDR -> BT.709: neutral grays are bit-exact identity; BT.2020 red boosts vividness
+        val wgGray = DirectTranscodeMath.applyWideGamutBt2020SdrToBt709(0.5, 0.5, 0.5)
+        assertEquals(0.5, wgGray.first, 1e-4)
+        assertEquals(0.5, wgGray.second, 1e-4)
+        assertEquals(0.5, wgGray.third, 1e-4)
+        val wgRed = DirectTranscodeMath.applyWideGamutBt2020SdrToBt709(0.75, 0.25, 0.25)
+        assertTrue("BT.2020 red must become more vivid in BT.709 (got R=${wgRed.first}, G=${wgRed.second})", wgRed.first > 0.75 && wgRed.second < 0.25)
+        val wgExtreme = DirectTranscodeMath.applyWideGamutBt2020SdrToBt709(1.0, 0.0, 0.0)
+        assertTrue(wgExtreme.first in 0.0..1.0 && wgExtreme.second in 0.0..1.0 && wgExtreme.third in 0.0..1.0)
+    }
+
+    @Test
+    fun eightBitGlslOutputsTagBt709StripHdrStaticInfoAndPreserveDecoderYuvMatrix() {
+        val hdrStatic = ByteBuffer.wrap(ByteArray(25) { it.toByte() })
+        val hdrSource = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, hdrStatic)
+        }
+
+        // Both 8-bit H.264 and 8-bit H.265 (hevc8) with forceSdrBt709Output=true must write BT.709 SDR Limited and drop HDR static info
+        for (mime in listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+            val encFmt = DirectMediaCodecTranscoder.buildVideoEncoderFormat(
+                videoMime = mime,
+                width = 1920,
+                height = 1080,
+                bitrateBps = 6_000_000,
+                vbrFallbackBitrateBps = 5_700_000,
+                fps = 30,
+                useCbr = false,
+                withCbr = false,
+                profile = null,
+                level = null,
+                wants10BitHevc = false,
+                inputIsHdr = true,
+                sourceFormat = hdrSource,
+                resolvedColor = DirectTranscodeMath.OUTPUT_SDR_BT709_COLOR,
+                forceSdrBt709Output = true
+            )
+            assertEquals(MediaFormat.COLOR_STANDARD_BT709, encFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+            assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, encFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+            assertEquals(MediaFormat.COLOR_RANGE_LIMITED, encFmt.getInteger(MediaFormat.KEY_COLOR_RANGE))
+            assertFalse("8-bit SDR encoder format ($mime) must never carry KEY_HDR_STATIC_INFO", encFmt.containsKey(MediaFormat.KEY_HDR_STATIC_INFO))
+        }
+
+        // MediaMuxer SDR BT.709 sanitizer overwrites stale HDR tags and removes KEY_HDR_STATIC_INFO & hdr10-plus-info
+        val dirtyMuxerFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080).apply {
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+            setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(byteArrayOf(0, 1, 2, 3)))
+            setByteBuffer("hdr10-plus-info", ByteBuffer.wrap(byteArrayOf(4, 5, 6)))
+        }
+        DirectMediaCodecTranscoder.applySdrBt709MuxerColorMetadata(dirtyMuxerFmt)
+        assertEquals(MediaFormat.COLOR_STANDARD_BT709, dirtyMuxerFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, dirtyMuxerFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, dirtyMuxerFmt.getInteger(MediaFormat.KEY_COLOR_RANGE))
+        assertFalse(dirtyMuxerFmt.containsKey(MediaFormat.KEY_HDR_STATIC_INFO))
+        assertFalse(dirtyMuxerFmt.containsKey("hdr10-plus-info"))
+
+        // Decoder input color separation:
+        // - 4K bt709/unknown/unknown keeps BT.709 YUV matrix for samplerExternalOES (NOT BT.2020 YUV!)
+        val decColor4kWideSdr = DirectTranscodeMath.resolveDecoderInputColor(
+            shaderMode = ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709,
+            sourceColorStandard = null,
+            sourceColorRange = null,
+            resolvedColor = ResolvedDirectColor(MediaFormat.COLOR_STANDARD_BT709, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaFormat.COLOR_RANGE_LIMITED),
+            hintSpace = "bt709",
+            hintRange = "tv"
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT709, decColor4kWideSdr.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_SDR_VIDEO, decColor4kWideSdr.colorTransfer)
+
+        // - MKV/VP9 PQ HDR lacking container colr fills BT.2020 + ST2084 + LIMITED for samplerExternalOES
+        val decColorMkvPq = DirectTranscodeMath.resolveDecoderInputColor(
+            shaderMode = ShaderColorMode.HDR_PQ_TO_SDR_BT2390,
+            sourceColorStandard = null,
+            sourceColorRange = null,
+            resolvedColor = ResolvedDirectColor(MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_ST2084, MediaFormat.COLOR_RANGE_LIMITED),
+            hintSpace = "bt2020nc",
+            hintRange = "tv"
+        )
+        assertEquals(MediaFormat.COLOR_STANDARD_BT2020, decColorMkvPq.colorStandard)
+        assertEquals(MediaFormat.COLOR_TRANSFER_ST2084, decColorMkvPq.colorTransfer)
+        assertEquals(MediaFormat.COLOR_RANGE_LIMITED, decColorMkvPq.colorRange)
+
+        // Shader contract & GPU log line checks
+        val passthroughSrc = DirectMediaCodecTranscoder.fragmentShaderSourceForMode(ShaderColorMode.PASSTHROUGH)
+        assertFalse(passthroughSrc.contains("BT2020_TO_BT709"))
+        for (mode in listOf(
+            ShaderColorMode.HDR_PQ_TO_SDR_BT2390,
+            ShaderColorMode.HDR_HLG_TO_SDR_BT2390,
+            ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709
+        )) {
+            val src = DirectMediaCodecTranscoder.fragmentShaderSourceForMode(mode)
+            assertTrue(src.contains("#version 300 es"))
+            assertTrue(src.contains("#extension GL_OES_EGL_image_external_essl3 : require"))
+            assertTrue(src.contains("precision highp float;"))
+            assertTrue(src.contains("BT2020_TO_BT709"))
+            assertFalse("Shaders must be branch-free per job (no uMode switch)", src.contains("uMode"))
+        }
+        assertTrue(
+            DirectTranscodeMath.formatGpuColorModeLogLine(ShaderColorMode.HDR_PQ_TO_SDR_BT2390, 1000f, MediaFormat.MIMETYPE_VIDEO_AVC, false)
+                .contains("[Turbo GPU] GLSL BT.2390 (PQ→SDR")
+        )
+        assertTrue(
+            DirectTranscodeMath.formatGpuColorModeLogLine(ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709, null, MediaFormat.MIMETYPE_VIDEO_HEVC, false)
+                .contains("[Turbo GPU] GLSL BT.2020→BT.709 (hevc8)")
+        )
+    }
 }
+
 
