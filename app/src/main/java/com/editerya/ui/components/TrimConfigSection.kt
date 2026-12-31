@@ -194,9 +194,7 @@ fun TrimVideoPreviewCard(
     val hasExplicitStart = previewStartSec != null || config.startTimeInput.isNotBlank()
     val hasExplicitEnd = previewEndSec != null || config.endTimeInput.isNotBlank()
 
-    val isEndBeyondDuration = media.durationSec != null &&
-        previewEndSec != null &&
-        previewEndSec > media.durationSec + 0.05
+    val isEndBeyondDuration = FfmpegMath.isTrimEndBeyondDuration(previewEndSec, media.durationSec)
 
     val defaultEndSec = (media.durationSec?.let { (it - 0.25).coerceAtLeast(0.0) } ?: 0.0)
     val lastValid = remember(media.uri, media.durationSec) {
@@ -212,7 +210,10 @@ fun TrimVideoPreviewCard(
 
     val committedEndSec = when {
         !hasExplicitEnd -> defaultEndSec
-        previewEndSec != null -> previewEndSec
+        previewEndSec != null -> media.durationSec
+            ?.takeIf { !isEndBeyondDuration && it > 0.0 }
+            ?.let { previewEndSec.coerceAtMost(it) }
+            ?: previewEndSec
         else -> lastValid.end
     }
     lastValid.end = committedEndSec
@@ -1336,20 +1337,18 @@ fun TrimTimeAndKeyframeSection(
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
     val (parsedStartSec, parsedEndSec, clipDur) = FfmpegMath.resolveTrimPreviewSeconds(config, media.durationSec)
-    val isEndBeyondDuration = media.durationSec != null &&
-        parsedEndSec != null &&
-        parsedEndSec > media.durationSec + 0.05
+    val isEndBeyondDuration = FfmpegMath.isTrimEndBeyondDuration(parsedEndSec, media.durationSec)
 
     val liveStart = scrubState?.liveStartSec
     val liveEnd = scrubState?.liveEndSec
     val isActivelyScrubbing = scrubState?.isScrubbing == true && liveStart != null && liveEnd != null
     val displayedStartInput = if (scrubState?.draggingThumb == ActiveTrimThumb.START && liveStart != null) {
-        FfmpegMath.formatSliderTimestamp(liveStart)
+        FfmpegMath.formatSliderTimestamp(liveStart, maxDurationSec = media.durationSec)
     } else {
         config.startTimeInput
     }
     val displayedEndInput = if (scrubState?.draggingThumb == ActiveTrimThumb.END && liveEnd != null) {
-        FfmpegMath.formatSliderTimestamp(liveEnd)
+        FfmpegMath.formatSliderTimestamp(liveEnd, maxDurationSec = media.durationSec)
     } else {
         config.endTimeInput
     }

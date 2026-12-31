@@ -754,8 +754,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         keyframeScanJob?.cancel()
         keyframeScanJob = null
-        val formattedStart = FfmpegMath.formatSliderTimestamp(startSec)
-        val formattedEnd = FfmpegMath.formatSliderTimestamp(endSec)
+        val maxDur = _uiState.value.mediaInfo?.durationSec
+        val formattedStart = FfmpegMath.formatSliderTimestamp(startSec, maxDurationSec = maxDur)
+        val formattedEnd = FfmpegMath.formatSliderTimestamp(endSec, maxDurationSec = maxDur)
         updateConfig { cfg ->
             val applyStart = updateStart || cfg.startTimeInput.isBlank()
             val applyEnd = updateEnd || cfg.endTimeInput.isBlank()
@@ -1823,7 +1824,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        if (media.durationSec != null && endSec != null && endSec > media.durationSec + 0.05) {
+        if (FfmpegMath.isTrimEndBeyondDuration(endSec, media.durationSec)) {
             _uiState.update {
                 it.copy(
                     validationError = s.trimEndExceedsDurationWarning(
@@ -1863,11 +1864,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 val endDeferred = endSec?.let { en ->
+                    val clampedEnd = media.durationSec?.takeIf { it > 0.0 }?.let { en.coerceAtMost(it) } ?: en
                     async {
                         FfmpegEngine.scanKeyframes(
                             context = appContext,
                             uri = media.uri,
-                            targetSec = en,
+                            targetSec = clampedEnd,
                             isStart = false,
                             durationSec = media.durationSec
                         )
@@ -1951,7 +1953,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 media.durationSec == null || st < media.durationSec - 0.05
             }
             val validEndSec = parsedEnd?.takeIf { en ->
-                media.durationSec == null || en <= media.durationSec + 0.05
+                !FfmpegMath.isTrimEndBeyondDuration(en, media.durationSec)
             }
 
             val prevStartTarget = cfg.trimScan.startScan?.targetSec
@@ -1979,11 +1981,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } else null
                 val endDeferred = if (needEndScan) {
+                    val clampedEnd = media.durationSec?.takeIf { it > 0.0 }?.let { validEndSec.coerceAtMost(it) } ?: validEndSec
                     async {
                         FfmpegEngine.scanKeyframes(
                             context = appContext,
                             uri = media.uri,
-                            targetSec = validEndSec,
+                            targetSec = clampedEnd,
                             isStart = false,
                             durationSec = media.durationSec
                         )
@@ -2100,7 +2103,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return false
                 }
-                if (media.durationSec != null && eSec != null && eSec > media.durationSec + 0.05) {
+                if (FfmpegMath.isTrimEndBeyondDuration(eSec, media.durationSec)) {
                     _uiState.update {
                         it.copy(
                             validationError = s.trimEndExceedsDurationWarning(

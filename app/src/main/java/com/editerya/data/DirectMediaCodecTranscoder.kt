@@ -687,6 +687,15 @@ internal object DirectTranscodeMath {
         }
     }
 
+    /**
+     * ITU-R BT.1886 inverse display EOTF (`L^(1/2.4)`) for encoding display-referred linear SDR
+     * light after HDR->SDR tone-mapping without crushing shadows by ~1-2 stops.
+     */
+    private fun bt1886InvEotfScalar(lin: Double): Double {
+        val safe = lin.coerceIn(0.0, 1.0)
+        return if (safe < 1e-12) 0.0 else safe.pow(1.0 / 2.4)
+    }
+
     private fun bt2020ToBt709GamutMapped(r2020: Double, g2020: Double, b2020: Double): Triple<Double, Double, Double> {
         var r = 1.6604910 * r2020 - 0.5876411 * g2020 - 0.0728499 * b2020
         var g = -0.1245505 * r2020 + 1.1328999 * g2020 - 0.0083494 * b2020
@@ -731,7 +740,7 @@ internal object DirectTranscodeMath {
         val mappedPeak = pqToLinearScalar(e2 * params.eMax.toDouble())
         val gain = if (peak > 1e-7) (mappedPeak / peak) * (10_000.0 / params.targetPeakNits.toDouble()) else 0.0
         val (r709, g709, b709) = bt2020ToBt709GamutMapped(rLin * gain, gLin * gain, bLin * gain)
-        return Triple(bt709OetfScalar(r709), bt709OetfScalar(g709), bt709OetfScalar(b709))
+        return Triple(bt1886InvEotfScalar(r709), bt1886InvEotfScalar(g709), bt1886InvEotfScalar(b709))
     }
 
     /** Pure-Kotlin mirror of `FRAGMENT_SHADER_ES3_HDR_PQ_BT2390` for deterministic unit testing. */
@@ -2820,11 +2829,9 @@ internal object DirectMediaCodecTranscoder {
                     }
                     return clamp(rgb, 0.0, 1.0);
                 }
-                vec3 bt709Oetf(vec3 lin) {
+                vec3 bt1886InvEotf(vec3 lin) {
                     vec3 safe = clamp(lin, 0.0, 1.0);
-                    vec3 lo = 4.5 * safe;
-                    vec3 hi = 1.0992968268 * pow(max(safe, vec3(0.0180539685)), vec3(0.45)) - 0.0992968268;
-                    return mix(lo, hi, step(vec3(0.0180539685), safe));
+                    return mix(vec3(0.0), pow(max(safe, vec3(1e-12)), vec3(1.0 / 2.4)), step(vec3(1e-12), safe));
                 }
                 void main() {
                     vec3 lin2020 = pqToLinear(clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0));
@@ -2842,7 +2849,7 @@ internal object DirectMediaCodecTranscoder {
                     float mappedPeak = pqToLinear1(e2 * uBt2390.x);
                     float gain = peak > 1e-7 ? (mappedPeak / peak) * 49.26108374 : 0.0;
                     vec3 sdr709 = gamutMapBt709(BT2020_TO_BT709 * (lin2020 * gain));
-                    fragColor = vec4(bt709Oetf(sdr709), 1.0);
+                    fragColor = vec4(bt1886InvEotf(sdr709), 1.0);
                 }
             """
 
@@ -2889,11 +2896,9 @@ internal object DirectMediaCodecTranscoder {
                     }
                     return clamp(rgb, 0.0, 1.0);
                 }
-                vec3 bt709Oetf(vec3 lin) {
+                vec3 bt1886InvEotf(vec3 lin) {
                     vec3 safe = clamp(lin, 0.0, 1.0);
-                    vec3 lo = 4.5 * safe;
-                    vec3 hi = 1.0992968268 * pow(max(safe, vec3(0.0180539685)), vec3(0.45)) - 0.0992968268;
-                    return mix(lo, hi, step(vec3(0.0180539685), safe));
+                    return mix(vec3(0.0), pow(max(safe, vec3(1e-12)), vec3(1.0 / 2.4)), step(vec3(1e-12), safe));
                 }
                 void main() {
                     vec3 hlg = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
@@ -2912,7 +2917,7 @@ internal object DirectMediaCodecTranscoder {
                     float mappedPeak = pqToLinear1(e2 * uBt2390.x);
                     float gain = peak > 1e-7 ? (mappedPeak / peak) * 49.26108374 : 0.0;
                     vec3 sdr709 = gamutMapBt709(BT2020_TO_BT709 * (lin2020 * gain));
-                    fragColor = vec4(bt709Oetf(sdr709), 1.0);
+                    fragColor = vec4(bt1886InvEotf(sdr709), 1.0);
                 }
             """
 

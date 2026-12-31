@@ -1346,11 +1346,35 @@ object FfmpegMath {
         String.format(Locale.US, "%.3f", seconds)
 
     /**
-     * Formats slider position cleanly as MM:SS.d or H:MM:SS.d for the trim input fields.
+     * Tolerance (seconds) for checking whether a user-entered or 0.1s-rounded trim end timestamp
+     * genuinely exceeds the video duration. Avoids false "OUT OF RANGE" errors when a duration
+     * like `8700.68s` displays rounded at 0.1s precision as `2:25:00.7` (`8700.7s`).
      */
-    fun formatSliderTimestamp(seconds: Double): String {
-        val safe = seconds.coerceAtLeast(0.0)
-        val t10 = (safe * 10.0 + 0.5).toLong()
+    const val TRIM_END_DURATION_TOLERANCE_SEC = 0.15
+
+    fun isTrimEndBeyondDuration(endSec: Double?, durationSec: Double?): Boolean {
+        if (endSec == null || durationSec == null ||
+            !endSec.isFinite() || !durationSec.isFinite() || durationSec <= 0.0
+        ) {
+            return false
+        }
+        return endSec > durationSec + TRIM_END_DURATION_TOLERANCE_SEC
+    }
+
+    /**
+     * Formats slider position cleanly as MM:SS.d or H:MM:SS.d for the trim input fields.
+     * When [maxDurationSec] is provided, clamps and floors at 0.1s precision whenever standard
+     * rounding would exceed [maxDurationSec] (e.g. `8700.68s` -> `2:25:00.6` instead of `2:25:00.7`).
+     */
+    fun formatSliderTimestamp(seconds: Double, maxDurationSec: Double? = null): String {
+        val validMax = maxDurationSec?.takeIf { it.isFinite() && it > 0.0 }
+        val safe = if (validMax != null) seconds.coerceIn(0.0, validMax) else seconds.coerceAtLeast(0.0)
+        val roundedT10 = (safe * 10.0 + 0.5).toLong()
+        val t10 = if (validMax != null && roundedT10 / 10.0 > validMax + 1e-9) {
+            kotlin.math.floor(validMax * 10.0 + 1e-9).toLong().coerceAtLeast(0L)
+        } else {
+            roundedT10
+        }
         val h = t10 / 36000
         val m = (t10 % 36000) / 600
         val s10 = t10 % 600
@@ -1700,12 +1724,21 @@ object FfmpegMath {
             else -> null
         }
 
+        val validDuration = mediaDurationSec?.takeIf { it.isFinite() && it > 0.0 }
+        val rawEndSec = resolvedEndKfSec ?: endRaw.takeIf { it.isNotEmpty() }?.let { parseTimestampToSeconds(it) }
+        val clampedEndSec = if (rawEndSec != null && validDuration != null && rawEndSec > validDuration) {
+            validDuration
+        } else {
+            rawEndSec
+        }
+
         val effectiveEnd = when {
-            resolvedEndKfSec != null -> formatRawSeconds(resolvedEndKfSec)
+            resolvedEndKfSec != null -> formatRawSeconds(clampedEndSec ?: resolvedEndKfSec)
             endRaw.isEmpty() -> null
+            clampedEndSec != null && rawEndSec != null && clampedEndSec < rawEndSec -> formatRawSeconds(clampedEndSec)
             else -> endRaw
         }
-        val endBoundSec = resolvedEndKfSec ?: effectiveEnd?.let { parseTimestampToSeconds(it) } ?: mediaDurationSec
+        val endBoundSec = clampedEndSec ?: mediaDurationSec
 
         val effectiveStart = when {
             resolvedStartKfSec != null -> {
@@ -1724,8 +1757,7 @@ object FfmpegMath {
 
         val ss = resolvedStartKfSec
             ?: if (effectiveStart == null) 0.0 else parseTimestampToSeconds(effectiveStart)
-        val ee = resolvedEndKfSec
-            ?: if (effectiveEnd == null) mediaDurationSec else parseTimestampToSeconds(effectiveEnd)
+        val ee = clampedEndSec ?: mediaDurationSec
         val clipDur = if (ss != null && ee != null && ee > ss) ee - ss else null
         return Triple(effectiveStart, effectiveEnd, clipDur)
     }
@@ -1759,7 +1791,12 @@ object FfmpegMath {
         }
 
         val ss = startSec ?: 0.0
-        val ee = endSec ?: mediaDurationSec
+        val ee = when {
+            endSec == null -> mediaDurationSec
+            mediaDurationSec != null && mediaDurationSec.isFinite() && mediaDurationSec > 0.0 &&
+                !isTrimEndBeyondDuration(endSec, mediaDurationSec) -> endSec.coerceAtMost(mediaDurationSec)
+            else -> endSec
+        }
         val clipDur = if (ee != null && ee > ss) ee - ss else null
         return Triple(startSec, endSec, clipDur)
     }
@@ -1917,6 +1954,8 @@ object FfmpegMath {
             listOf(
                 "-c", "copy",
                 "-sn", "-dn",
+                "-map_chapters", "-1",
+                "-map_metadata:s", "-1",
                 "-avoid_negative_ts", "make_zero",
                 "-max_muxing_queue_size", "1024"
             )
@@ -2132,6 +2171,23 @@ object FfmpegMath {
     )
 
     /**
+     * Returns the exact ordered list of subtitle tracks mapped to output subtitle streams
+     * `0..size-1` by [appendSubtitlePreservationArgs] for [outputExtension].
+     */
+    fun resolvePreservedSubtitleTracks(
+        media: MediaInfo,
+        outputExtension: String,
+        preserveSubtitles: Boolean
+    ): List<SubtitleTrackInfo> {
+        if (!preserveSubtitles || !media.hasSubtitles) return emptyList()
+        return when (outputExtension.lowercase(Locale.US).trimStart('.')) {
+            "mkv", "mka" -> media.subtitleTracks.sortedBy { it.subtitleStreamIndex }
+            "mp4", "mov", "m4v", "webm" -> media.subtitleTracks.filter { it.isTextBased }
+            else -> emptyList()
+        }
+    }
+
+    /**
      * Safely maps or drops embedded subtitle tracks according to the target container so FFmpeg
      * NEVER fails on incompatible subtitle codecs (e.g. PGS/VobSub into MP4):
      * - OFF or no subtitles: `-sn -dn` (identical to baseline, 0 overhead).
@@ -2161,7 +2217,7 @@ object FfmpegMath {
                 }
             }
             "mp4", "mov", "m4v" -> {
-                val textTracks = media.subtitleTracks.filter { it.isTextBased }
+                val textTracks = resolvePreservedSubtitleTracks(media, ext, preserveSubtitles = true)
                 if (textTracks.isEmpty()) {
                     args.add("-sn")
                 } else {
@@ -2176,7 +2232,7 @@ object FfmpegMath {
                 }
             }
             "webm" -> {
-                val textTracks = media.subtitleTracks.filter { it.isTextBased }
+                val textTracks = resolvePreservedSubtitleTracks(media, ext, preserveSubtitles = true)
                 if (textTracks.isEmpty()) {
                     args.add("-sn")
                 } else {
@@ -2188,6 +2244,69 @@ object FfmpegMath {
             }
             else -> {
                 args.add("-sn")
+            }
+        }
+    }
+
+    private fun sanitizeStreamTagValue(raw: String?, ignoreUnd: Boolean = false): String? {
+        val cleaned = raw?.replace('\r', ' ')?.replace('\n', ' ')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (ignoreUnd && cleaned.equals("und", ignoreCase = true)) return null
+        return cleaned
+    }
+
+    /**
+     * Prevents trimmed clips from inheriting bogus full-movie durations (e.g. `02:23:38` on a
+     * 12-second clip) across all four [TrimSubMode] paths:
+     * 1. Enforces an output-side `-t <clipDur>` ceiling whenever an explicit end bound exists so
+     *    no sparse subtitle or trailing audio packet can ever extend past the trimmed window.
+     * 2. Drops movie chapters (`-map_chapters -1`).
+     * 3. Strips stale per-stream `mkvmerge` / MakeMKV statistics tags (`DURATION*`, `BPS*`,
+     *    `NUMBER_OF_FRAMES*`, `NUMBER_OF_BYTES*`, `_STATISTICS_*`) via `-map_metadata:s -1`, then
+     *    restores primary audio `language`/`title`, every preserved subtitle track's `language` &
+     *    `title` at its exact output stream index, and MKV ASS font attachment metadata so players
+     *    keep multi-subtitle labels and embedded fonts without failing header writes.
+     */
+    fun appendTrimDurationAndMetadataArgs(
+        args: MutableList<String>,
+        media: MediaInfo,
+        outputExtension: String,
+        preserveSubtitles: Boolean,
+        endT: String?,
+        clipDur: Double?
+    ) {
+        if (endT != null && clipDur != null && clipDur.isFinite() && clipDur > 0.0) {
+            args.addAll(listOf("-t", formatRawSeconds(clipDur)))
+        }
+        args.addAll(listOf("-map_chapters", "-1", "-map_metadata:s", "-1"))
+
+        val ext = outputExtension.lowercase(Locale.US).trimStart('.')
+        val mapsAssAttachments = preserveSubtitles &&
+            media.hasSubtitles &&
+            (ext == "mkv" || ext == "mka") &&
+            media.hasAssSubtitles
+        if (mapsAssAttachments && media.attachmentStreamCount > 0) {
+            for (attIdx in 0 until media.attachmentStreamCount) {
+                args.addAll(listOf("-map_metadata:s:t:$attIdx", "0:s:t:$attIdx"))
+            }
+        }
+
+        if (media.hasAudio) {
+            sanitizeStreamTagValue(media.audioLanguage, ignoreUnd = true)?.let { lang ->
+                args.addAll(listOf("-metadata:s:a:0", "language=$lang"))
+            }
+            sanitizeStreamTagValue(media.audioTitle)?.let { title ->
+                args.addAll(listOf("-metadata:s:a:0", "title=$title"))
+            }
+        }
+
+        val preservedSubs = resolvePreservedSubtitleTracks(media, ext, preserveSubtitles)
+        preservedSubs.forEachIndexed { outIdx, track ->
+            sanitizeStreamTagValue(track.language, ignoreUnd = true)?.let { lang ->
+                args.addAll(listOf("-metadata:s:s:$outIdx", "language=$lang"))
+            }
+            sanitizeStreamTagValue(track.title)?.let { title ->
+                args.addAll(listOf("-metadata:s:s:$outIdx", "title=$title"))
             }
         }
     }
@@ -3017,6 +3136,7 @@ object FfmpegMath {
                         args.addAll(listOf("-c:v", "copy"))
                         if (media.hasAudio) args.addAll(listOf("-c:a", "copy")) else args.add("-an")
                         appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                        appendTrimDurationAndMetadataArgs(args, media, outExt, config.preserveSubtitles, endT, clipDur)
                         if (isIsoBmffOutput && sourceIsHevc) {
                             args.addAll(listOf("-tag:v", "hvc1"))
                         }
@@ -3044,6 +3164,7 @@ object FfmpegMath {
                         }
                         args.addAll(listOf("-c:v", "copy"))
                         appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                        appendTrimDurationAndMetadataArgs(args, media, outExt, config.preserveSubtitles, endT, clipDur)
                         if (isIsoBmffOutput && sourceIsHevc) {
                             args.addAll(listOf("-tag:v", "hvc1"))
                         }
@@ -3087,6 +3208,7 @@ object FfmpegMath {
                         config.fps.ffmpegValue?.let { args.addAll(listOf("-r", it)) }
                         vf?.let { args.addAll(listOf("-filter_threads", "0", "-vf", it)) }
                         appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                        appendTrimDurationAndMetadataArgs(args, media, outExt, config.preserveSubtitles, endT, clipDur)
                         args.addAll(
                             listOf(
                                 "-c:v", codec.encoder,
@@ -3144,6 +3266,7 @@ object FfmpegMath {
                         config.fps.ffmpegValue?.let { args.addAll(listOf("-r", it)) }
                         vf?.let { args.addAll(listOf("-filter_threads", "0", "-vf", it)) }
                         appendSubtitlePreservationArgs(args, media, outExt, config.preserveSubtitles)
+                        appendTrimDurationAndMetadataArgs(args, media, outExt, config.preserveSubtitles, endT, clipDur)
                         args.addAll(
                             listOf(
                                 "-c:v", codec.encoder,

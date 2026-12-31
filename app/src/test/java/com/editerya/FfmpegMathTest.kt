@@ -3354,4 +3354,192 @@ class FfmpegMathTest {
         assertArgPair(bt2020TenBitArgs, "-color_primaries", "bt2020")
         assertArgPair(bt2020TenBitArgs, "-colorspace", "bt2020nc")
     }
+
+    private fun assertHasArgPair(args: List<String>, flag: String, value: String) {
+        val found = (0 until args.size - 1).any { i -> args[i] == flag && args[i + 1] == value }
+        assertTrue("Expected ($flag, $value) in args: $args", found)
+    }
+
+    @Test
+    fun allFourTrimSubModesStripChaptersAndStaleStreamMetadataClampDurationAndRestoreMultiSubTags() {
+        val multiSubs = listOf(
+            com.editerya.domain.SubtitleTrackInfo(0, 2, "subrip", "tur", "Türkçe"),
+            com.editerya.domain.SubtitleTrackInfo(1, 3, "subrip", "eng", "English (SDH)"),
+            com.editerya.domain.SubtitleTrackInfo(2, 4, "ass", "jpn", "Japanese Signs")
+        )
+        val longMovieMkv = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "EpicMovie_2h23m.mkv",
+            baseName = "EpicMovie_2h23m",
+            extension = "mkv",
+            sizeBytes = 12_000_000_000L,
+            durationSec = 8619.0, // 02:23:39
+            videoCodec = "hevc",
+            width = 3840,
+            height = 2160,
+            pixFmt = "yuv420p10le",
+            audioCodec = "eac3",
+            audioBitrateKbps = 640,
+            audioChannels = 6,
+            subtitleTracks = multiSubs,
+            audioLanguage = "eng",
+            audioTitle = "English 5.1",
+            attachmentStreamCount = 2
+        )
+
+        // 1) All 4 TrimSubModes with 12-second clip & preserved multi-subtitles on MKV
+        for (subMode in TrimSubMode.entries) {
+            val cfg = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimCutStrategy = if (subMode.requiresLosslessKeyframes) {
+                    TrimCutStrategy.LOSSLESS_KEYFRAME
+                } else {
+                    TrimCutStrategy.PRECISE_REENCODE
+                },
+                trimTimeChoice = TrimTimeChoice.RAW_USER_TIMES,
+                trimSubMode = subMode,
+                startTimeInput = "01:10:00",
+                endTimeInput = "01:10:12",
+                preserveSubtitles = true
+            )
+            val outName = FfmpegMath.computeOutputFileName(longMovieMkv, cfg)
+            assertTrue("$subMode with ASS + 3 subs must keep .mkv (got $outName)", outName.endsWith(".mkv"))
+            val args = FfmpegMath.buildFfmpegSteps(longMovieMkv, cfg, { "\$IN" }, outName, "/tmp/p").single().args
+            val inputIdx = args.indexOf("-i")
+            val outDurIdx = args.indexOf("-t")
+            assertTrue("$subMode must emit output-side -t after -i", outDurIdx > inputIdx && args[outDurIdx + 1] == "12.000")
+            assertHasArgPair(args, "-map_chapters", "-1")
+            assertHasArgPair(args, "-map_metadata:s", "-1")
+            assertHasArgPair(args, "-map", "0:s?")
+            assertHasArgPair(args, "-c:s", "copy")
+            assertHasArgPair(args, "-map", "0:t?")
+            assertHasArgPair(args, "-c:t", "copy")
+            // Embedded ASS font attachment metadata preserved 1-to-1 so matroskaenc never fails with missing filename
+            assertHasArgPair(args, "-map_metadata:s:t:0", "0:s:t:0")
+            assertHasArgPair(args, "-map_metadata:s:t:1", "0:s:t:1")
+            // Primary audio language + title restored
+            assertHasArgPair(args, "-metadata:s:a:0", "language=eng")
+            assertHasArgPair(args, "-metadata:s:a:0", "title=English 5.1")
+            // Every preserved subtitle track keeps its exact language + title
+            assertHasArgPair(args, "-metadata:s:s:0", "language=tur")
+            assertHasArgPair(args, "-metadata:s:s:0", "title=Türkçe")
+            assertHasArgPair(args, "-metadata:s:s:1", "language=eng")
+            assertHasArgPair(args, "-metadata:s:s:1", "title=English (SDH)")
+            assertHasArgPair(args, "-metadata:s:s:2", "language=jpn")
+            assertHasArgPair(args, "-metadata:s:s:2", "title=Japanese Signs")
+        }
+
+        // 2) MP4 output with mixed text + bitmap subtitles: skips bitmap track 1 and restores
+        //    metadata at compact OUTPUT subtitle indices (s:0 -> tur, s:1 -> deu, never s:2!)
+        val mp4MixedSubs = longMovieMkv.copy(
+            fileName = "clip.mp4",
+            baseName = "clip",
+            extension = "mp4",
+            audioCodec = "aac",
+            subtitleTracks = listOf(
+                com.editerya.domain.SubtitleTrackInfo(0, 2, "subrip", "tur", "Türkçe"),
+                com.editerya.domain.SubtitleTrackInfo(1, 3, "hdmv_pgs_subtitle", "eng", "English PGS"),
+                com.editerya.domain.SubtitleTrackInfo(2, 4, "subrip", "deu", "Deutsch")
+            ),
+            attachmentStreamCount = 0
+        )
+        val mp4TrimCfg = ModeConfigState(
+            mode = ProcessingMode.TRIM_VIDEO,
+            trimCutStrategy = TrimCutStrategy.PRECISE_REENCODE,
+            trimTimeChoice = TrimTimeChoice.RAW_USER_TIMES,
+            trimSubMode = TrimSubMode.CRF_AUDIO_AAC,
+            startTimeInput = "00:10:00",
+            endTimeInput = "00:10:15",
+            preserveSubtitles = true
+        )
+        val mp4Args = FfmpegMath.buildFfmpegSteps(mp4MixedSubs, mp4TrimCfg, { "\$IN" }, "out.mp4", "/tmp/p").single().args
+        assertHasArgPair(mp4Args, "-map", "0:s:0")
+        assertHasArgPair(mp4Args, "-map", "0:s:2")
+        assertFalse(mp4Args.contains("0:s:1"))
+        assertHasArgPair(mp4Args, "-metadata:s:s:0", "language=tur")
+        assertHasArgPair(mp4Args, "-metadata:s:s:0", "title=Türkçe")
+        assertHasArgPair(mp4Args, "-metadata:s:s:1", "language=deu")
+        assertHasArgPair(mp4Args, "-metadata:s:s:1", "title=Deutsch")
+        assertFalse("Filtered MP4 subtitles must not target skipped index s:2", mp4Args.contains("-metadata:s:s:2"))
+        assertHasArgPair(mp4Args, "-t", "15.000")
+
+        // 3) Open-ended trim (empty end input -> to EOF) strips chapters & stream metadata without forcing -t
+        val openEndCfg = mp4TrimCfg.copy(startTimeInput = "02:23:26", endTimeInput = "")
+        val openEndArgs = FfmpegMath.buildFfmpegSteps(longMovieMkv, openEndCfg, { "\$IN" }, "out.mkv", "/tmp/p").single().args
+        assertHasArgPair(openEndArgs, "-map_chapters", "-1")
+        assertHasArgPair(openEndArgs, "-map_metadata:s", "-1")
+        assertFalse("Open-ended trim must not prematurely cap EOF with -t", openEndArgs.contains("-t"))
+
+        // 4) Silent video never emits -metadata:s:a:0
+        val silentMedia = longMovieMkv.copy(audioCodec = null, subtitleTracks = emptyList())
+        val silentArgs = FfmpegMath.buildFfmpegSteps(silentMedia, mp4TrimCfg, { "\$IN" }, "out.mp4", "/tmp/p").single().args
+        assertFalse(silentArgs.contains("-metadata:s:a:0"))
+
+        // 5) Turbo lossless pre-cut intermediate also strips chapters and stale stream statistics
+        val preCutArgs = FfmpegMath.buildTrimPreCutArgs(
+            inputPath = "movie.mkv",
+            outputPath = "precut.mkv",
+            bracket = FfmpegMath.TrimPreCutBracket(4200.0, 4212.0, 4198.0, 4214.0, 16.0),
+            hasAudio = true
+        )
+        assertHasArgPair(preCutArgs, "-map_chapters", "-1")
+        assertHasArgPair(preCutArgs, "-map_metadata:s", "-1")
+    }
+
+    @Test
+    fun trimEndRoundingAtDurationBoundaryDoesNotTriggerFalseOutOfRangeAndClampsForFfmpeg() {
+        val durationSec = 8700.68 // Displays at 0.1s precision as "2:25:00.7"
+
+        // 1) Slider formatter floors at 0.1s precision when rounding would exceed durationSec
+        assertEquals("2:25:00.6", FfmpegMath.formatSliderTimestamp(8700.68, maxDurationSec = durationSec))
+        assertEquals("2:25:00.6", FfmpegMath.formatSliderTimestamp(8700.65, maxDurationSec = 8700.65))
+        assertEquals("2:25:00.7", FfmpegMath.formatSliderTimestamp(8700.70, maxDurationSec = 8700.70))
+        assertEquals("01:00", FfmpegMath.formatSliderTimestamp(60.0, maxDurationSec = 60.0))
+        assertEquals("00:12.4", FfmpegMath.formatSliderTimestamp(12.37, maxDurationSec = durationSec))
+
+        // 2) Validation accepts 0.1s-rounded end timestamp (2:25:00.7 == 8700.7) without false "SÜRE AŞILDI",
+        //    while genuinely out-of-range values still fail validation
+        val roundedEndSec = FfmpegMath.parseTimestampToSeconds("2:25:00.7")!!
+        assertEquals(8700.7, roundedEndSec, 1e-6)
+        assertFalse(FfmpegMath.isTrimEndBeyondDuration(roundedEndSec, durationSec))
+        assertFalse(FfmpegMath.isTrimEndBeyondDuration(8700.7, 8700.60))
+        assertTrue(FfmpegMath.isTrimEndBeyondDuration(8700.9, durationSec))
+        assertTrue(FfmpegMath.isTrimEndBeyondDuration(8701.0, durationSec))
+
+        // 3) FFmpeg trim range clamps rounded-up end timestamp (8700.7) down to exact durationSec (8700.680)
+        val cfg = ModeConfigState(
+            mode = ProcessingMode.TRIM_VIDEO,
+            trimCutStrategy = TrimCutStrategy.PRECISE_REENCODE,
+            trimTimeChoice = TrimTimeChoice.RAW_USER_TIMES,
+            trimSubMode = TrimSubMode.CRF_AUDIO_AAC,
+            startTimeInput = "2:24:50",
+            endTimeInput = "2:25:00.7"
+        )
+        val (ffStart, ffEnd, ffDur) = FfmpegMath.resolveTrimRange(cfg, durationSec)
+        assertEquals("2:24:50", ffStart)
+        assertEquals("8700.680", ffEnd)
+        assertEquals(10.68, ffDur!!, 0.001)
+
+        val (prevStart, prevEnd, prevDur) = FfmpegMath.resolveTrimPreviewSeconds(cfg, durationSec)
+        assertEquals(8690.0, prevStart!!, 1e-6)
+        assertEquals(8700.7, prevEnd!!, 1e-6)
+        assertEquals(10.68, prevDur!!, 0.001)
+
+        val media = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "long.mkv",
+            baseName = "long",
+            extension = "mkv",
+            sizeBytes = 4_000_000_000L,
+            durationSec = durationSec,
+            videoCodec = "hevc",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            audioCodec = "aac"
+        )
+        val trimArgs = FfmpegMath.buildFfmpegSteps(media, cfg, { "\$IN" }, "out.mp4", "/tmp/p").single().args
+        assertHasArgPair(trimArgs, "-to", "8700.680")
+        assertHasArgPair(trimArgs, "-t", "10.680")
+    }
 }
