@@ -751,7 +751,7 @@ private fun AlignedOptionChip(
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 8.dp,
     minFontSize: TextUnit = 10.sp,
-    isRecommended: Boolean = false
+    @Suppress("UNUSED_PARAMETER") isRecommended: Boolean = false
 ) {
     val containerColor = when {
         selected && useSecondarySelection -> MaterialTheme.colorScheme.secondaryContainer
@@ -800,10 +800,11 @@ private fun AlignedOptionChip(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f, fill = false)
             )
-            if (isRecommended) {
+            if (selected) {
                 EditorialPencilSilhouetteBadge(
                     size = 14.dp,
-                    tint = labelColor
+                    tint = labelColor,
+                    modifier = Modifier.testTag("option_chip_pencil")
                 )
             }
         }
@@ -860,11 +861,26 @@ fun SelectableOptionTile(
                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
             )
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MonoLabelStyle,
-                color = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MonoLabelStyle,
+                    color = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (selected) {
+                    Spacer(Modifier.width(6.dp))
+                    EditorialPencilSilhouetteBadge(
+                        size = 14.dp,
+                        tint = primary,
+                        modifier = Modifier.testTag("option_tile_pencil")
+                    )
+                }
+            }
         }
     }
 }

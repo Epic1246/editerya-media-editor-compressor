@@ -4,13 +4,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
@@ -24,6 +28,7 @@ import com.editerya.domain.localizedTitle
 import com.editerya.ui.components.AudioBitrateSection
 import com.editerya.ui.components.ModeCategoryHeader
 import com.editerya.ui.components.PresetSection
+import com.editerya.ui.components.SelectableOptionTile
 import com.editerya.ui.screens.ProcessingScreen
 import com.editerya.ui.screens.TurboProcessingScreen
 import com.editerya.ui.theme.FFLabTheme
@@ -256,5 +261,95 @@ class HomeHeaderPencilAndSuccessBannerTest {
             composeRule.onAllNodesWithText("MediaStore", substring = true)
                 .fetchSemanticsNodes().isEmpty()
         )
+    }
+
+    @Test
+    fun pencilSilhouetteFollowsSelectedOptionBoxWhileKeepingRecommendedDefaults() {
+        val selectedPreset = mutableStateOf(PresetOption.SLOW)
+        val bitrateInput = mutableStateOf("128")
+        val selectedTileIndex = mutableStateOf(0)
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                    ) {
+                        PresetSection(
+                            selectedPreset = selectedPreset.value,
+                            recommendedPreset = PresetOption.SLOW,
+                            isTargetSizeMode = true,
+                            onSelectPreset = { selectedPreset.value = it }
+                        )
+                        AudioBitrateSection(
+                            bitrateInput = bitrateInput.value,
+                            defaultKbps = 128,
+                            onBitrateChange = { bitrateInput.value = it },
+                            maxKbps = 768,
+                            isLosslessSource = true
+                        )
+                        SelectableOptionTile(
+                            title = "H.264",
+                            subtitle = "libx264",
+                            selected = selectedTileIndex.value == 0,
+                            onClick = { selectedTileIndex.value = 0 },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        SelectableOptionTile(
+                            title = "H.265",
+                            subtitle = "libx265",
+                            selected = selectedTileIndex.value == 1,
+                            onClick = { selectedTileIndex.value = 1 },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Initially pre-selected recommended boxes display the pencil silhouette
+        composeRule.onNode(
+            hasTestTag("preset_slow") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertExists()
+        composeRule.onNode(
+            hasTestTag("preset_veryslow") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertDoesNotExist()
+        composeRule.onNode(
+            hasTestTag("audio_kbps_128") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertExists()
+        composeRule.onNode(
+            hasTestTag("audio_kbps_192") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertDoesNotExist()
+
+        // Switching boxes moves the pencil silhouette to the newly selected box
+        composeRule.onNodeWithTag("preset_veryslow").performClick()
+        composeRule.onNodeWithTag("audio_kbps_192").performClick()
+        composeRule.onNodeWithText("H.265").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNode(
+            hasTestTag("preset_veryslow") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertExists()
+        composeRule.onNode(
+            hasTestTag("preset_slow") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertDoesNotExist()
+        composeRule.onNode(
+            hasTestTag("audio_kbps_192") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertExists()
+        composeRule.onNode(
+            hasTestTag("audio_kbps_128") and hasAnyDescendant(hasTestTag("option_chip_pencil")),
+            useUnmergedTree = true
+        ).assertDoesNotExist()
+        composeRule.onNodeWithTag("option_tile_pencil", useUnmergedTree = true).assertExists()
     }
 }

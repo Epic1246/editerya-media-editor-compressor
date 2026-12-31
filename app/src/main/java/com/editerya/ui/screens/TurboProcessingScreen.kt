@@ -677,7 +677,6 @@ fun TurboProcessingScreen(
                         audioRecoveryChoices.forEach { kbps ->
                             val kbpsStr = kbps.toString()
                             val isSelected = recoveryAudioInput.trim().replace("k", "", ignoreCase = true) == kbpsStr
-                            val isRecommended = kbps == failedState.recommendedAudioBitrateKbps
                             FilterChip(
                                 selected = isSelected,
                                 onClick = { recoveryAudioInput = kbpsStr },
@@ -690,14 +689,11 @@ fun TurboProcessingScreen(
                                             text = "${kbpsStr}k",
                                             style = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold)
                                         )
-                                        if (isRecommended) {
+                                        if (isSelected) {
                                             EditorialPencilSilhouetteBadge(
                                                 size = 14.dp,
-                                                tint = if (isSelected) {
-                                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.testTag("turbo_audio_pencil_$kbpsStr")
                                             )
                                         }
                                     }

@@ -3055,9 +3055,10 @@ fun SubtitleEmbedModeCard(
                                 color = if (selected) MaterialTheme.colorScheme.primary else extColors.subtleBorder
                             )
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier.padding(vertical = 9.dp),
-                                contentAlignment = Alignment.Center
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
                             ) {
                                 Text(
                                     text = container.label,
@@ -3066,6 +3067,13 @@ fun SubtitleEmbedModeCard(
                                     ),
                                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                 )
+                                if (selected) {
+                                    EditorialPencilSilhouetteBadge(
+                                        size = 14.dp,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.testTag("subtitle_softsub_pencil_${container.name.lowercase()}")
+                                    )
+                                }
                             }
                         }
                     }
@@ -3291,10 +3299,11 @@ fun SubtitleFontAndSizeSection(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (sizeOpt.isRecommended) {
+                            if (selected) {
                                 EditorialPencilSilhouetteBadge(
                                     size = 14.dp,
-                                    tint = contentColor
+                                    tint = contentColor,
+                                    modifier = Modifier.testTag("subtitle_size_pencil_${sizeOpt.name.lowercase()}")
                                 )
                             }
                         }
@@ -3335,17 +3344,30 @@ private fun SubtitleFontOptionCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            Text(
-                text = fontOpt.displayName,
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontFamily = family,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.5.sp
-                ),
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
+            ) {
+                Text(
+                    text = fontOpt.displayName,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = family,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp
+                    ),
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (selected) {
+                    EditorialPencilSilhouetteBadge(
+                        size = 13.dp,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("subtitle_font_pencil_${fontOpt.name.lowercase()}")
+                    )
+                }
+            }
             Text(
                 text = fontOpt.previewSample,
                 style = MaterialTheme.typography.bodySmall.copy(
