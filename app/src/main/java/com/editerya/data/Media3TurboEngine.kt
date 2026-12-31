@@ -14,6 +14,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Effect
@@ -181,7 +182,8 @@ internal data class SourceTrackProbe(
     val sourceVideoFps: Double?,
     val sourceIsHdr: Boolean = false,
     val sourceHasExplicitHdrTransfer: Boolean = false,
-    val sourceColorTransfer: Int? = null
+    val sourceColorTransfer: Int? = null,
+    val sourceColorStandard: Int? = null
 )
 
 private enum class EncoderAttemptMode {
@@ -211,6 +213,7 @@ private enum class EncoderAttemptMode {
 @OptIn(UnstableApi::class)
 object Media3TurboEngine {
 
+    private const val LOG_TAG = "EditeryaTurbo"
     private const val CODEC_PRIORITY_NON_REALTIME = 1
 
     private val activeCancelAction = AtomicReference<(() -> Unit)?>(null)
@@ -759,6 +762,45 @@ object Media3TurboEngine {
     }
 
     /**
+     * Routes [DirectMediaCodecTranscoder] FIRST as Tier 1 for ALL 8-bit SDR targets (both 8-bit H.264
+     * and 8-bit H.265 `hevc8`, i.e. `wants10BitHevc == false`) whenever the source is real PQ/HLG HDR
+     * or wide-gamut BT.2020 SDR (including 4K 10-bit `bt709/unknown/unknown`), excluding Hardsub
+     * overlays and Dolby Vision. Normal 8-bit SDR (`PASSTHROUGH`) and all 10-bit HEVC runs stay untouched.
+     */
+    internal fun shouldPreferDirectForEightBitColorMapping(
+        wants10BitHevc: Boolean,
+        shaderColorMode: ShaderColorMode,
+        hasHardsubOverlay: Boolean,
+        isDolbyVision: Boolean = false
+    ): Boolean =
+        !wants10BitHevc &&
+            !hasHardsubOverlay &&
+            !isDolbyVision &&
+            shaderColorMode != ShaderColorMode.PASSTHROUGH
+
+    /**
+     * Selects Media3 Transformer's Composition HDR mode:
+     * - 10-bit HEVC (`wants10BitHevc == true`): ALWAYS `HDR_MODE_KEEP_HDR`.
+     * - Dolby Vision on API 31+ Tier 1 (`OPTIMIZED_HW`): `HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC`
+     *   so hardware DV decoders can apply RPU metadata (falling back to OpenGL on Tier 3).
+     * - All other 8-bit SDR fallback/Hardsub runs: `HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL`
+     *   instead of inconsistent OEM MediaCodec decoder tone-mapping.
+     */
+    internal fun resolveMedia3HdrMode(
+        wants10BitHevc: Boolean,
+        isOptimizedAttempt: Boolean,
+        isDolbyVision: Boolean = false,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Int = when {
+        wants10BitHevc ->
+            Composition.HDR_MODE_KEEP_HDR
+        isDolbyVision && isOptimizedAttempt && sdkInt >= Build.VERSION_CODES.S ->
+            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
+        else ->
+            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+    }
+
+    /**
      * Runs hardware-accelerated Media3 transcoding with automatic 3-tier hardware compatibility
      * recovery so lossless-cut clips, HDR/HLG phone videos, portrait clips, and 4K60/1080p120
      * streams succeed reliably across Qualcomm, MediaTek, and Exynos chips.
@@ -891,11 +933,24 @@ object Media3TurboEngine {
         }
         val isDolbyVision = media.videoCodec?.lowercase(Locale.US) in setOf("dolbyvision", "dvhe", "dvh1") ||
             media.videoProfile?.lowercase(Locale.US)?.contains("dolby") == true
+        val sourceIsHighBitDepth = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
         val media3SupportsSourceHdrEditing = if (sourceHasExplicitHdrTransfer) {
             hwCaps.supportsMedia3HdrEditingForTransfer(effectiveHdrTransfer)
         } else {
             true
         }
+        val directShaderColorMode = DirectTranscodeMath.resolveShaderColorMode(
+            wants10BitHevc = wants10BitHevc,
+            sourceColorStandard = probe.sourceColorStandard,
+            sourceColorTransfer = probe.sourceColorTransfer,
+            hintPrimaries = media.colorPrimaries,
+            hintTransfer = media.colorTransfer,
+            hintSpace = media.colorSpace,
+            sourceCodedWidth = probe.displayDims?.first ?: media.width ?: 0,
+            sourceCodedHeight = probe.displayDims?.second ?: media.height ?: 0,
+            sourceIsHighBitDepth = sourceIsHighBitDepth,
+            isDolbyVision = isDolbyVision
+        )
         val preferDirectFirst = shouldPreferDirectForTenBit(
             wants10BitHevc = wants10BitHevc,
             sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer,
@@ -903,6 +958,11 @@ object Media3TurboEngine {
             supportsAbgr2101010 = hwCaps.supportsAbgr2101010,
             media3SupportsSourceHdrEditing = media3SupportsSourceHdrEditing,
             probeHasExplicitHdrTransfer = probe.sourceHasExplicitHdrTransfer,
+            isDolbyVision = isDolbyVision
+        ) || shouldPreferDirectForEightBitColorMapping(
+            wants10BitHevc = wants10BitHevc,
+            shaderColorMode = directShaderColorMode,
+            hasHardsubOverlay = hasHardsubOverlay,
             isDolbyVision = isDolbyVision
         )
 
@@ -1104,6 +1164,9 @@ object Media3TurboEngine {
                 outputIs10Bit = false
             )
         }
+        if (preferDirectFirst && attempt1.errorCodeName == DirectMediaCodecTranscoder.ERROR_HDR_NEEDS_OPENGL) {
+            return attemptMedia3OpenGl
+        }
         return attempt1
     }
 
@@ -1166,6 +1229,8 @@ object Media3TurboEngine {
                 hwCaps.supportsHevc10Bit
             val wantsSdrToneMap = !wants10BitHevc
             val sourceIsHighBitDepth = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
+            val isDolbyVision = media.videoCodec?.lowercase(Locale.US) in setOf("dolbyvision", "dvhe", "dvh1") ||
+                media.videoProfile?.lowercase(Locale.US)?.contains("dolby") == true
 
             val request = DirectTranscodeRequest(
                 sourceUri = sourceUri,
@@ -1199,6 +1264,9 @@ object Media3TurboEngine {
                 sourceColorSpace = media.colorSpace,
                 sourceColorRange = media.colorRange,
                 sourceIsHighBitDepth = sourceIsHighBitDepth,
+                sourceHdrMasterDisplay = media.hdrMasterDisplay,
+                sourceHdrMaxCll = media.hdrMaxCll,
+                isDolbyVision = isDolbyVision,
                 reportCompletionAs100 = !wants10BitHevc
             )
 
@@ -1389,21 +1457,33 @@ object Media3TurboEngine {
                 // 3. Configure Composition with strict 10-bit preservation & resilient HDR->SDR handling:
                 // - Whenever H.265 10-bit was chosen AND the device supports 10-bit HEVC, ALWAYS keep
                 //   HDR_MODE_KEEP_HDR across every Media3 tier (never silently downgrade 10-bit to 8-bit!).
-                // - When 8-bit was chosen: Tier 1 uses MediaCodec tone-mapping on Android 12+, fallback
-                //   tiers use universal OpenGL ES 3.0 GPU tone-mapping.
+                // - When 8-bit was chosen: use deterministic OpenGL ES 3.0 GPU tone-mapping instead of
+                //   inconsistent OEM MediaCodec tone-mapping (keeping MediaCodec on Tier 1 only for
+                //   Dolby Vision where hardware DV RPU decoding is required).
                 val wants10BitHevc = config.codec == VideoCodecOption.H265 &&
                     config.bitDepth == BitDepthOption.BIT_10 &&
                     hwCaps.supportsHevc10Bit
                 val sourceIsHdr = probe.sourceIsHdr || media.isHdrVideo
-                val hdrMode = when {
-                    wants10BitHevc ->
-                        Composition.HDR_MODE_KEEP_HDR
-                    attemptMode != EncoderAttemptMode.OPTIMIZED_HW ->
-                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
-                    else ->
-                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+                val isDolbyVision = media.videoCodec?.lowercase(Locale.US) in setOf("dolbyvision", "dvhe", "dvh1") ||
+                    media.videoProfile?.lowercase(Locale.US)?.contains("dolby") == true
+                val hdrMode = resolveMedia3HdrMode(
+                    wants10BitHevc = wants10BitHevc,
+                    isOptimizedAttempt = attemptMode == EncoderAttemptMode.OPTIMIZED_HW,
+                    isDolbyVision = isDolbyVision,
+                    sdkInt = Build.VERSION.SDK_INT
+                )
+                if (sourceIsHdr) {
+                    val codecTag = when {
+                        wants10BitHevc -> "hevc10"
+                        config.codec == VideoCodecOption.H265 -> "hevc8"
+                        else -> "h264"
+                    }
+                    val modeLabel = when (hdrMode) {
+                        Composition.HDR_MODE_KEEP_HDR -> "Media3 KEEP_HDR"
+                        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC -> "Media3 MediaCodec (DV→SDR)"
+                        else -> "Media3 OpenGL (HDR→SDR)"
+                    }
+                    runCatching { Log.i(LOG_TAG, "[Turbo GPU] $modeLabel ($codecTag)") }
                 }
                 val composition = Composition.Builder(
                     EditedMediaItemSequence.Builder(editedMediaItem).build()
@@ -1925,6 +2005,7 @@ object Media3TurboEngine {
         // would miss the transfer tag and silently encode 8-bit SDR.
         var sourceHasExplicitHdrTransfer = false
         var sourceColorTransfer: Int? = null
+        var sourceColorStandard: Int? = null
 
         val retriever = MediaMetadataRetriever()
         try {
@@ -2010,6 +2091,12 @@ object Media3TurboEngine {
                             sourceColorTransfer = trc
                         }
                     }
+                    if (sourceColorStandard == null) {
+                        val std = DirectTranscodeMath.readIntOrNull(trackFormat, MediaFormat.KEY_COLOR_STANDARD)
+                        if (std != null && std > 0) {
+                            sourceColorStandard = std
+                        }
+                    }
                     if (videoFps == null && trackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                         val fps = runCatching { trackFormat.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
                             .getOrElse { runCatching { trackFormat.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull() }
@@ -2036,7 +2123,8 @@ object Media3TurboEngine {
             sourceVideoFps = videoFps,
             sourceIsHdr = sourceIsHdr,
             sourceHasExplicitHdrTransfer = sourceHasExplicitHdrTransfer,
-            sourceColorTransfer = sourceColorTransfer
+            sourceColorTransfer = sourceColorTransfer,
+            sourceColorStandard = sourceColorStandard
         )
     }
 
