@@ -664,10 +664,10 @@ class DirectMediaCodecTranscoderTest {
             prevLuma = r
         }
 
-        // 5-nit HDR shadow must encode via BT.1886 inverse display EOTF (~0.214) rather than crushed camera BT.709 OETF (~0.108)
+        // 5-nit HDR shadow must encode via inverse display gamma 1/2.2 (~0.186) rather than crushed camera BT.709 OETF (~0.108)
         val pq5Nit = DirectTranscodeMath.linearToPqScalar(5.0 / 10_000.0)
         val pqShadow = DirectTranscodeMath.applyPqBt2390ToSdrBt709(pq5Nit, pq5Nit, pq5Nit, params1000)
-        assertEquals(0.214, pqShadow.first, 0.005)
+        assertEquals(0.186, pqShadow.first, 0.005)
         assertEquals(pqShadow.first, pqShadow.second, 1e-4)
         assertEquals(pqShadow.first, pqShadow.third, 1e-4)
 
@@ -676,11 +676,11 @@ class DirectMediaCodecTranscoderTest {
         assertTrue(pqExtremeRed.first in 0.0..1.0 && pqExtremeRed.second in 0.0..1.0 && pqExtremeRed.third in 0.0..1.0)
         assertTrue(pqExtremeRed.first > pqExtremeRed.second && pqExtremeRed.first > pqExtremeRed.third)
 
-        // 4) HLG BT.2390 reference math: black=0, shadow encoded via BT.1886 (not crushed), 75% HLG diffuse white bright, peak=1.0
+        // 4) HLG BT.2390 reference math: black=0, shadow encoded via 1/2.2 inverse display gamma (not crushed), 75% HLG diffuse white bright, peak=1.0
         val hlgBlack = DirectTranscodeMath.applyHlgBt2390ToSdrBt709(0.0, 0.0, 0.0)
         assertEquals(0.0, hlgBlack.first, 1e-6)
         val hlgShadow = DirectTranscodeMath.applyHlgBt2390ToSdrBt709(0.20, 0.20, 0.20)
-        assertTrue("HLG shadow must use BT.1886 inverse EOTF without crushing (got ${hlgShadow.first})", hlgShadow.first in 0.22..0.32)
+        assertTrue("HLG shadow must use 1/2.2 inverse display gamma without crushing (got ${hlgShadow.first})", hlgShadow.first in 0.18..0.28)
         val hlgDiffuse75 = DirectTranscodeMath.applyHlgBt2390ToSdrBt709(0.75, 0.75, 0.75)
         assertTrue("HLG 75% diffuse white should map to bright SDR (got ${hlgDiffuse75.first})", hlgDiffuse75.first in 0.78..0.95)
         assertEquals(hlgDiffuse75.first, hlgDiffuse75.second, 1e-4)
@@ -791,7 +791,7 @@ class DirectMediaCodecTranscoderTest {
         }
         for (hdrMode in listOf(ShaderColorMode.HDR_PQ_TO_SDR_BT2390, ShaderColorMode.HDR_HLG_TO_SDR_BT2390)) {
             val hdrSrc = DirectMediaCodecTranscoder.fragmentShaderSourceForMode(hdrMode)
-            assertTrue("HDR->SDR shader ($hdrMode) must use BT.1886 inverse display EOTF (1/2.4)", hdrSrc.contains("1.0 / 2.4") && hdrSrc.contains("bt1886InvEotf"))
+            assertTrue("HDR->SDR shader ($hdrMode) must use inverse display gamma (1/2.2)", hdrSrc.contains("1.0 / 2.2") && hdrSrc.contains("bt1886InvEotf"))
             assertFalse("HDR->SDR shader ($hdrMode) must not apply camera bt709Oetf to display-referred linear light", hdrSrc.contains("bt709Oetf"))
         }
         val wideGamutSrc = DirectMediaCodecTranscoder.fragmentShaderSourceForMode(ShaderColorMode.WIDE_GAMUT_BT2020_SDR_TO_BT709)

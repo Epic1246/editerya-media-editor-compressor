@@ -3542,4 +3542,139 @@ class FfmpegMathTest {
         assertHasArgPair(trimArgs, "-to", "8700.680")
         assertHasArgPair(trimArgs, "-t", "10.680")
     }
+
+    @Test
+    fun mp4With39MovTextSubtitlesStaysMp4WithStreamCopyOnTrim() {
+        val thirtyNineMovText = (0 until 39).map { idx ->
+            com.editerya.domain.SubtitleTrackInfo(
+                subtitleStreamIndex = idx,
+                globalStreamIndex = idx + 2,
+                codec = if (idx % 5 == 0) "tx3g" else "mov_text",
+                language = "eng",
+                title = "Track ${idx + 1}"
+            )
+        }
+        val mp4With39Subs = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "movie_39subs.mp4",
+            baseName = "movie_39subs",
+            extension = "mp4",
+            sizeBytes = 3_500_000_000L,
+            durationSec = 7200.0,
+            videoCodec = "h264",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            audioChannels = 2,
+            subtitleTracks = thirtyNineMovText
+        )
+
+        assertFalse(
+            "ISO-BMFF with exclusively mov_text/tx3g subtitles must stay MP4 even with >2 tracks",
+            FfmpegMath.shouldPreferMkvForSubtitles(mp4With39Subs, preserveSubtitles = true)
+        )
+
+        for (subMode in listOf(
+            TrimSubMode.FULL_LOSSLESS,
+            TrimSubMode.VIDEO_LOSSLESS_AUDIO_AAC,
+            TrimSubMode.CRF_AUDIO_COPY,
+            TrimSubMode.CRF_AUDIO_AAC
+        )) {
+            val trimCfg = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimCutStrategy = if (subMode == TrimSubMode.FULL_LOSSLESS || subMode == TrimSubMode.VIDEO_LOSSLESS_AUDIO_AAC) {
+                    TrimCutStrategy.LOSSLESS_KEYFRAME
+                } else {
+                    TrimCutStrategy.PRECISE_REENCODE
+                },
+                trimSubMode = subMode,
+                startTimeInput = "00:10",
+                endTimeInput = "00:30",
+                preserveSubtitles = true
+            )
+            val outName = FfmpegMath.computeOutputFileName(mp4With39Subs, trimCfg)
+            assertTrue("Trim ($subMode) on 39-mov_text MP4 must output .mp4 (got $outName)", outName.endsWith(".mp4"))
+
+            val args = FfmpegMath.buildFfmpegSteps(
+                media = mp4With39Subs,
+                config = trimCfg,
+                inputTokenProvider = { "\$IN" },
+                outputPath = outName,
+                passLogPrefix = "/tmp/p"
+            ).single().args
+            assertHasArgPair(args, "-c:s", "copy")
+            assertHasArgPair(args, "-map", "0:s:0")
+            assertHasArgPair(args, "-map", "0:s:38")
+            assertFalse("Must copy mov_text losslessly instead of re-encoding mov_text", args.contains("mov_text"))
+        }
+    }
+
+    @Test
+    fun forcedMkvOutputTranscodesMovTextAndTx3gToSrtWhileCopyingOtherCodecs() {
+        val allMovTextMedia = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "source.mp4",
+            baseName = "source",
+            extension = "mp4",
+            sizeBytes = 500_000_000L,
+            durationSec = 600.0,
+            videoCodec = "h264",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p",
+            audioCodec = "aac",
+            subtitleTracks = listOf(
+                com.editerya.domain.SubtitleTrackInfo(0, 2, "mov_text", "tur", "Türkçe"),
+                com.editerya.domain.SubtitleTrackInfo(1, 3, "tx3g", "eng", "English")
+            )
+        )
+
+        // 1) All mov_text/tx3g tracks forced to .mkv (e.g. Remux to MKV) -> -c:s srt, never -c:s copy
+        val remuxToMkvCfg = ModeConfigState(
+            mode = ProcessingMode.REMUX_FORMAT,
+            remuxFormat = com.editerya.domain.RemuxOutputFormat.MKV,
+            preserveSubtitles = true
+        )
+        val remuxArgs = FfmpegMath.buildFfmpegSteps(
+            media = allMovTextMedia,
+            config = remuxToMkvCfg,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "source_remux.mkv",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertHasArgPair(remuxArgs, "-map", "0:s?")
+        assertHasArgPair(remuxArgs, "-c:s", "srt")
+        val csIdx = remuxArgs.indexOf("-c:s")
+        assertTrue(csIdx >= 0 && remuxArgs[csIdx + 1] == "srt")
+        assertFalse(
+            "All-mov_text MKV must not emit -c:s copy",
+            remuxArgs.zipWithNext().any { it == ("-c:s" to "copy") }
+        )
+
+        // 2) Mixed codecs into .mkv/.mka -> -c:s copy baseline + per-stream -c:s:<idx> srt ONLY for mov_text/tx3g
+        val mixedMedia = allMovTextMedia.copy(
+            subtitleTracks = listOf(
+                com.editerya.domain.SubtitleTrackInfo(0, 2, "ass", "jpn", "Signs"),
+                com.editerya.domain.SubtitleTrackInfo(1, 3, "mov_text", "tur", "Türkçe"),
+                com.editerya.domain.SubtitleTrackInfo(2, 4, "hdmv_pgs_subtitle", "eng", "PGS"),
+                com.editerya.domain.SubtitleTrackInfo(3, 5, "tx3g", "deu", "Deutsch")
+            )
+        )
+        assertTrue(
+            "Mixed ASS/PGS + mov_text MP4 must still prefer MKV",
+            FfmpegMath.shouldPreferMkvForSubtitles(mixedMedia, preserveSubtitles = true)
+        )
+        val mixedArgs = mutableListOf<String>()
+        FfmpegMath.appendSubtitlePreservationArgs(mixedArgs, mixedMedia, "mkv", preserveSubtitles = true)
+        assertHasArgPair(mixedArgs, "-map", "0:s?")
+        assertHasArgPair(mixedArgs, "-c:s", "copy")
+        assertHasArgPair(mixedArgs, "-c:s:1", "srt")
+        assertHasArgPair(mixedArgs, "-c:s:3", "srt")
+        assertFalse("ASS track 0 must stay copy", mixedArgs.contains("-c:s:0"))
+        assertFalse("PGS track 2 must stay copy", mixedArgs.contains("-c:s:2"))
+        assertHasArgPair(mixedArgs, "-map", "0:t?")
+        assertHasArgPair(mixedArgs, "-c:t", "copy")
+    }
 }

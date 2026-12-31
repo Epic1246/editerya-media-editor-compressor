@@ -688,12 +688,13 @@ internal object DirectTranscodeMath {
     }
 
     /**
-     * ITU-R BT.1886 inverse display EOTF (`L^(1/2.4)`) for encoding display-referred linear SDR
-     * light after HDR->SDR tone-mapping without crushing shadows by ~1-2 stops.
+     * Inverse display gamma (`L^(1/2.2)`) for encoding display-referred linear SDR light after
+     * HDR->SDR tone-mapping so GPU shadows match original HDR / `libplacebo` without crushing
+     * shadows by ~1-2 stops.
      */
     private fun bt1886InvEotfScalar(lin: Double): Double {
         val safe = lin.coerceIn(0.0, 1.0)
-        return if (safe < 1e-12) 0.0 else safe.pow(1.0 / 2.4)
+        return if (safe < 1e-12) 0.0 else safe.pow(1.0 / 2.2)
     }
 
     private fun bt2020ToBt709GamutMapped(r2020: Double, g2020: Double, b2020: Double): Triple<Double, Double, Double> {
@@ -2831,7 +2832,7 @@ internal object DirectMediaCodecTranscoder {
                 }
                 vec3 bt1886InvEotf(vec3 lin) {
                     vec3 safe = clamp(lin, 0.0, 1.0);
-                    return mix(vec3(0.0), pow(max(safe, vec3(1e-12)), vec3(1.0 / 2.4)), step(vec3(1e-12), safe));
+                    return mix(vec3(0.0), pow(max(safe, vec3(1e-12)), vec3(1.0 / 2.2)), step(vec3(1e-12), safe));
                 }
                 void main() {
                     vec3 lin2020 = pqToLinear(clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0));
@@ -2898,7 +2899,7 @@ internal object DirectMediaCodecTranscoder {
                 }
                 vec3 bt1886InvEotf(vec3 lin) {
                     vec3 safe = clamp(lin, 0.0, 1.0);
-                    return mix(vec3(0.0), pow(max(safe, vec3(1e-12)), vec3(1.0 / 2.4)), step(vec3(1e-12), safe));
+                    return mix(vec3(0.0), pow(max(safe, vec3(1e-12)), vec3(1.0 / 2.2)), step(vec3(1e-12), safe));
                 }
                 void main() {
                     vec3 hlg = clamp(texture(sTexture, vTextureCoord).rgb, 0.0, 1.0);
