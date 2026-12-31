@@ -64,7 +64,10 @@ data class MediaInfo(
     val sampleAspectRatio: Double? = null,
     val colorRange: String? = null,
     val hdrMasterDisplay: String? = null,
-    val hdrMaxCll: String? = null
+    val hdrMaxCll: String? = null,
+    val audioLanguage: String? = null,
+    val audioTitle: String? = null,
+    val attachmentStreamCount: Int = 0
 ) {
     /**
      * True when the video uses non-square pixels (`SAR != 1:1`, >2% deviation) such as

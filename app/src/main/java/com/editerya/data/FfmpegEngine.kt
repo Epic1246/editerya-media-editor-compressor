@@ -460,6 +460,8 @@ object FfmpegEngine {
         var aChannels: Int? = null
         var aBitsPerRawSample: Int? = null
         var aSampleFmt: String? = null
+        var aLanguage: String? = null
+        var aTitle: String? = null
 
         val streams = info.getStreams().orEmpty()
         val videoStreams = streams.filter { it.getType()?.equals("video", ignoreCase = true) == true }
@@ -593,6 +595,12 @@ object FfmpegEngine {
             aSampleFmt = runCatching {
                 primaryAudioStream.getStringProperty("sample_fmt")?.trim()?.takeIf { it.isNotEmpty() }
             }.getOrNull()
+            runCatching {
+                val audioTags = primaryAudioStream.getAllProperties()?.optJSONObject("tags")
+                aLanguage = audioTags?.optString("language")?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
+                aTitle = audioTags?.optString("title")?.trim()?.takeIf { it.isNotEmpty() }
+            }
 
             var audioBps = extractStreamBitrateBps(primaryAudioStream, durationSec)
             if (audioBps == null) {
@@ -618,8 +626,10 @@ object FfmpegEngine {
 
         val subtitleTracks = mutableListOf<SubtitleTrackInfo>()
         var subStreamIdx = 0
+        var attachmentStreamCount = 0
         for (stream in streams) {
-            if (stream.getType()?.equals("subtitle", ignoreCase = true) == true) {
+            val streamType = stream.getType()
+            if (streamType?.equals("subtitle", ignoreCase = true) == true) {
                 val codecName = stream.getCodec()?.trim().orEmpty().ifBlank { "sub" }
                 val props = runCatching { stream.getAllProperties() }.getOrNull()
                 val globalIdx = props?.optInt("index", subStreamIdx) ?: subStreamIdx
@@ -637,6 +647,8 @@ object FfmpegEngine {
                     )
                 )
                 subStreamIdx++
+            } else if (streamType?.equals("attachment", ignoreCase = true) == true) {
+                attachmentStreamCount++
             }
         }
 
@@ -667,7 +679,10 @@ object FfmpegEngine {
             sampleAspectRatio = sampleAspectRatio,
             colorRange = colorRange,
             hdrMasterDisplay = hdrMasterDisplay,
-            hdrMaxCll = hdrMaxCll
+            hdrMaxCll = hdrMaxCll,
+            audioLanguage = aLanguage,
+            audioTitle = aTitle,
+            attachmentStreamCount = attachmentStreamCount
         )
     }
 
