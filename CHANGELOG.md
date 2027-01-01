@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.4.13
+- **Preserved-Subtitle Trim Duration Clamping (`FfmpegMath`):**
+  - Attached FFmpeg's built-in `setts` subtitle bitstream filter (`-bsf:s`) inside `FfmpegMath.appendTrimDurationAndMetadataArgs` whenever at least one subtitle stream is preserved (`resolvePreservedSubtitleTracks` non-empty), without altering `-t`, `-map_chapters -1`, `-map_metadata:s -1`, `-metadata:s:a:0`, `-metadata:s:s:*`, `-tag:v hvc1`, `-movflags +faststart`, or lossless `-c:s copy` / `.mkv` `srt` behavior.
+  - Bounded trims (`endT != null` with valid `clipDur`) clamp negative pre-start subtitle `PTS` (such as 2-byte `mov_text` filler packets that previously shifted clips forward under `-avoid_negative_ts make_zero`) to `0` and truncate trailing subtitle packet `DURATION` values to `clipDur/TB` so clips no longer overrun (e.g. `12 s → 17 s`); open-ended trims clamp negative `PTS` and reduce overlapping duration without capping EOF, while `preserveSubtitles = false` or empty preserved tracks omit `-bsf:s` completely.
+- **Trim End-Preview Final Frame Visibility Fix (`FfmpegPreviewClipEngine`, `TrimConfigSection`):**
+  - Added optional backward-compatible `videoEndFlushMarginMs` and `mediaDurationMs` parameters to `createAudioReplacedPreviewMediaSource` (`250 ms` flush margin in Trim `AUDIO_ONLY_FFMPEG`, paired with a `0.25 s` audio-chunk tail margin clamped to `media.durationSec - startSec`) so `ClippingMediaSource` and `MergingMediaSource(clipDurations = true)` never drop the final B-frame group before `endSec`.
+  - Deferred `STATE_ENDED` teardown from `Player.Listener.onPlaybackStateChanged` to the `DIRECT_MEDIA3`, `AUDIO_ONLY_FFMPEG`, and `FULL_FFMPEG` coroutine loops, gated completion checks on `startedPlayingOnce`, raised the `DIRECT_MEDIA3` stop threshold to `(endSec + 0.04).coerceAtMost(durationSec)`, and added a brief `150 ms` final-frame hold before hiding the preview `TextureView`.
+
 ## v2.4.12
 - **MediaCodec GLSL ES 3.0 HDR→SDR `1/2.2` Shadow Alignment (`DirectMediaCodecTranscoder`):**
   - Aligned the inverse display gamma exponent of `FRAGMENT_SHADER_ES3_HDR_PQ_BT2390`, `FRAGMENT_SHADER_ES3_HDR_HLG_BT2390`, and CPU reference helper `DirectTranscodeMath.bt1886InvEotfScalar` from `1/2.4` to `1/2.2` (5-nit shadow `~0.186`), matching original HDR and Vulkan `libplacebo` shadow tone without crushing dark scenes while leaving `WIDE_GAMUT_BT2020_SDR_TO_BT709`, `PASSTHROUGH`, and 10-bit H.265 flows untouched.

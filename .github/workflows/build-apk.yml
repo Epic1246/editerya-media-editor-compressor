@@ -3,10 +3,10 @@ name: Android APK Build & Release
 # Sadece aşağıdaki sürüm satırlarını istediğiniz gibi değiştirebilirsiniz
 env:
   APK_ADI: "Editerya.apk"
-  SURUM_ETIKETI: "v2.4.12"
-  SURUM_BASLIGI: "Editerya v2.4.12"
-  BETA_SURUM_ETIKETI: "v2.4.13-beta"
-  BETA_SURUM_BASLIGI: "Editerya v2.4.13 Beta"
+  SURUM_ETIKETI: "v2.4.13"
+  SURUM_BASLIGI: "Editerya v2.4.13"
+  BETA_SURUM_ETIKETI: "v2.4.14-beta"
+  BETA_SURUM_BASLIGI: "Editerya v2.4.14 Beta"
   LIBPLACEBO_SURUM_ETIKETI: "v2.4.11-libplacebo-exp"
   LIBPLACEBO_SURUM_BASLIGI: "Editerya v2.4.11 Libplacebo Test"
   MEDIACODEC_SURUM_ETIKETI: "v2.4.11-mediacodec-exp"
