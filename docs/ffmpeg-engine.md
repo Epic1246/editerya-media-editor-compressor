@@ -13,6 +13,7 @@ Release APKs ship exclusively with a single custom-compiled `arm64-v8a` FFmpegKi
 
 - Software FFmpeg commands execute on a dedicated `fflab-ffmpeg-exec-*` executor inside `FfmpegEngine.executeStep` whose `beforeExecute` hook resets `nice=0` and unlocks all physical cores (`0..N-1`) before `nativeFFmpegExecute` invokes `av_cpu_count()` / `x264_cpu_num_processors()`.
 - `CpuPerformanceBooster` keeps software FFmpeg scheduling neutral (`nice=0`, ADPF disabled, no little-core exclusion) with early discovery pulses (`0ms`, `650ms`, `1800ms`, `4500ms`) and a lightweight 5-second single-syscall check (`needsComputeNormalization`) to recover any OEM-applied throttling.
+- **Monotonic Progress Tracking (`MonotonicFfmpegProgressTracker`):** Each `FfmpegEngine.executeStep` creates a fresh pure-JVM `MonotonicFfmpegProgressTracker(expectedDurationSec)` inside FFmpegKit's `StatisticsCallback` (keeping the existing `400 ms` throttle with zero extra threads, logs, or FFmpeg flags). It enforces high-water monotonicity on `currentSec`, `percent` (`FfmpegMath.calculatePercent`), and `sizeKb` while preserving `lastValidSpeed`, eliminating multi-core backward jumps (`97% → 93% → 83%`) and EOF / `+faststart` flush resets (`time <= 0`, `speed = 0`, `size = 0`) to `0%` / `"..."` while starting cleanly from `0%` on each 2-pass step.
 - `[BenchDiag]` snapshots run only when `-benchmark` or `-benchmark_all` is explicitly requested in Custom Command mode (`0 ms` overhead on normal jobs).
 
 ## Encoding Invariants (`FfmpegMath.kt`)

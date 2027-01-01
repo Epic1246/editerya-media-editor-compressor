@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- **Monotonic FFmpeg Progress High-Water Guard (`FfmpegEngine`):**
+  - Added pure-JVM `MonotonicFfmpegProgressTracker` (`Snapshot(currentSec, percent, speed, sizeKb)`) instantiated fresh per `FfmpegEngine.executeStep` call and wired into FFmpegKit's `StatisticsCallback` while preserving the existing `400 ms` throttle (zero extra threads, logs, or FFmpeg flags).
+  - Enforces monotonic high-water tracking on `currentSec`, `percent` (via `FfmpegMath.calculatePercent`), and `sizeKb` while preserving `lastValidSpeed`, preventing multi-threaded backward percentage jumps (`97% → 93% → 83%`) and EOF / `+faststart` flush resets (`time <= 0`, `speed = 0`, `size = 0`) to `0%` / `"..."` on both the processing screen and foreground notification, while starting cleanly from `0%` on each 2-pass step.
+
 ## v2.4.13
 - **Preserved-Subtitle Trim Duration Clamping (`FfmpegMath`):**
   - Attached FFmpeg's built-in `setts` subtitle bitstream filter (`-bsf:s`) inside `FfmpegMath.appendTrimDurationAndMetadataArgs` whenever at least one subtitle stream is preserved (`resolvePreservedSubtitleTracks` non-empty), without altering `-t`, `-map_chapters -1`, `-map_metadata:s -1`, `-metadata:s:a:0`, `-metadata:s:s:*`, `-tag:v hvc1`, `-movflags +faststart`, or lossless `-c:s copy` / `.mkv` `srt` behavior.
