@@ -529,12 +529,22 @@ fun PresetSection(
             }
         }
 
-        if (selectedPreset == PresetOption.VERYSLOW) {
+        val presetNote = when (selectedPreset) {
+            PresetOption.FAST -> "fast_speed_note" to if (isTargetSizeMode) {
+                strings.presetFastTargetSizeNote
+            } else {
+                strings.presetFastCrfNote
+            }
+            PresetOption.VERYSLOW -> "veryslow_quality_note" to strings.presetVerySlowNote
+            PresetOption.SLOW -> null
+        }
+        if (presetNote != null) {
+            val (noteTag, noteText) = presetNote
             Spacer(Modifier.height(10.dp))
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("veryslow_quality_note"),
+                    .testTag(noteTag),
                 shape = MaterialTheme.shapes.small,
                 color = extColors.keyframeContainer.copy(alpha = 0.72f),
                 border = BorderStroke(1.dp, extColors.keyframe.copy(alpha = 0.32f))
@@ -553,7 +563,7 @@ fun PresetSection(
                             .size(16.dp)
                     )
                     Text(
-                        text = strings.presetVerySlowNote,
+                        text = noteText,
                         style = MaterialTheme.typography.bodySmall,
                         color = extColors.onKeyframeContainer
                     )
