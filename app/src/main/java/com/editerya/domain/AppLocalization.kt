@@ -913,7 +913,7 @@ object TurkishStrings : AppStrings {
     override val presetTargetSizeSub: (String) -> String = { rec -> "Önerilen: $rec" }
     override val presetTargetSizeHighlight = "Daha yavaş preset görüntü kalitesini artırır; daha küçük dosya boyutu üreteceği için sıkıştırma kalitesini artırır."
     override val presetVerySlowNote = "Not: slow ile veryslow arasındaki gerçek kalite/verimlilik farkı yalnızca ~%2–4 civarındadır; ancak kodlama süresi yaklaşık 2–3 kat uzar."
-    override val presetFastTargetSizeNote = "Not: 2 geçişli hedef boyutta 1. geçiş zaten hızlı analiz yapar; fast asıl farkı 2. geçişte yaratır ve slow'a göre toplamda yaklaşık %35–50 daha hızlı tamamlanır (sıkıştırma verimliliği hafifçe düşer)."
+    override val presetFastTargetSizeNote = "Not: 2 geçişte ilk analiz zaten hızlıdır; fast asıl farkı 2. geçişte yaratarak toplam süreyi slow'a göre ~%35–45 kısaltır, ancak aynı boyutta görüntü kalitesi bir miktar düşer."
     override val presetFastCrfNote = "Not: Tek geçişli CRF kodlamada fast, slow'a göre yaklaşık %45–65 daha hızlı tamamlanır (aynı kalitede dosya boyutu biraz daha büyük olabilir)."
     override val audioBitrateTitle = "Ses Bitrate (AAC · Kayıplı)"
     override val audioBitrateExtractTitle: (String) -> String = { fmt -> "Çıktı Ses Bitrate ($fmt)" }
@@ -1626,7 +1626,7 @@ object EnglishStrings : AppStrings {
     override val presetTargetSizeSub: (String) -> String = { rec -> "Recommended: $rec" }
     override val presetTargetSizeHighlight = "Slower presets improve visual quality; because they compress more efficiently into smaller sizes, they deliver higher compression quality at your target MB."
     override val presetVerySlowNote = "Note: The real-world quality/efficiency difference between slow and veryslow is only ~2–4%, while encoding takes roughly 2–3× longer."
-    override val presetFastTargetSizeNote = "Note: In 2-pass target-size mode, Pass 1 already runs fast analysis; fast mainly speeds up Pass 2, finishing roughly 35–50% faster overall than slow (with slightly lower compression efficiency)."
+    override val presetFastTargetSizeNote = "Note: Pass 1 analysis is already fast; fast mainly speeds up Pass 2, cutting total time by ~35–45% vs. slow, though visual quality drops slightly at the same file size."
     override val presetFastCrfNote = "Note: In single-pass CRF mode, fast finishes roughly 45–65% faster than slow (output file size may be slightly larger at the same quality)."
     override val audioBitrateTitle = "Audio Bitrate (AAC · Lossy)"
     override val audioBitrateExtractTitle: (String) -> String = { fmt -> "Output Audio Bitrate ($fmt)" }
