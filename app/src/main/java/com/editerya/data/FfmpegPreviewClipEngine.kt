@@ -265,18 +265,23 @@ internal fun createAudioReplacedPreviewMediaSource(
     startMs: Long,
     endMs: Long,
     audioChunkFile: File,
-    mediaId: String = startMs.toString()
+    mediaId: String = startMs.toString(),
+    videoEndFlushMarginMs: Long = 0L,
+    mediaDurationMs: Long? = null
 ): MediaSource {
     val factory = DefaultMediaSourceFactory(context.applicationContext)
     val safeStartMs = startMs.coerceAtLeast(0L)
     val safeEndMs = endMs.coerceAtLeast(safeStartMs + 100L)
+    val videoClipEndMs = (safeEndMs + videoEndFlushMarginMs.coerceAtLeast(0L)).let { candidate ->
+        mediaDurationMs?.takeIf { it > safeStartMs }?.let { candidate.coerceAtMost(it) } ?: candidate
+    }
     val clippedVideoItem = MediaItem.Builder()
         .setUri(videoUri)
         .setMediaId(mediaId)
         .setClippingConfiguration(
             MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionMs(safeStartMs)
-                .setEndPositionMs(safeEndMs)
+                .setEndPositionMs(videoClipEndMs)
                 .setStartsAtKeyFrame(false)
                 .build()
         )
