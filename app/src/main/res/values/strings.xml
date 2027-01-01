@@ -3,7 +3,7 @@
     <string name="app_tagline">Lossless Trim · 2-Pass · 10-Bit FFmpeg Studio</string>
     <string name="pick_gallery_video">Gallery (Video)</string>
     <string name="pick_any_file">Pick File (MKV / Movie)</string>
-    <string name="change_file">Change</string>
+    <string name="change_file">Cancel</string>
     <string name="share_hint">You can open files directly via Share → Editerya from Gallery or File Manager.</string>
     <string name="notification_channel_name">Media Processing</string>
     <string name="notification_channel_desc">FFmpeg transcoding and trimming progress notification</string>

@@ -24,10 +24,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -275,7 +275,7 @@ fun MediaHeroCard(
                                 )
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    imageVector = Icons.Rounded.Close,
                                     contentDescription = strings.changeFileCd,
                                     modifier = Modifier.size(16.dp)
                                 )

@@ -3,7 +3,7 @@
     <string name="app_tagline">Kayıpsız Kesim · 2-Pass · 10-Bit FFmpeg Stüdyosu</string>
     <string name="pick_gallery_video">Galeri (Video)</string>
     <string name="pick_any_file">Dosya Seç (MKV / Film)</string>
-    <string name="change_file">Değiştir</string>
+    <string name="change_file">İptal Et</string>
     <string name="share_hint">Galeri veya Dosya Yöneticisinden Paylaş → Editerya ile doğrudan açabilirsiniz.</string>
     <string name="notification_channel_name">Medya İşleme</string>
     <string name="notification_channel_desc">FFmpeg dönüştürme ve kesim ilerleme bildirimi</string>

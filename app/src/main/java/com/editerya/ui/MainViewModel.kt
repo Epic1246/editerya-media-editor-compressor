@@ -364,6 +364,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearSelectedMedia() {
+        mediaProbeJob?.cancel()
+        mediaProbeJob = null
+        keyframeScanJob?.cancel()
+        keyframeScanJob = null
+        subtitleLoadJob?.cancel()
+        subtitleLoadJob = null
+        probeErrorAutoClearJob?.cancel()
+        probeErrorAutoClearJob = null
+        _uiState.value.mediaInfo?.uri?.toString()?.let { prevUri ->
+            GeneratedSubtitleSessionCache.clearActiveSelection(prevUri)
+        }
+        _uiState.update {
+            it.copy(
+                mediaInfo = null,
+                isProbing = false,
+                probeError = null,
+                activeConfig = null,
+                pendingTurboContinuation = null,
+                validationError = null,
+                audioBitrateTouched = false,
+                fpsTouched = false,
+                resolutionTouched = false,
+                isLoadingSubtitle = false,
+                generatedSubtitles = emptyList(),
+                activeGeneratedSubtitleId = null,
+                aiSubtitlesAutoAdded = false,
+                aiExportBanner = null
+            )
+        }
+    }
+
     fun selectMode(mode: ProcessingMode) {
         val s = AppLanguageController.currentStrings()
         val media = _uiState.value.mediaInfo

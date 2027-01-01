@@ -938,16 +938,7 @@ private fun FFLabAppRoot(
                                             arrayOf("video/*", "audio/*", "application/octet-stream")
                                         )
                                     },
-                                    onChangeMedia = {
-                                        when (uiState.lastMediaPickSource) {
-                                            MediaPickSource.GALLERY_VIDEO -> photoPickerLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                                            )
-                                            MediaPickSource.FILE_PICKER -> documentPickerLauncher.launch(
-                                                arrayOf("video/*", "audio/*", "application/octet-stream")
-                                            )
-                                        }
-                                    }
+                                    onChangeMedia = { viewModel.clearSelectedMedia() }
                                 )
 
                                 // Grup 1: Hedef Boyut (Discord, WhatsApp, Özel Boyut)
