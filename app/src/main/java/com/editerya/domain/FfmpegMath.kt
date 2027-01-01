@@ -2101,20 +2101,33 @@ object FfmpegMath {
         return a.isBlank() || a in setOf("aac", "mp3")
     }
 
+    private fun isMovTextCodec(codec: String): Boolean {
+        val c = codec.lowercase(Locale.US)
+        return c == "mov_text" || c == "tx3g"
+    }
+
     /**
      * Returns true when preserving embedded subtitles should target `.mkv` (`-map 0:s? -c:s copy`)
      * instead of transcoding into ISO-BMFF `mov_text`.
      *
      * Prevents `libavcodec/movtextenc` out-of-memory (`-12`) crashes when MKV movies carry many
      * subtitle tracks (e.g. 20–30 tracks), preserves ASS/SSA styling + attached fonts, and keeps
-     * bitmap subtitles (PGS/VobSub) that MP4 cannot carry.
+     * bitmap subtitles (PGS/VobSub) that MP4 cannot carry. When an ISO-BMFF source (`.mp4`, `.mov`,
+     * `.m4v`) already carries exclusively `mov_text`/`tx3g` tracks (no ASS or bitmap tracks),
+     * returns `false` even for `> 2` tracks because MP4 preserves them with `-c:s copy` (no
+     * `movtextenc` OOM risk and full MP4 compatibility without Matroska rejecting `mov_text`).
      */
     fun shouldPreferMkvForSubtitles(
         media: MediaInfo,
         preserveSubtitles: Boolean
     ): Boolean {
         if (!preserveSubtitles || !media.hasSubtitles) return false
-        val srcExt = media.extension.lowercase(Locale.US)
+        val srcExt = media.extension.lowercase(Locale.US).trimStart('.')
+        val srcIsIsoBmff = srcExt in setOf("mp4", "mov", "m4v")
+        val allAlreadyMovText = media.subtitleTracks.all { isMovTextCodec(it.codec) }
+        if (srcIsIsoBmff && allAlreadyMovText && !media.hasAssSubtitles && !media.hasBitmapSubtitles) {
+            return false
+        }
         return media.hasAssSubtitles ||
             media.hasBitmapSubtitles ||
             media.subtitleTracks.size > 2 ||
@@ -2189,9 +2202,12 @@ object FfmpegMath {
 
     /**
      * Safely maps or drops embedded subtitle tracks according to the target container so FFmpeg
-     * NEVER fails on incompatible subtitle codecs (e.g. PGS/VobSub into MP4):
+     * NEVER fails on incompatible subtitle codecs (e.g. PGS/VobSub into MP4, or `mov_text`/`tx3g`
+     * into Matroska):
      * - OFF or no subtitles: `-sn -dn` (identical to baseline, 0 overhead).
-     * - `.mkv` / `.mka`: `-map 0:s? -c:s copy` (+ `-map 0:t? -c:t copy` for embedded ASS fonts).
+     * - `.mkv` / `.mka`: `-map 0:s?` with `-c:s copy` for Matroska-compatible codecs, `-c:s srt`
+     *   when all preserved tracks are `mov_text`/`tx3g`, or `-c:s copy` + per-stream `-c:s:<idx> srt`
+     *   overrides for `mov_text`/`tx3g` tracks in mixed sources (+ `-map 0:t? -c:t copy` for ASS fonts).
      * - `.mp4` / `.mov` / `.m4v`: maps ONLY text tracks (`-map 0:s:<idx>`) with `-c:s copy` when
      *   already `mov_text`/`tx3g`, or `-c:s mov_text` otherwise.
      * - `.webm`: maps ONLY text tracks with `-c:s webvtt`.
@@ -2211,7 +2227,26 @@ object FfmpegMath {
         val ext = outputExtension.lowercase(Locale.US).trimStart('.')
         when (ext) {
             "mkv", "mka" -> {
-                args.addAll(listOf("-map", "0:s?", "-c:s", "copy"))
+                val preservedTracks = resolvePreservedSubtitleTracks(media, ext, preserveSubtitles = true)
+                val allMovText = preservedTracks.isNotEmpty() && preservedTracks.all { isMovTextCodec(it.codec) }
+                val hasMovText = preservedTracks.any { isMovTextCodec(it.codec) }
+                args.addAll(listOf("-map", "0:s?"))
+                when {
+                    allMovText -> {
+                        args.addAll(listOf("-c:s", "srt"))
+                    }
+                    hasMovText -> {
+                        args.addAll(listOf("-c:s", "copy"))
+                        preservedTracks.forEachIndexed { outIdx, track ->
+                            if (isMovTextCodec(track.codec)) {
+                                args.addAll(listOf("-c:s:$outIdx", "srt"))
+                            }
+                        }
+                    }
+                    else -> {
+                        args.addAll(listOf("-c:s", "copy"))
+                    }
+                }
                 if (media.hasAssSubtitles) {
                     args.addAll(listOf("-map", "0:t?", "-c:t", "copy"))
                 }
@@ -2224,10 +2259,7 @@ object FfmpegMath {
                     for (t in textTracks) {
                         args.addAll(listOf("-map", "0:s:${t.subtitleStreamIndex}"))
                     }
-                    val allAlreadyMovText = textTracks.all {
-                        val c = it.codec.lowercase(Locale.US)
-                        c == "mov_text" || c == "tx3g"
-                    }
+                    val allAlreadyMovText = textTracks.all { isMovTextCodec(it.codec) }
                     args.addAll(listOf("-c:s", if (allAlreadyMovText) "copy" else "mov_text"))
                 }
             }

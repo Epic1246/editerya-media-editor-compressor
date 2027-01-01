@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.4.12
+- **MediaCodec GLSL ES 3.0 HDR→SDR `1/2.2` Shadow Alignment (`DirectMediaCodecTranscoder`):**
+  - Aligned the inverse display gamma exponent of `FRAGMENT_SHADER_ES3_HDR_PQ_BT2390`, `FRAGMENT_SHADER_ES3_HDR_HLG_BT2390`, and CPU reference helper `DirectTranscodeMath.bt1886InvEotfScalar` from `1/2.4` to `1/2.2` (5-nit shadow `~0.186`), matching original HDR and Vulkan `libplacebo` shadow tone without crushing dark scenes while leaving `WIDE_GAMUT_BT2020_SDR_TO_BT709`, `PASSTHROUGH`, and 10-bit H.265 flows untouched.
+- **MP4 `mov_text` Multi-Track Trim Fix & Matroska Subtitle Safety Net (`FfmpegMath`):**
+  - Updated `FfmpegMath.shouldPreferMkvForSubtitles` so ISO-BMFF sources (`.mp4`, `.mov`, `.m4v`) carrying exclusively `mov_text`/`tx3g` subtitle tracks (with no ASS or bitmap tracks) stay in `.mp4` with lossless `-c:s copy` even when track count exceeds 2 (e.g. 39-track MP4 movies), avoiding both `movtextenc` OOM crashes and Matroska's `Subtitle codec mov_text (94213) is not supported` failure.
+  - Added a Matroska safety net in `FfmpegMath.appendSubtitlePreservationArgs` for `.mkv`/`.mka` outputs: transcodes `mov_text`/`tx3g` streams to `srt` (`-c:s srt` when all preserved tracks are `mov_text`/`tx3g`, or `-c:s copy` with targeted per-stream `-c:s:<idx> srt` overrides in mixed-codec sources so ASS, SRT, and PGS tracks remain lossless `copy`).
+- **Command Preview Copy/Customize & Custom Command MediaCodec Turbo (`CustomCommandTurboCompatibility`, `EncoderControls`, `ModeConfigScreen`, `EncodingForegroundService`, `MainViewModel`):**
+  - Added copy feedback and a one-tap **Customize** (`Özelleştir`) action inside `OutputAndCommandPreviewCard` to open any mode's generated command directly in Custom FFmpeg Command mode, resetting expansion and scroll position cleanly across mode switches.
+  - Added `CustomCommandTurboCompatibility` so eligible Custom FFmpeg commands (standard H.264/H.265 + AAC/copy without FFmpeg-only filters, codecs, or containers) unlock the "In a Hurry · MediaCodec" hardware Turbo switch on `ProcessingScreen`.
+- **HDR 10-Bit UI Hints, H.264 Hardware Limit Priority & Editorial Pencil Polish (`MediaModels`, `MediaHeroCard`, `TrimConfigSection`, `ProcessingScreen`, `TurboProcessingScreen`, `SubtitleStudioSection`, `ModeGridSection`, `EditorialPencilIcons`):**
+  - Added `MediaInfo.isRealHdrSource` so `10bit HDR` hero badges and 10-bit preservation hints show strictly for genuine HDR streams (PQ, HLG, Dolby Vision, HDR metadata) rather than non-HDR 10-bit SDR clips.
+  - Prioritized the safe step-down resolution button as the primary action ahead of H.265 switching inside `ProcessingScreen`'s H.264 Hardware Limit warning dialog (including `4K` step-down support) and streamlined completion summary banners.
+  - Enlarged the home section header `EditorialSectionPencilAccent` proportionally and placed `EditorialPencilSilhouetteBadge` markers on active selected option chips, tiles, remux formats, subtitle size/font selectors, audio extraction formats, and Turbo audio recovery chips while preserving recommended defaults.
+
 ## v2.4.11
 - **MediaCodec GLSL ES 3.0 HDR→SDR BT.1886 Shadow Fidelity Fix (`DirectMediaCodecTranscoder`):**
   - Updated the final encoding stage of `FRAGMENT_SHADER_ES3_HDR_PQ_BT2390` and `FRAGMENT_SHADER_ES3_HDR_HLG_BT2390` (plus CPU reference helper `DirectTranscodeMath.applyBt2390OnLinear2020`) from camera-referred `bt709Oetf` to display-referred **ITU-R BT.1886 inverse display EOTF** (`bt1886InvEotf`, `L^(1/2.4)` with `1e-12` zero guard), eliminating ~1–2 stop shadow crushing on 8-bit HDR→SDR transcodes (5-nit shadow `0.108` → `0.214`, matching `libplacebo` and source HDR) while keeping `FRAGMENT_SHADER_ES3_WIDE_GAMUT_BT2020_TO_BT709`, `PASSTHROUGH`, and 10-bit H.265 pipelines completely untouched.

@@ -1,5 +1,8 @@
 package com.editerya.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -15,20 +18,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,9 +47,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected as semanticsSelected
 import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -122,10 +133,12 @@ fun CodecAndBitDepthSection(
     val extColors = LocalExtendedColors.current
     val supports10Bit = selectedCodec == VideoCodecOption.H265 && capabilities.x265Supports10Bit
     val inputHighBit = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
+    val isRealHdr = media.isRealHdrSource
+    val sourceBitDepthTag = if (isRealHdr) "${media.bitDepthIn} HDR" else media.bitDepthIn
 
     ConfigSectionCard(
         title = strings.codecSectionTitle,
-        subtitle = strings.codecSectionSub(media.videoCodec?.uppercase() ?: "?", media.bitDepthIn)
+        subtitle = strings.codecSectionSub(media.videoCodec?.uppercase() ?: "?", sourceBitDepthTag)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -164,7 +177,7 @@ fun CodecAndBitDepthSection(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 val label8 = if (!inputHighBit) strings.bit8Default else "8-bit"
-                val label10 = if (inputHighBit) strings.bit10Preserve else "10-bit"
+                val label10 = if (isRealHdr) strings.bit10Preserve else "10-bit"
                 SelectableOptionTile(
                     title = label8,
                     subtitle = "yuv420p",
@@ -185,7 +198,7 @@ fun CodecAndBitDepthSection(
                 )
             }
 
-            if (inputHighBit) {
+            if (isRealHdr) {
                 Spacer(Modifier.height(10.dp))
                 Surface(
                     modifier = Modifier
@@ -218,7 +231,8 @@ fun CodecAndBitDepthSection(
                         )
                     }
                 }
-            } else if (selectedBitDepth == BitDepthOption.BIT_10) {
+            }
+            if (!inputHighBit && selectedBitDepth == BitDepthOption.BIT_10) {
                 Spacer(Modifier.height(10.dp))
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -248,7 +262,7 @@ fun CodecAndBitDepthSection(
                     }
                 }
             }
-        } else if (inputHighBit && capabilities.x265Supports10Bit) {
+        } else if (isRealHdr && capabilities.x265Supports10Bit) {
             Spacer(Modifier.height(10.dp))
             Surface(
                 modifier = Modifier
@@ -737,7 +751,7 @@ private fun AlignedOptionChip(
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 8.dp,
     minFontSize: TextUnit = 10.sp,
-    isRecommended: Boolean = false
+    @Suppress("UNUSED_PARAMETER") isRecommended: Boolean = false
 ) {
     val containerColor = when {
         selected && useSecondarySelection -> MaterialTheme.colorScheme.secondaryContainer
@@ -786,10 +800,11 @@ private fun AlignedOptionChip(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f, fill = false)
             )
-            if (isRecommended) {
+            if (selected) {
                 EditorialPencilSilhouetteBadge(
-                    size = 11.5.dp,
-                    tint = labelColor
+                    size = 14.dp,
+                    tint = labelColor,
+                    modifier = Modifier.testTag("option_chip_pencil")
                 )
             }
         }
@@ -846,11 +861,26 @@ fun SelectableOptionTile(
                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
             )
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MonoLabelStyle,
-                color = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MonoLabelStyle,
+                    color = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (selected) {
+                    Spacer(Modifier.width(6.dp))
+                    EditorialPencilSilhouetteBadge(
+                        size = 14.dp,
+                        tint = primary,
+                        modifier = Modifier.testTag("option_tile_pencil")
+                    )
+                }
+            }
         }
     }
 }
@@ -859,11 +889,22 @@ fun SelectableOptionTile(
 fun OutputAndCommandPreviewCard(
     outputFileName: String,
     commandPreview: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    resetKey: Any? = Unit,
+    onCustomizeClick: (() -> Unit)? = null
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(resetKey) { mutableStateOf(false) }
+    var copied by remember(commandPreview) { mutableStateOf(false) }
+    val context = LocalContext.current
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2_000L)
+            copied = false
+        }
+    }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -891,7 +932,8 @@ fun OutputAndCommandPreviewCard(
                         .fillMaxWidth()
                         .clip(MaterialTheme.shapes.small)
                         .clickable { expanded = !expanded }
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = 4.dp)
+                        .testTag("command_preview_toggle"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -924,12 +966,102 @@ fun OutputAndCommandPreviewCard(
                         color = MaterialTheme.colorScheme.background,
                         border = BorderStroke(1.dp, extColors.subtleBorder)
                     ) {
-                        Text(
-                            text = commandPreview,
-                            style = MonoCodeStyle,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(10.dp)
-                        )
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            SelectionContainer {
+                                Text(
+                                    text = commandPreview,
+                                    style = MonoCodeStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp)
+                                )
+                            }
+                            HorizontalDivider(
+                                thickness = 1.dp,
+                                color = extColors.subtleBorder
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 38.dp)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("FFmpeg Command", commandPreview))
+                                            copied = true
+                                        }
+                                        .testTag("copy_preview_command_button"),
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, extColors.subtleBorder)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            tint = if (copied) extColors.lossless else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        AutoFitSingleLineText(
+                                            text = if (copied) strings.actionCopied else strings.actionCopyCode,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (copied) extColors.lossless else MaterialTheme.colorScheme.onSurface,
+                                            minFontSize = 10.sp,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
+
+                                if (onCustomizeClick != null) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 38.dp)
+                                            .clip(MaterialTheme.shapes.small)
+                                            .clickable(onClick = onCustomizeClick)
+                                            .testTag("customize_preview_command_button"),
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Edit,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            AutoFitSingleLineText(
+                                                text = strings.actionCustomizeCode,
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                minFontSize = 10.sp,
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

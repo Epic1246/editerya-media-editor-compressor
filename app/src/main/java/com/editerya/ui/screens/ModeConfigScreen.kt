@@ -60,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -142,6 +143,11 @@ fun ModeConfigScreen(
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
     val listState = rememberLazyListState()
+    LaunchedEffect(config.mode) {
+        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            listState.scrollToItem(0)
+        }
+    }
     val scrollScope = rememberCoroutineScope()
     val downloadBarRequester = remember { BringIntoViewRequester() }
     val handleDownloadAiModelsClick: () -> Unit = {
@@ -899,7 +905,13 @@ fun ModeConfigScreen(
             item(key = "config_output_command_preview") {
                 OutputAndCommandPreviewCard(
                     outputFileName = outputFileName,
-                    commandPreview = commandPreview
+                    commandPreview = commandPreview,
+                    resetKey = config.mode,
+                    onCustomizeClick = if (config.mode != ProcessingMode.CUSTOM_COMMAND) {
+                        { viewModel.customizeCommandInCustomMode(commandPreview) }
+                    } else {
+                        null
+                    }
                 )
             }
         }
@@ -1164,6 +1176,14 @@ private fun AudioExtractSection(
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.weight(1f)
                         )
+                        if (isSelected) {
+                            EditorialPencilSilhouetteBadge(
+                                size = 14.dp,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("audio_extract_pencil_${fmt.name}")
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = statusColor.copy(alpha = 0.14f)
@@ -1527,10 +1547,13 @@ private fun RemuxFormatPickerCard(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(2.5.dp)
                                             ) {
-                                                EditorialPencilSilhouetteBadge(
-                                                    size = 9.dp,
-                                                    tint = badgeContentColor
-                                                )
+                                                if (selected) {
+                                                    EditorialPencilSilhouetteBadge(
+                                                        size = 10.5.dp,
+                                                        tint = badgeContentColor,
+                                                        modifier = Modifier.testTag("remux_pencil_${fmt.extension}")
+                                                    )
+                                                }
                                                 Text(
                                                     text = strings.remuxRecommendedTag,
                                                     style = MaterialTheme.typography.labelSmall.copy(
@@ -1542,6 +1565,12 @@ private fun RemuxFormatPickerCard(
                                                 )
                                             }
                                         }
+                                    } else if (selected) {
+                                        EditorialPencilSilhouetteBadge(
+                                            size = 14.dp,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.testTag("remux_pencil_${fmt.extension}")
+                                        )
                                     }
                                 }
                             }

@@ -657,7 +657,7 @@ fun TurboProcessingScreen(
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         EditorialPencilSilhouetteBadge(
-                            size = 11.dp,
+                            size = 13.5.dp,
                             tint = MaterialTheme.colorScheme.secondary
                         )
                         Text(
@@ -677,7 +677,6 @@ fun TurboProcessingScreen(
                         audioRecoveryChoices.forEach { kbps ->
                             val kbpsStr = kbps.toString()
                             val isSelected = recoveryAudioInput.trim().replace("k", "", ignoreCase = true) == kbpsStr
-                            val isRecommended = kbps == failedState.recommendedAudioBitrateKbps
                             FilterChip(
                                 selected = isSelected,
                                 onClick = { recoveryAudioInput = kbpsStr },
@@ -690,14 +689,11 @@ fun TurboProcessingScreen(
                                             text = "${kbpsStr}k",
                                             style = MonoLabelStyle.copy(fontWeight = FontWeight.SemiBold)
                                         )
-                                        if (isRecommended) {
+                                        if (isSelected) {
                                             EditorialPencilSilhouetteBadge(
-                                                size = 11.dp,
-                                                tint = if (isSelected) {
-                                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
+                                                size = 14.dp,
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.testTag("turbo_audio_pencil_$kbpsStr")
                                             )
                                         }
                                     }
@@ -1540,11 +1536,6 @@ private fun TurboSuccessBanner(
                     text = "$summary · ${strings.turboElapsedLabel(elapsedText)}",
                     style = MonoLabelStyle,
                     color = extColors.onLosslessContainer.copy(alpha = 0.85f)
-                )
-                Text(
-                    text = strings.successMediaStoreNote,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = extColors.onLosslessContainer.copy(alpha = 0.78f)
                 )
             }
         }

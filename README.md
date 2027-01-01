@@ -6,8 +6,8 @@
 
 **Desktop-grade video compression, 10-bit HDR editing, and 100% offline subtitles — built natively for Android.**
 
-[![v2.4.11](https://img.shields.io/badge/v2.4.11-2E7D32?style=flat-square)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.11)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.11)
+[![v2.4.12](https://img.shields.io/badge/v2.4.12-2E7D32?style=flat-square)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.12)
+[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.12)
 [![GPL-3.0](https://img.shields.io/badge/License-GPLv3-1E293B?style=flat-square)](LICENSE)
 
 <p>
@@ -16,15 +16,15 @@
   </a>
 </p>
 
-<a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/download/v2.4.11/Editerya.apk">
-  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.11)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.11" height="64" />
+<a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/download/v2.4.12/Editerya.apk">
+  <img src="https://img.shields.io/badge/DOWNLOAD_APK_(v2.4.12)-Android_Release-2E7D32?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v2.4.12" height="64" />
 </a>
 
 <br/>
 <br/>
 
 <sub>
-  <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.11">Release v2.4.11 (Signed APK &amp; Source Code ZIP)</a>
+  <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases/tag/v2.4.12">Release v2.4.12 (Signed APK &amp; Source Code ZIP)</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Epic1246/editerya-media-editor-compressor/releases">All Releases &amp; Beta Builds</a>
 </sub>

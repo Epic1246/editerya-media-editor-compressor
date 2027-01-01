@@ -277,6 +277,8 @@ interface AppStrings {
     val ffmpegCommandPreview: String
     val actionHide: String
     val actionShow: String
+    val actionCopyCode: String
+    val actionCustomizeCode: String
 
     // Two-pass target card
     val twoPassTitle: String
@@ -870,13 +872,13 @@ object TurkishStrings : AppStrings {
     override val nonNativeTenBitWarning: (String) -> String = { src -> "Uyarı: Orijinal kaynak video $src (10-bit değil). 8-bit kaynaktan 10-bit kodlamak ekstra renk derinliği katmaz, kodlama süresini uzatır ve bazı cihazlarda uyumluluğu düşürebilir." }
     override val nativeTenBitSourceBanner: (String, Boolean) -> String = { src, tenBitSelected ->
         if (tenBitSelected) {
-            "Kaynak video $src: Orijinal 10-bit renk derinliği korunacak (yuv420p10le)."
+            "HDR kaynak ($src): HDR görüntüyü ve 10-bit renk derinliğini korumak için 10-bit (yuv420p10le) etkin."
         } else {
-            "Kaynak video $src: Orijinal 10-bit renk derinliğini korumak için 10-bit (Koru) seçeneğini kullanabilirsiniz."
+            "HDR kaynak ($src): HDR'yi korumak için 10-bit (Koru) seçeneğini kullanmanız önerilir."
         }
     }
     override val nativeTenBitSwitchToHevcHint: (String) -> String = { src ->
-        "Kaynak video $src: Orijinal 10-bit renk derinliğini korumak için H.265 (HEVC) seçip 10-bit kullanabilirsiniz."
+        "HDR kaynak ($src): HDR'yi korumak için H.265 (HEVC) seçip 10-bit kullanmanız önerilir."
     }
     override val fpsResSectionTitle = "FPS & Akıllı Çözünürlük"
     override val fpsResSectionSub = "Akıllı oran motoru: Uzun dikey (9:21–9:16), kare/4:3/4:5, 16:10/16:9, Sinema (21:9/32:9) ve anamorfik SAR otomatik ayarlanır"
@@ -886,10 +888,10 @@ object TurkishStrings : AppStrings {
     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Bit hızına (${vkbps}k) göre daha net görüntü adına $target otomatik seçildi." }
     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Bu çözünürlük/FPS için video bit hızı düşük (${vkbps}k). Daha net görüntü için $rec tavsiye edilir." }
     override val turboH264LimitDialogTitle = "H.264 Donanım Sınırı Uyarısı"
-    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takılıp bulanıklaşabilir. Taşmaması için H.265 veya güvenli alt çözünürlükle hızlandırabilirsiniz (diğer tüm ayarlarınız korunur)." }
-    override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takılıp bulanıklaşabilir; daha düşük çözünürlükler bile taşmayı kurtarmıyor. Net sonuç için H.265 ile hızlandırmanız önerilir (diğer tüm ayarlarınız korunur)." }
+    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel çözünürlükte H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takıldığı için hedef dosya boyutu taşabilir ve görüntüde bulanıklaşma olabilir. Hedef boyutu tutturmak ve netliği korumak için önce güvenli alt çözünürlükle, dilerseniz H.265 ile hızlandırabilirsiniz (diğer tüm ayarlarınız korunur)." }
+    override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel çözünürlükte H.264 bu bit hızında (${vkbps}k) MediaCodec donanım sınırına takıldığı için hedef dosya boyutu taşabilir ve görüntüde bulanıklaşma olabilir; daha düşük çözünürlükler bile taşmayı önleyemiyor. Hedef boyutu tutturmak ve netliği korumak için H.265 ile hızlandırmanız önerilir (diğer tüm ayarlarınız korunur)." }
     override val switchToH265Action = "H.265 ile Hızlandır"
-    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel ile Hızlandır" }
+    override val switchToResAction: (String) -> String = { resLabel -> "$resLabel çözünürlük ile Hızlandır" }
     override val turboH264ProceedAnywayAction = "Yine de Hızlandır"
     override val turboH264BackAction = "Geri Dön"
     override val fpsOriginalLabel = "Orijinal FPS"
@@ -937,6 +939,8 @@ object TurkishStrings : AppStrings {
     override val ffmpegCommandPreview = "FFmpeg Komutu Önizleme"
     override val actionHide = "Gizle"
     override val actionShow = "Göster"
+    override val actionCopyCode = "Kodu Kopyala"
+    override val actionCustomizeCode = "Özelleştir"
 
     override val twoPassTitle = "Gerçek 2-Pass Hedef Boyut Hesabı"
     override val twoPassSub = "Tek seferlik %4 güvenlik payı (MB × 8000 × 0.96) ile kapsayıcı taşması önlenir"
@@ -1573,13 +1577,13 @@ object EnglishStrings : AppStrings {
     override val nonNativeTenBitWarning: (String) -> String = { src -> "Warning: Source video is $src (not 10-bit). Encoding an 8-bit source as 10-bit adds no real color depth, slows down encoding, and may reduce device compatibility." }
     override val nativeTenBitSourceBanner: (String, Boolean) -> String = { src, tenBitSelected ->
         if (tenBitSelected) {
-            "Source video is $src: Native 10-bit color depth will be preserved (yuv420p10le)."
+            "HDR source ($src): 10-bit (yuv420p10le) is active to preserve HDR and native color depth."
         } else {
-            "Source video is $src: Select 10-bit (Preserve) to retain native color depth."
+            "HDR source ($src): Select 10-bit (Preserve) to preserve HDR."
         }
     }
     override val nativeTenBitSwitchToHevcHint: (String) -> String = { src ->
-        "Source video is $src: Switch to H.265 (HEVC) to enable 10-bit and preserve native color depth."
+        "HDR source ($src): Switch to H.265 (HEVC) and use 10-bit to preserve HDR."
     }
     override val fpsResSectionTitle = "Frame Rate & Smart Scaling"
     override val fpsResSectionSub = "Smart aspect engine: Tall vertical (9:21–9:16), square/4:3/4:5, 16:10/16:9, Cinema (21:9/32:9) & anamorphic SAR auto-detected"
@@ -1589,10 +1593,10 @@ object EnglishStrings : AppStrings {
     override val recommendSmartTargetAppliedText: (Int, String) -> String = { vkbps, target -> "Auto-selected $target for cleaner sharpness at ${vkbps}k." }
     override val recommendLowerResFpsText: (Int, String) -> String = { vkbps, rec -> "Video bitrate is low for this resolution/FPS (${vkbps}k). $rec is recommended for cleaner sharpness." }
     override val turboH264LimitDialogTitle = "H.264 Hardware Limit Warning"
-    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the MediaCodec hardware floor and may blur. Go Turbo with H.265 or a safe lower resolution to keep it sharp (all other settings stay unchanged)." }
-    override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel H.264 at ${vkbps}k hits the MediaCodec hardware floor and may blur; even lower resolutions cannot clear it. Go Turbo with H.265 to keep it sharp (all other settings stay unchanged)." }
+    override val warn4kH264HwLimitText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel resolution H.264 at ${vkbps}k hits the MediaCodec hardware floor, which may cause the file size to exceed your target and reduce visual sharpness. To stay within target size and keep clarity, try a safe lower resolution first or switch to H.265 (all other settings stay unchanged)." }
+    override val warn4kH264HwLimitH265OnlyText: (String, Int) -> String = { resLabel, vkbps -> "$resLabel resolution H.264 at ${vkbps}k hits the MediaCodec hardware floor, which may cause the file size to exceed your target and reduce visual sharpness; even lower resolutions cannot prevent size overflow. To stay within target size and keep clarity, Turbo with H.265 is recommended (all other settings stay unchanged)." }
     override val switchToH265Action = "Turbo with H.265"
-    override val switchToResAction: (String) -> String = { resLabel -> "Turbo at $resLabel" }
+    override val switchToResAction: (String) -> String = { resLabel -> "Turbo at $resLabel resolution" }
     override val turboH264ProceedAnywayAction = "Go Turbo Anyway"
     override val turboH264BackAction = "Go Back"
     override val fpsOriginalLabel = "Original FPS"
@@ -1640,6 +1644,8 @@ object EnglishStrings : AppStrings {
     override val ffmpegCommandPreview = "FFmpeg Command Preview"
     override val actionHide = "Hide"
     override val actionShow = "Show"
+    override val actionCopyCode = "Copy Code"
+    override val actionCustomizeCode = "Customize"
 
     override val twoPassTitle = "True 2-Pass Target Size Calculation"
     override val twoPassSub = "Applies a 4% muxing overhead margin (MB × 8000 × 0.96) to prevent container overflow"

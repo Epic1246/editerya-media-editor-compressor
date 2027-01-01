@@ -297,6 +297,9 @@ fun MediaHeroCard(
                                         append(" ")
                                         append(mediaInfo.bitShort)
                                     }
+                                    if (mediaInfo.isRealHdrSource) {
+                                        append(" HDR")
+                                    }
                                 }
                                 add(vText)
                                 if (mediaInfo.width != null && mediaInfo.height != null) {

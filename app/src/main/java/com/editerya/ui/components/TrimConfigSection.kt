@@ -1380,7 +1380,7 @@ fun TrimTimeAndKeyframeSection(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         EditorialPencilSilhouetteBadge(
-                            size = 15.dp,
+                            size = 18.dp,
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(Modifier.width(6.dp))
@@ -1701,8 +1701,7 @@ fun TrimTimeAndKeyframeSection(
                     }
                 }
 
-                val inputHighBit = media.bitDepthIn == "10bit" || media.bitDepthIn == "12bit"
-                if (inputHighBit &&
+                if (media.isRealHdrSource &&
                     config.bitDepth != BitDepthOption.BIT_10 &&
                     capabilities.x265Supports10Bit
                 ) {
@@ -1893,7 +1892,7 @@ private fun KeyframeGridBlock(
                             ) {
                                 if (isSelected) {
                                     EditorialPencilSilhouetteBadge(
-                                        size = 12.dp,
+                                        size = 14.dp,
                                         tint = MaterialTheme.colorScheme.primary,
                                         contentDescription = strings.selectedKeyframeCd
                                     )

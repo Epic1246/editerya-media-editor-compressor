@@ -596,9 +596,25 @@ class AutoSubtitleAndOemStartupTest {
         composeRule.waitForIdle()
         assertEquals(0, plainTurboCount)
         composeRule.onNodeWithTag("turbo_h264_hw_limit_dialog").assertExists()
-        composeRule.onNodeWithTag("turbo_h264_warn_h265_button").assertExists()
         composeRule.onNodeWithTag("turbo_h264_warn_stepdown_button").assertExists()
+        composeRule.onNodeWithTag("turbo_h264_warn_h265_button").assertExists()
         composeRule.onNodeWithTag("turbo_h264_warn_proceed_anyway_button").assertExists()
+
+        // Step-down resolution button must appear ABOVE H.265 button with "çözünürlük" label
+        val stepDownBounds = composeRule.onNodeWithTag("turbo_h264_warn_stepdown_button").fetchSemanticsNode().boundsInRoot
+        val h265Bounds = composeRule.onNodeWithTag("turbo_h264_warn_h265_button").fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Expected step-down button (${stepDownBounds.top}) above H.265 button (${h265Bounds.top})",
+            stepDownBounds.top < h265Bounds.top
+        )
+        composeRule.onNodeWithText("1080p çözünürlük ile Hızlandır").assertExists()
+        listOf("4K", "2K", "1080p", "720p", "480p").forEach { resTag ->
+            assertEquals("$resTag çözünürlük ile Hızlandır", TurkishStrings.switchToResAction(resTag))
+        }
+        val trBody = TurkishStrings.warn4kH264HwLimitText("4K", 1200)
+        assertTrue(trBody.contains("boyutu taşabilir"))
+        assertTrue(trBody.contains("bulanıklaşma"))
+        assertTrue(trBody.indexOf("alt çözünürlük") < trBody.indexOf("H.265 ile"))
 
         // Step 3: Choosing safe step-down triggers resolution override (P1080) cleanly
         composeRule.onNodeWithTag("turbo_h264_warn_stepdown_button").performClick()

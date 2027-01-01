@@ -349,8 +349,7 @@ fun ProcessingScreen(
                         if (success != null) {
                             item {
                                 SuccessSummaryBanner(
-                                    summary = success.summaryMessage,
-                                    hasFileOutputs = success.outputs.isNotEmpty()
+                                    summary = success.summaryMessage
                                 )
                             }
                             if (!success.commandOutput.isNullOrBlank()) {
@@ -473,6 +472,7 @@ fun ProcessingScreen(
     if (showTurboH264WarningDialog && activeH264Advice != null && isActiveStage && state is EncodingState.Running && state.canSwitchToTurbo) {
         val stepRes = activeH264Advice.stepDownResolution
         val stepLabel = when (stepRes) {
+            com.editerya.domain.ResolutionOption.P2160 -> "4K"
             com.editerya.domain.ResolutionOption.P1440 -> "2K"
             com.editerya.domain.ResolutionOption.P1080 -> "1080p"
             com.editerya.domain.ResolutionOption.P720 -> "720p"
@@ -519,20 +519,8 @@ fun ProcessingScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Button(
-                        onClick = {
-                            showTurboH264WarningDialog = false
-                            onSwitchToTurboWithOverride(com.editerya.domain.VideoCodecOption.H265, null)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("turbo_h264_warn_h265_button"),
-                        shape = MaterialTheme.shapes.small
-                    ) {
-                        Text(strings.switchToH265Action)
-                    }
                     if (stepRes != null && stepLabel != null) {
-                        FilledTonalButton(
+                        Button(
                             onClick = {
                                 showTurboH264WarningDialog = false
                                 onSwitchToTurboWithOverride(null, stepRes)
@@ -543,6 +531,31 @@ fun ProcessingScreen(
                             shape = MaterialTheme.shapes.small
                         ) {
                             Text(strings.switchToResAction(stepLabel))
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                showTurboH264WarningDialog = false
+                                onSwitchToTurboWithOverride(com.editerya.domain.VideoCodecOption.H265, null)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("turbo_h264_warn_h265_button"),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(strings.switchToH265Action)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                showTurboH264WarningDialog = false
+                                onSwitchToTurboWithOverride(com.editerya.domain.VideoCodecOption.H265, null)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("turbo_h264_warn_h265_button"),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(strings.switchToH265Action)
                         }
                     }
                     OutlinedButton(
@@ -890,8 +903,7 @@ private fun ModestActiveEngineStamps(stamps: List<String>) {
 
 @Composable
 private fun SuccessSummaryBanner(
-    summary: String,
-    hasFileOutputs: Boolean = true
+    summary: String
 ) {
     val extColors = LocalExtendedColors.current
     val strings = LocalAppStrings.current
@@ -931,14 +943,6 @@ private fun SuccessSummaryBanner(
                     style = MonoLabelStyle,
                     color = extColors.onLosslessContainer.copy(alpha = 0.85f)
                 )
-                if (hasFileOutputs) {
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = strings.successMediaStoreNote,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extColors.onLosslessContainer.copy(alpha = 0.78f)
-                    )
-                }
             }
         }
     }
