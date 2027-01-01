@@ -111,4 +111,41 @@ class ProcessingFinalizingInfoCardTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText(TurkishStrings.processingFinalizingSavingBody).assertIsDisplayed()
     }
+
+    @Test
+    fun nearEndStallShowsFinalizingInfoCardAfterFourSecondsWhileMidProgressNeverTriggers() {
+        val activeState = mutableStateOf<EncodingState>(runningState(percent = 50))
+
+        composeRule.setContent {
+            FFLabTheme {
+                CompositionLocalProvider(LocalAppStrings provides TurkishStrings) {
+                    ProcessingScreen(
+                        state = activeState.value,
+                        onCancel = {},
+                        onOpenOutput = {},
+                        onShareOutput = {},
+                        onDoneReturnHome = {},
+                        onRetryEdit = {}
+                    )
+                }
+            }
+        }
+
+        // At 50%, even after 5 seconds the card must NEVER appear
+        assertTrue(composeRule.onAllNodesWithTag("ffmpeg_finalizing_info_card").fetchSemanticsNodes().isEmpty())
+        composeRule.mainClock.advanceTimeBy(5_000L)
+        composeRule.waitForIdle()
+        assertTrue(composeRule.onAllNodesWithTag("ffmpeg_finalizing_info_card").fetchSemanticsNodes().isEmpty())
+
+        // At 95%, card is hidden at t = 0 and appears after 4s stall
+        composeRule.runOnIdle { activeState.value = runningState(percent = 95) }
+        composeRule.waitForIdle()
+        assertTrue(composeRule.onAllNodesWithTag("ffmpeg_finalizing_info_card").fetchSemanticsNodes().isEmpty())
+
+        composeRule.mainClock.advanceTimeBy(4_100L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ffmpeg_finalizing_info_card").assertIsDisplayed()
+        composeRule.onNodeWithText(TurkishStrings.processingFinalizingInfoTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(TurkishStrings.processingFinalizingMuxBody).assertIsDisplayed()
+    }
 }

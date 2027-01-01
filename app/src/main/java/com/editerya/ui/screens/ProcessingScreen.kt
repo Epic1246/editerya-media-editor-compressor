@@ -317,6 +317,34 @@ fun ProcessingScreen(
             },
             label = "processing_phase_transition"
         ) { targetPhase ->
+            val runningForStall = if (targetPhase == ProcessingPhase.RUNNING) {
+                (state as? EncodingState.Running) ?: stateCache.lastRunning
+            } else {
+                null
+            }
+            var stalledNearEnd by remember(runningForStall?.passIndex) { mutableStateOf(false) }
+            LaunchedEffect(
+                runningForStall?.passIndex,
+                runningForStall?.percent,
+                runningForStall?.isSavingToStorage
+            ) {
+                val activeRunning = runningForStall ?: run {
+                    stalledNearEnd = false
+                    return@LaunchedEffect
+                }
+                if (activeRunning.isSavingToStorage || activeRunning.percent == 100) {
+                    return@LaunchedEffect
+                }
+                val pct = activeRunning.percent
+                if (pct == null || pct < 88) {
+                    stalledNearEnd = false
+                    return@LaunchedEffect
+                }
+                if (!stalledNearEnd) {
+                    delay(4_000L)
+                    stalledNearEnd = true
+                }
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -324,7 +352,7 @@ fun ProcessingScreen(
             ) {
                 when (targetPhase) {
                     ProcessingPhase.RUNNING -> {
-                        val running = (state as? EncodingState.Running) ?: stateCache.lastRunning
+                        val running = runningForStall
                         if (running != null) {
                             item {
                                 RunningMonitorCard(state = running)
@@ -337,7 +365,7 @@ fun ProcessingScreen(
                                     commandText = running.executedCommand
                                 )
                             }
-                            if (running.isSavingToStorage || running.percent == 100) {
+                            if (running.isSavingToStorage || running.percent == 100 || stalledNearEnd) {
                                 item {
                                     val finalizingBody = when {
                                         running.isSavingToStorage -> strings.processingFinalizingSavingBody
