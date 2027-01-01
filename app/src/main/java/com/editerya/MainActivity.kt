@@ -54,6 +54,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
@@ -924,22 +925,51 @@ private fun FFLabAppRoot(
                                     .padding(horizontal = 16.dp, vertical = 4.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                MediaHeroCard(
-                                    mediaInfo = uiState.mediaInfo,
-                                    isProbing = uiState.isProbing,
-                                    probeError = uiState.probeError,
-                                    onPickGalleryVideo = {
-                                        photoPickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                                        )
-                                    },
-                                    onPickAnyFile = {
-                                        documentPickerLauncher.launch(
-                                            arrayOf("video/*", "audio/*", "application/octet-stream")
-                                        )
-                                    },
-                                    onChangeMedia = { viewModel.clearSelectedMedia() }
-                                )
+                                val extColors = LocalExtendedColors.current
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    AnimatedVisibility(
+                                        visible = uiState.mediaAutoAddedFromEdit && uiState.mediaInfo != null
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .padding(start = 4.dp)
+                                                .testTag("media_auto_added_label"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = null,
+                                                tint = extColors.lossless,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = strings.mediaAutoAddedBadge,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    letterSpacing = 0.25.sp
+                                                ),
+                                                color = extColors.lossless
+                                            )
+                                        }
+                                    }
+                                    MediaHeroCard(
+                                        mediaInfo = uiState.mediaInfo,
+                                        isProbing = uiState.isProbing,
+                                        probeError = uiState.probeError,
+                                        onPickGalleryVideo = {
+                                            photoPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                            )
+                                        },
+                                        onPickAnyFile = {
+                                            documentPickerLauncher.launch(
+                                                arrayOf("video/*", "audio/*", "application/octet-stream")
+                                            )
+                                        },
+                                        onChangeMedia = { viewModel.clearSelectedMedia() }
+                                    )
+                                }
 
                                 // Grup 1: Hedef Boyut (Discord, WhatsApp, Özel Boyut)
                                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {

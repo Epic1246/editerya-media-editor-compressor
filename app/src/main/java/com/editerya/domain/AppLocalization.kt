@@ -181,6 +181,7 @@ interface AppStrings {
     val pickFile: String
     val changeFile: String
     val changeFileCd: String
+    val mediaAutoAddedBadge: String
     val audioOnlyTag: String
     val audioTrackPrefix: String
     val noneLabel: String
@@ -823,6 +824,7 @@ object TurkishStrings : AppStrings {
     override val pickFile = "Dosya Seç"
     override val changeFile = "İptal Et"
     override val changeFileCd = "Seçili medyayı iptal et"
+    override val mediaAutoAddedBadge = "Otomatik eklendi"
     override val audioOnlyTag = "SES"
     override val audioTrackPrefix = "Ses"
     override val noneLabel = "Yok"
@@ -1528,6 +1530,7 @@ object EnglishStrings : AppStrings {
     override val pickFile = "Pick File"
     override val changeFile = "Cancel"
     override val changeFileCd = "Clear selected media"
+    override val mediaAutoAddedBadge = "Auto-added"
     override val audioOnlyTag = "AUDIO"
     override val audioTrackPrefix = "Audio"
     override val noneLabel = "None"

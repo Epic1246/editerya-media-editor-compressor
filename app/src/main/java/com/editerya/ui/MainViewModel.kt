@@ -182,6 +182,7 @@ object GeneratedSubtitleSessionCache {
 data class WorkbenchUiState(
     val mediaInfo: MediaInfo? = null,
     val lastMediaPickSource: MediaPickSource = MediaPickSource.FILE_PICKER,
+    val mediaAutoAddedFromEdit: Boolean = false,
     val isProbing: Boolean = false,
     val probeError: String? = null,
     val capabilities: EncoderCapabilities = EncoderCapabilities(),
@@ -312,7 +313,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(probeError = null, validationError = null) }
     }
 
-    fun onMediaSelected(uri: Uri, source: MediaPickSource? = null) {
+    internal var probeMediaOverrideForTests: (suspend (Uri) -> MediaInfo)? = null
+
+    fun onMediaSelected(
+        uri: Uri,
+        source: MediaPickSource? = null,
+        autoAddedFromEdit: Boolean = false
+    ) {
         val currentEncoding = EncodingJobController.state.value
         if (currentEncoding is EncodingState.Running || _uiState.value.aiJobState.isRunning) {
             showProbeError(AppLanguageController.currentStrings().errEncodingInProgress)
@@ -329,6 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     lastMediaPickSource = source ?: it.lastMediaPickSource,
+                    mediaAutoAddedFromEdit = autoAddedFromEdit,
                     isProbing = true,
                     probeError = null,
                     activeConfig = null,
@@ -343,7 +351,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val info = FfmpegEngine.probeMedia(appContext, uri)
+                val info = probeMediaOverrideForTests?.invoke(uri) ?: FfmpegEngine.probeMedia(appContext, uri)
                 val (syncedSubs, syncedActiveId) = GeneratedSubtitleSessionCache.syncForVideo(info.uri.toString())
                 _uiState.update {
                     it.copy(
@@ -358,7 +366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw ce
             } catch (t: Throwable) {
                 val s = AppLanguageController.currentStrings()
-                _uiState.update { it.copy(isProbing = false) }
+                _uiState.update { it.copy(isProbing = false, mediaAutoAddedFromEdit = false) }
                 showProbeError(s.errAnalyzeFailed(FfmpegEngine.describeError(t)))
             }
         }
@@ -379,6 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 mediaInfo = null,
+                mediaAutoAddedFromEdit = false,
                 isProbing = false,
                 probeError = null,
                 activeConfig = null,
@@ -2425,7 +2434,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Loads a completed output file directly back into the Home screen as the selected source media. */
     fun editCompletedOutput(output: CompletedOutput) {
         val uri = runCatching { Uri.parse(output.contentUriString) }.getOrNull() ?: return
-        onMediaSelected(uri)
+        onMediaSelected(uri, autoAddedFromEdit = true)
     }
 
     fun setShowHistorySheet(show: Boolean) {
