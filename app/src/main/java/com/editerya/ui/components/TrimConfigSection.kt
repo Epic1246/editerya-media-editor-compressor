@@ -385,10 +385,8 @@ fun TrimVideoPreviewCard(
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (playbackState == Player.STATE_ENDED && !isSnippetBuffering) {
-                            playingSide = null
-                            clipFirstFrameRendered = false
-                        }
+                        // End-of-snippet teardown is owned by the active mode's coroutine loop so
+                        // the final decoded frame remains visible briefly before hiding TextureView.
                     }
 
                     override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -533,6 +531,10 @@ fun TrimVideoPreviewCard(
                 // High-precision 16ms boundary monitor: stops cleanly right at the end of the 2s window
                 var startedPlayingOnce = false
                 val launchWallMs = SystemClock.elapsedRealtime()
+                val stopTargetSec = media.durationSec
+                    ?.takeIf { it.isFinite() && it > 0.0 }
+                    ?.let { (endSec + 0.04).coerceAtMost(it) }
+                    ?: (endSec + 0.04)
                 while (isActive && playingSide == activeSide && playbackMode == PreviewPlaybackMode.DIRECT_MEDIA3) {
                     val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
                     val nowPlaying = runCatching { player.isPlaying }.getOrDefault(false)
@@ -541,12 +543,16 @@ fun TrimVideoPreviewCard(
                         .getOrDefault(startSec)
                     if (startedPlayingOnce) {
                         snippetLivePosSec = posSec.coerceIn(startSec, endSec)
-                    }
-                    if (posSec >= endSec - 0.025 || pState == Player.STATE_ENDED) {
-                        runCatching { player.pause() }
-                        playingSide = null
-                        clipFirstFrameRendered = false
-                        break
+                        if (posSec >= stopTargetSec || pState == Player.STATE_ENDED) {
+                            runCatching { player.pause() }
+                            snippetLivePosSec = endSec
+                            delay(150L)
+                            if (isActive && playingSide == activeSide) {
+                                playingSide = null
+                                clipFirstFrameRendered = false
+                            }
+                            break
+                        }
                     }
                     if (!startedPlayingOnce && SystemClock.elapsedRealtime() - launchWallMs > 3_500L) {
                         // Direct decoder stalled -> silently fall back to built-in FFmpeg
@@ -567,10 +573,16 @@ fun TrimVideoPreviewCard(
                 val engine = ffmpegSnippetEngine ?: return@LaunchedEffect
                 isSnippetBuffering = true
                 clipFirstFrameRendered = false
+                val audioChunkDurSec = (clipDurSec + 0.25).let { candidate ->
+                    media.durationSec
+                        ?.takeIf { it.isFinite() && it > startSec }
+                        ?.let { candidate.coerceAtMost((it - startSec).coerceAtLeast(clipDurSec)) }
+                        ?: candidate
+                }
                 val audioFile = try {
                     engine.getOrRenderAudioOnlySegment(
                         startSec = startSec,
-                        durationSec = clipDurSec,
+                        durationSec = audioChunkDurSec,
                         cancelPreviousInFlight = true
                     )
                 } catch (ce: CancellationException) {
@@ -592,6 +604,9 @@ fun TrimVideoPreviewCard(
 
                 val startMs = (startSec * 1000.0).roundToLong().coerceAtLeast(0L)
                 val endMs = (endSec * 1000.0).roundToLong().coerceAtLeast(startMs + 150L)
+                val mediaDurationMs = media.durationSec
+                    ?.takeIf { it.isFinite() && it > 0.0 }
+                    ?.let { (it * 1000.0).roundToLong() }
                 val ok = runCatching {
                     directMediaPrepared = false
                     val merged = createAudioReplacedPreviewMediaSource(
@@ -600,7 +615,9 @@ fun TrimVideoPreviewCard(
                         startMs = startMs,
                         endMs = endMs,
                         audioChunkFile = audioFile,
-                        mediaId = startMs.toString()
+                        mediaId = startMs.toString(),
+                        videoEndFlushMarginMs = 250L,
+                        mediaDurationMs = mediaDurationMs
                     )
                     player.stop()
                     player.setMediaSource(merged)
@@ -626,12 +643,16 @@ fun TrimVideoPreviewCard(
                         .getOrDefault(0.0)
                     if (startedPlayingOnce) {
                         snippetLivePosSec = (startSec + relSec).coerceIn(startSec, endSec)
-                    }
-                    if (pState == Player.STATE_ENDED || relSec >= clipDurSec + 0.05) {
-                        runCatching { player.pause() }
-                        playingSide = null
-                        clipFirstFrameRendered = false
-                        break
+                        if (relSec >= clipDurSec + 0.04 || pState == Player.STATE_ENDED) {
+                            runCatching { player.pause() }
+                            snippetLivePosSec = endSec
+                            delay(150L)
+                            if (isActive && playingSide == activeSide) {
+                                playingSide = null
+                                clipFirstFrameRendered = false
+                            }
+                            break
+                        }
                     }
                     if (!startedPlayingOnce && SystemClock.elapsedRealtime() - launchWallMs > 3_500L) {
                         // Hardware video clip stalled -> silently switch to full FFmpeg snippet
@@ -686,15 +707,34 @@ fun TrimVideoPreviewCard(
                     return@LaunchedEffect
                 }
 
+                var startedPlayingOnce = false
+                val launchWallMs = SystemClock.elapsedRealtime()
                 while (isActive && playingSide == activeSide) {
                     val pState = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
+                    val nowPlaying = runCatching { player.isPlaying }.getOrDefault(false)
+                    if (nowPlaying) startedPlayingOnce = true
                     val relSec = runCatching { player.currentPosition.coerceAtLeast(0L) / 1000.0 }
                         .getOrDefault(0.0)
-                    snippetLivePosSec = (startSec + relSec).coerceIn(startSec, endSec)
-                    if (pState == Player.STATE_ENDED || relSec >= clipDurSec + 0.05) {
+                    if (startedPlayingOnce) {
+                        snippetLivePosSec = (startSec + relSec).coerceIn(startSec, endSec)
+                        if (pState == Player.STATE_ENDED || relSec >= clipDurSec + 0.05) {
+                            runCatching { player.pause() }
+                            snippetLivePosSec = endSec
+                            delay(150L)
+                            if (isActive && playingSide == activeSide) {
+                                playingSide = null
+                                clipFirstFrameRendered = false
+                            }
+                            break
+                        }
+                    } else if (pState == Player.STATE_ENDED && SystemClock.elapsedRealtime() - launchWallMs > 200L) {
                         runCatching { player.pause() }
-                        playingSide = null
-                        clipFirstFrameRendered = false
+                        snippetLivePosSec = endSec
+                        delay(150L)
+                        if (isActive && playingSide == activeSide) {
+                            playingSide = null
+                            clipFirstFrameRendered = false
+                        }
                         break
                     }
                     delay(16L)

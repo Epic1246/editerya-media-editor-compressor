@@ -2298,6 +2298,11 @@ object FfmpegMath {
      *    restores primary audio `language`/`title`, every preserved subtitle track's `language` &
      *    `title` at its exact output stream index, and MKV ASS font attachment metadata so players
      *    keep multi-subtitle labels and embedded fonts without failing header writes.
+     * 4. When at least one subtitle stream is preserved, attaches FFmpeg's built-in `setts`
+     *    subtitle bitstream filter (`-bsf:s`) so pre-start negative-PTS packets (e.g. 2-byte
+     *    `mov_text` filler packets) clamp cleanly to `0` under `-avoid_negative_ts make_zero`
+     *    and trailing subtitle packet `DURATION` values are truncated to `clipDur` without
+     *    re-encoding subtitles.
      */
     fun appendTrimDurationAndMetadataArgs(
         args: MutableList<String>,
@@ -2307,8 +2312,13 @@ object FfmpegMath {
         endT: String?,
         clipDur: Double?
     ) {
-        if (endT != null && clipDur != null && clipDur.isFinite() && clipDur > 0.0) {
-            args.addAll(listOf("-t", formatRawSeconds(clipDur)))
+        val boundedClipDur = if (endT != null && clipDur != null && clipDur.isFinite() && clipDur > 0.0) {
+            clipDur
+        } else {
+            null
+        }
+        if (boundedClipDur != null) {
+            args.addAll(listOf("-t", formatRawSeconds(boundedClipDur)))
         }
         args.addAll(listOf("-map_chapters", "-1", "-map_metadata:s", "-1"))
 
@@ -2333,6 +2343,14 @@ object FfmpegMath {
         }
 
         val preservedSubs = resolvePreservedSubtitleTracks(media, ext, preserveSubtitles)
+        if (preservedSubs.isNotEmpty()) {
+            val subtitleSettsExpr = if (boundedClipDur != null) {
+                "setts=ts=max(0\\,PTS):duration=min(max(1\\,DURATION+min(0\\,PTS))\\,max(1\\,${formatRawSeconds(boundedClipDur)}/TB-max(0\\,PTS)))"
+            } else {
+                "setts=ts=max(0\\,PTS):duration=max(1\\,DURATION+min(0\\,PTS))"
+            }
+            args.addAll(listOf("-bsf:s", subtitleSettsExpr))
+        }
         preservedSubs.forEachIndexed { outIdx, track ->
             sanitizeStreamTagValue(track.language, ignoreUnd = true)?.let { lang ->
                 args.addAll(listOf("-metadata:s:s:$outIdx", "language=$lang"))

@@ -3677,4 +3677,160 @@ class FfmpegMathTest {
         assertHasArgPair(mixedArgs, "-map", "0:t?")
         assertHasArgPair(mixedArgs, "-c:t", "copy")
     }
+
+    @Test
+    fun trimPreserveSubtitlesEmitsSettsBsfOnlyWhenSubtitlesArePreserved() {
+        val movTextMp4 = MediaInfo(
+            uri = Uri.EMPTY,
+            fileName = "movie_hevc_movtext.mp4",
+            baseName = "movie_hevc_movtext",
+            extension = "mp4",
+            sizeBytes = 2_000_000_000L,
+            durationSec = 3600.0,
+            videoCodec = "hevc",
+            width = 1920,
+            height = 1080,
+            pixFmt = "yuv420p10le",
+            audioCodec = "aac",
+            audioBitrateKbps = 192,
+            audioChannels = 2,
+            audioLanguage = "eng",
+            audioTitle = "English AAC",
+            subtitleTracks = listOf(
+                com.editerya.domain.SubtitleTrackInfo(0, 2, "mov_text", "tur", "Türkçe"),
+                com.editerya.domain.SubtitleTrackInfo(1, 3, "tx3g", "eng", "English")
+            )
+        )
+        val expectedBoundedSetts =
+            "setts=ts=max(0\\,PTS):duration=min(max(1\\,DURATION+min(0\\,PTS))\\,max(1\\,12.000/TB-max(0\\,PTS)))"
+        val expectedOpenEndSetts =
+            "setts=ts=max(0\\,PTS):duration=max(1\\,DURATION+min(0\\,PTS))"
+
+        // 1) Bounded trim (start + end -> clipDur = 12.000s) with preserveSubtitles = true emits
+        //    bounded setts -bsf:s across all 4 TrimSubModes without breaking existing tags/flags.
+        for (subMode in TrimSubMode.entries) {
+            val boundedCfg = ModeConfigState(
+                mode = ProcessingMode.TRIM_VIDEO,
+                trimCutStrategy = if (subMode.requiresLosslessKeyframes) {
+                    TrimCutStrategy.LOSSLESS_KEYFRAME
+                } else {
+                    TrimCutStrategy.PRECISE_REENCODE
+                },
+                trimTimeChoice = TrimTimeChoice.RAW_USER_TIMES,
+                trimSubMode = subMode,
+                startTimeInput = "00:10:00",
+                endTimeInput = "00:10:12",
+                preserveSubtitles = true
+            )
+            val outName = FfmpegMath.computeOutputFileName(movTextMp4, boundedCfg)
+            assertTrue("$subMode on mov_text MP4 should stay .mp4", outName.endsWith(".mp4"))
+            val args = FfmpegMath.buildFfmpegSteps(
+                media = movTextMp4,
+                config = boundedCfg,
+                inputTokenProvider = { "\$IN" },
+                outputPath = outName,
+                passLogPrefix = "/tmp/p"
+            ).single().args
+            assertHasArgPair(args, "-t", "12.000")
+            assertHasArgPair(args, "-bsf:s", expectedBoundedSetts)
+            assertHasArgPair(args, "-c:s", "copy")
+            assertHasArgPair(args, "-map_chapters", "-1")
+            assertHasArgPair(args, "-map_metadata:s", "-1")
+            assertHasArgPair(args, "-metadata:s:a:0", "language=eng")
+            assertHasArgPair(args, "-metadata:s:a:0", "title=English AAC")
+            assertHasArgPair(args, "-metadata:s:s:0", "language=tur")
+            assertHasArgPair(args, "-metadata:s:s:0", "title=Türkçe")
+            assertHasArgPair(args, "-metadata:s:s:1", "language=eng")
+            assertHasArgPair(args, "-metadata:s:s:1", "title=English")
+            assertHasArgPair(args, "-movflags", "+faststart")
+            if (subMode.requiresLosslessKeyframes) {
+                assertHasArgPair(args, "-tag:v", "hvc1")
+            }
+        }
+
+        // 2) Open-ended trim (start cut only, endT == null) with preserveSubtitles = true emits
+        //    negative-PTS clamp setts without capping tail duration or emitting -t.
+        val openEndCfg = ModeConfigState(
+            mode = ProcessingMode.TRIM_VIDEO,
+            trimCutStrategy = TrimCutStrategy.LOSSLESS_KEYFRAME,
+            trimTimeChoice = TrimTimeChoice.RAW_USER_TIMES,
+            trimSubMode = TrimSubMode.FULL_LOSSLESS,
+            startTimeInput = "00:10:00",
+            endTimeInput = "",
+            preserveSubtitles = true
+        )
+        val openEndArgs = FfmpegMath.buildFfmpegSteps(
+            media = movTextMp4,
+            config = openEndCfg,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertFalse("Open-ended trim must not emit -t", openEndArgs.contains("-t"))
+        assertHasArgPair(openEndArgs, "-bsf:s", expectedOpenEndSetts)
+        assertHasArgPair(openEndArgs, "-c:s", "copy")
+        assertHasArgPair(openEndArgs, "-metadata:s:s:0", "language=tur")
+        assertHasArgPair(openEndArgs, "-metadata:s:s:1", "language=eng")
+
+        // 3) Direct appendTrimDurationAndMetadataArgs with missing clipDur also falls back to open-end setts.
+        val noClipDurArgs = mutableListOf<String>()
+        FfmpegMath.appendTrimDurationAndMetadataArgs(
+            args = noClipDurArgs,
+            media = movTextMp4,
+            outputExtension = "mp4",
+            preserveSubtitles = true,
+            endT = "00:10:12",
+            clipDur = null
+        )
+        assertFalse(noClipDurArgs.contains("-t"))
+        assertHasArgPair(noClipDurArgs, "-bsf:s", expectedOpenEndSetts)
+
+        // 4) preserveSubtitles = false NEVER emits -bsf:s (keeps -sn path untouched).
+        val subsOffCfg = ModeConfigState(
+            mode = ProcessingMode.TRIM_VIDEO,
+            trimCutStrategy = TrimCutStrategy.LOSSLESS_KEYFRAME,
+            trimTimeChoice = TrimTimeChoice.RAW_USER_TIMES,
+            trimSubMode = TrimSubMode.FULL_LOSSLESS,
+            startTimeInput = "00:10:00",
+            endTimeInput = "00:10:12",
+            preserveSubtitles = false
+        )
+        val subsOffArgs = FfmpegMath.buildFfmpegSteps(
+            media = movTextMp4,
+            config = subsOffCfg,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertTrue(subsOffArgs.contains("-sn"))
+        assertFalse("preserveSubtitles = false must never emit -bsf:s", subsOffArgs.contains("-bsf:s"))
+
+        // 5) preserveSubtitles = true when preservedSubs is empty (bitmap-only tracks targeting MP4
+        //    or subtitle-less media) NEVER emits -bsf:s.
+        val bitmapOnlyMp4 = movTextMp4.copy(
+            subtitleTracks = listOf(
+                com.editerya.domain.SubtitleTrackInfo(0, 2, "hdmv_pgs_subtitle", "eng", "PGS")
+            )
+        )
+        val bitmapMp4Args = mutableListOf<String>()
+        FfmpegMath.appendTrimDurationAndMetadataArgs(
+            args = bitmapMp4Args,
+            media = bitmapOnlyMp4,
+            outputExtension = "mp4",
+            preserveSubtitles = true,
+            endT = "00:10:12",
+            clipDur = 12.0
+        )
+        assertFalse("Empty preservedSubs for MP4 must never emit -bsf:s", bitmapMp4Args.contains("-bsf:s"))
+
+        val noSubArgs = FfmpegMath.buildFfmpegSteps(
+            media = movTextMp4.copy(subtitleTracks = emptyList()),
+            config = openEndCfg,
+            inputTokenProvider = { "\$IN" },
+            outputPath = "out.mp4",
+            passLogPrefix = "/tmp/p"
+        ).single().args
+        assertTrue(noSubArgs.contains("-sn"))
+        assertFalse("Subtitle-less media must never emit -bsf:s", noSubArgs.contains("-bsf:s"))
+    }
 }
