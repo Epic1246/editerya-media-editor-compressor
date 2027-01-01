@@ -24,10 +24,15 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -88,6 +93,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -926,28 +932,69 @@ private fun FFLabAppRoot(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 val extColors = LocalExtendedColors.current
+                                val showAutoAdded = uiState.mediaAutoAddedFromEdit && !uiState.isProbing && uiState.mediaInfo != null
+                                val arrivalScale = remember { Animatable(1f) }
+                                LaunchedEffect(uiState.mediaInfo?.uri, showAutoAdded) {
+                                    if (showAutoAdded) {
+                                        arrivalScale.snapTo(1f)
+                                        delay(520L)
+                                        arrivalScale.animateTo(1.09f, tween(180))
+                                        arrivalScale.animateTo(
+                                            1f,
+                                            spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium
+                                            )
+                                        )
+                                    } else {
+                                        arrivalScale.snapTo(1f)
+                                    }
+                                }
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     AnimatedVisibility(
-                                        visible = uiState.mediaAutoAddedFromEdit && uiState.mediaInfo != null
+                                        visible = showAutoAdded,
+                                        enter = fadeIn(tween(340)) +
+                                            slideInVertically(
+                                                animationSpec = spring(
+                                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                    stiffness = Spring.StiffnessMediumLow
+                                                ),
+                                                initialOffsetY = { -it }
+                                            ) +
+                                            scaleIn(
+                                                initialScale = 0.84f,
+                                                animationSpec = spring(
+                                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                    stiffness = Spring.StiffnessMediumLow
+                                                )
+                                            ),
+                                        exit = fadeOut(tween(180)) + shrinkVertically(tween(180))
                                     ) {
                                         Row(
                                             modifier = Modifier
-                                                .padding(start = 4.dp)
+                                                .fillMaxWidth()
+                                                .padding(top = 2.dp, bottom = 2.dp)
+                                                .graphicsLayer {
+                                                    scaleX = arrivalScale.value
+                                                    scaleY = arrivalScale.value
+                                                }
                                                 .testTag("media_auto_added_label"),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.CheckCircle,
                                                 contentDescription = null,
                                                 tint = extColors.lossless,
-                                                modifier = Modifier.size(14.dp)
+                                                modifier = Modifier.size(18.dp)
                                             )
                                             Text(
                                                 text = strings.mediaAutoAddedBadge,
-                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                    fontFamily = PlayfairDisplayFontFamily,
+                                                    fontSize = 15.5.sp,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    letterSpacing = 0.25.sp
+                                                    letterSpacing = 0.35.sp
                                                 ),
                                                 color = extColors.lossless
                                             )
