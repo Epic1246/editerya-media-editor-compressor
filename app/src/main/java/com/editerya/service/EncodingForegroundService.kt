@@ -1915,6 +1915,27 @@ class EncodingForegroundService : Service() {
 
             // Publish cleanly to MediaStore (Movies/Editerya or Music/Editerya)
             val curS = AppLanguageController.currentStrings()
+            val curRunning = EncodingJobController.state.value as? EncodingState.Running
+            if (curRunning != null) {
+                EncodingJobController.updateStateIfActive(
+                    runId,
+                    curRunning.copy(
+                        percent = 100,
+                        isSavingToStorage = true,
+                        statusMessage = curS.processingSavingToStorageStatus
+                    )
+                )
+                val titlePrefix = if (curRunning.totalPasses > 1) "(${curRunning.passIndex}/${curRunning.totalPasses}) " else ""
+                updateNotificationThrottled(
+                    runId = runId,
+                    title = "FFmpeg · $titlePrefix${config.mode.localizedTitle(curS)}",
+                    text = curS.processingSavingToStorageStatus,
+                    percent = 100,
+                    passIndex = curRunning.passIndex,
+                    totalPasses = curRunning.totalPasses,
+                    force = true
+                )
+            }
             val saved = MediaStoreSaver.saveToPublicStorage(
                 context = applicationContext,
                 sourceFile = tempOutFile,

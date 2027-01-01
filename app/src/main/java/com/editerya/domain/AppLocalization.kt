@@ -425,6 +425,11 @@ interface AppStrings {
     val logTagStep: (passNum: Int, totalPasses: Int) -> String
     val logTagError: String
     val logTagCompleted: String
+    val processingSavingToStorageStatus: String
+    val processingFinalizingInfoTitle: String
+    val processingFinalizingMuxBody: String
+    val processingFinalizingPass1Body: String
+    val processingFinalizingSavingBody: String
     val errFfmpegExitCode: (code: Int) -> String
     val errOutputNotCreated: String
     val errUnexpected: String
@@ -1092,6 +1097,11 @@ object TurkishStrings : AppStrings {
     override val logTagStep: (Int, Int) -> String = { p, t -> "[Aşama $p/$t]" }
     override val logTagError = "[Hata]"
     override val logTagCompleted = "[Tamamlandı]"
+    override val processingSavingToStorageStatus = "Galeriye kaydediliyor…"
+    override val processingFinalizingInfoTitle = "Endişelenmeyin, işlem donmadı"
+    override val processingFinalizingMuxBody = "Son kareler dosyaya mühürleniyor ve hızlı oynatma dizini (faststart) düzenleniyor. Birkaç saniye içinde tamamlanacak."
+    override val processingFinalizingPass1Body = "1. geçiş analizi tamamlandı, 2. geçişe hazırlanılıyor."
+    override val processingFinalizingSavingBody = "Kodlama tamamlandı — dosya galeriye kopyalanıyor, neredeyse bitti."
     override val errFfmpegExitCode: (Int) -> String = { code -> "FFmpeg hata kodu ile durdu (kod: $code)." }
     override val errOutputNotCreated = "Çıktı dosyası oluşturulamadı."
     override val errUnexpected = "Beklenmeyen bir hata oluştu."
@@ -1800,6 +1810,11 @@ object EnglishStrings : AppStrings {
     override val logTagStep: (Int, Int) -> String = { p, t -> "[Step $p/$t]" }
     override val logTagError = "[Error]"
     override val logTagCompleted = "[Completed]"
+    override val processingSavingToStorageStatus = "Saving to gallery…"
+    override val processingFinalizingInfoTitle = "Don't worry, it's not stuck"
+    override val processingFinalizingMuxBody = "Finalizing the last frames and writing the faststart playback index. This will finish in a few seconds."
+    override val processingFinalizingPass1Body = "Pass 1 analysis complete, preparing Pass 2."
+    override val processingFinalizingSavingBody = "Encoding finished — copying the output file to your gallery, almost done."
     override val errFfmpegExitCode: (Int) -> String = { code -> "FFmpeg exited with an error (code: $code)." }
     override val errOutputNotCreated = "Output file was not created."
     override val errUnexpected = "An unexpected error occurred."

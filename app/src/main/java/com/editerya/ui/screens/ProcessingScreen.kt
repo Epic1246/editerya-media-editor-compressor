@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -335,6 +336,55 @@ fun ProcessingScreen(
                                     onToggle = { showLogs = !showLogs },
                                     commandText = running.executedCommand
                                 )
+                            }
+                            if (running.isSavingToStorage || running.percent == 100) {
+                                item {
+                                    val finalizingBody = when {
+                                        running.isSavingToStorage -> strings.processingFinalizingSavingBody
+                                        running.totalPasses > 1 && running.passIndex < running.totalPasses ->
+                                            strings.processingFinalizingPass1Body
+                                        else -> strings.processingFinalizingMuxBody
+                                    }
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("ffmpeg_finalizing_info_card"),
+                                        shape = MaterialTheme.shapes.medium,
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                                        border = BorderStroke(1.dp, extColors.subtleBorder),
+                                        tonalElevation = 0.dp
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Info,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier
+                                                    .padding(top = 2.dp)
+                                                    .size(18.dp)
+                                            )
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text(
+                                                    text = strings.processingFinalizingInfoTitle,
+                                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                                )
+                                                Text(
+                                                    text = finalizingBody,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if (running.activePerfStamps.isNotEmpty()) {
                                 item {

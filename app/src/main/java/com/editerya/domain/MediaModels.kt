@@ -619,7 +619,8 @@ sealed interface EncodingState {
         val elapsedSec: Double = 0.0,
         val activePerfStamps: List<String> = emptyList(),
         val executedCommand: String? = null,
-        val liveCpuStatus: LiveCpuStatus? = null
+        val liveCpuStatus: LiveCpuStatus? = null,
+        val isSavingToStorage: Boolean = false
     ) : EncodingState
 
     data class Success(
