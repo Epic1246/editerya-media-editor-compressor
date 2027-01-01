@@ -129,6 +129,50 @@ internal class FfmpegLogLineAssembler(
     }
 }
 
+/**
+ * Pure-JVM high-water progress tracker for a single FFmpeg execution step.
+ * Guards against multi-threaded encoder timestamp regressions (e.g. `97% -> 93% -> 83%`)
+ * and EOF / `+faststart` flush resets (`time <= 0`, `speed = 0`, `size = 0`).
+ */
+internal class MonotonicFfmpegProgressTracker(
+    private val expectedDurationSec: Double?
+) {
+    data class Snapshot(
+        val currentSec: Double,
+        val percent: Int?,
+        val speed: String,
+        val sizeKb: Long
+    )
+
+    private var highWaterSec: Double = 0.0
+    private var highWaterPct: Int? = null
+    private var highWaterKb: Long = 0L
+    private var lastValidSpeed: String = "..."
+
+    @Synchronized
+    fun update(rawTimeMs: Double, rawSpeed: Double, rawSizeBytes: Long): Snapshot {
+        val rawSec = if (rawTimeMs.isFinite() && rawTimeMs > 0.0) rawTimeMs / 1000.0 else 0.0
+        if (rawSec > 0.0) {
+            highWaterSec = maxOf(highWaterSec, rawSec)
+        }
+        val rawPct = FfmpegMath.calculatePercent(highWaterSec, expectedDurationSec)
+        if (rawPct != null) {
+            highWaterPct = maxOf(highWaterPct ?: 0, rawPct)
+        }
+        val rawKb = (rawSizeBytes / 1024L).coerceAtLeast(0L)
+        highWaterKb = maxOf(highWaterKb, rawKb)
+        if (rawSpeed.isFinite() && rawSpeed > 0.0) {
+            lastValidSpeed = String.format(Locale.US, "%.2fx", rawSpeed)
+        }
+        return Snapshot(
+            currentSec = highWaterSec,
+            percent = highWaterPct,
+            speed = lastValidSpeed,
+            sizeKb = highWaterKb
+        )
+    }
+}
+
 object FfmpegEngine {
 
     private const val WORK_DIR_PREFIX = "fflab_work_"
@@ -2087,6 +2131,7 @@ object FfmpegEngine {
         ensureSystemFontsForFilterIfNeeded(context, args)
         val logsBuffer = mutableListOf<String>()
         val logLineAssembler = FfmpegLogLineAssembler()
+        val progressTracker = MonotonicFfmpegProgressTracker(expectedDurationSec)
         var lastStatsEmitMs = 0L
 
         fun emitAssembledLine(rawLine: String) {
@@ -2226,19 +2271,16 @@ object FfmpegEngine {
                 { stats ->
                     if (stats != null) {
                         val nowMs = SystemClock.elapsedRealtime()
-                        val curSec = (stats.time / 1000.0).coerceAtLeast(0.0)
-                        val pct = FfmpegMath.calculatePercent(curSec, expectedDurationSec)
-                        if (lastStatsEmitMs != 0L && pct != 100 && nowMs - lastStatsEmitMs < 400L) {
+                        val snapshot = progressTracker.update(
+                            rawTimeMs = stats.time,
+                            rawSpeed = stats.speed,
+                            rawSizeBytes = stats.size
+                        )
+                        if (lastStatsEmitMs != 0L && snapshot.percent != 100 && nowMs - lastStatsEmitMs < 400L) {
                             return@executeWithArgumentsAsync
                         }
                         lastStatsEmitMs = nowMs
-                        val speedStr = if (stats.speed > 0.0) {
-                            String.format(Locale.US, "%.2fx", stats.speed)
-                        } else {
-                            "..."
-                        }
-                        val kb = (stats.size / 1024L).coerceAtLeast(0L)
-                        onProgress(curSec, pct, speedStr, kb)
+                        onProgress(snapshot.currentSec, snapshot.percent, snapshot.speed, snapshot.sizeKb)
                     }
                 },
                 ffmpegExecutionExecutor
